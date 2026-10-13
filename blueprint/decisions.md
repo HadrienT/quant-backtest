@@ -300,11 +300,12 @@ trajectoire, donc le même résultat quel que soit le nombre de threads.
 - *Écrire aussi les pricers ici* : c'est précisément ce que ce dépôt ne fait
   pas. Le seul calcul de pricing ajouté est un garde-fou, celui qui suit.
 
-**Garde-fou assumé.** `heston_cos_price` rend des prix faux quand le strike
-sort de son intervalle d'intégration (issue `quant-modeling#168`). Au-delà de
-huit écarts-types du strike, `hedging/` n'appelle pas le pricer et prend la
-valeur intrinsèque, qui est la valeur exacte à la précision machine. À retirer
-quand le défaut est corrigé et le commit épinglé monté.
+**Guard removed.** Until December 17, 2026, `hedging/` did not call
+`heston_cos_price` beyond eight standard deviations from the strike and took the
+intrinsic value instead, because the pricer returned wrong prices when the strike
+fell outside its integration range (issue `quant-modeling#168`). The defect is
+fixed in `quant-modeling` (PR 187) and the pinned commit was moved past it: the
+pricer is called everywhere and returns the intrinsic value by itself.
 
 ---
 
