@@ -30,6 +30,9 @@ Modules present: `core/`, `data/`, `quality/`, `costs/`, `engine/`, `metrics/`, 
 Their shape is in §5 of [`docs/contract.md`](docs/contract.md). A strategy is C++: the wheel does not
 accept weights computed on the Python side, which would bypass point-in-time.
 
+`quant-trading` needs two additions before its lot T3: the decision of a strategy at one date
+(issue #29) and futures in the accounting engine (issue #30).
+
 Available optimization constraints: per-asset bounds and budget, nothing else (ADR-010).
 
 The hedging backtest runs in a **simulated world** only (Black-Scholes or Heston); the version on
@@ -68,6 +71,7 @@ each delivered work package.
 | `~/quant-modeling` | **C++ dependency**: the `quantModeling` library (pricers, greeks, calibrations), pulled at a pinned commit, for the `hedging/` module only. **Consumer**: its API imports the `quantbacktest` wheel. It holds the FastAPI router, the database reads, the audit event, the replay and the `/backtest` page |
 | `~/data-ingest` | Market data ingestion into Postgres. Work package B1 (raw prices, events, historical membership, factors) is done there |
 | `~/quant-platform` | Kafka, audit database, observability. This repository emits nothing there: the `quant-modeling` API does |
+| `~/quant-trading` | **Consumer**: the execution service (paper trading of equity derivatives on Interactive Brokers) imports the `quantbacktest` wheel to take a strategy's decision with the same C++ code as the backtest (its ADR-004), and reruns the backtest each day to compare realized and expected. It owns orders, the book, reconciliation and risk limits; nothing of that comes here |
 
 Boundary rules:
 
