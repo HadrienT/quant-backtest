@@ -1163,7 +1163,7 @@ la page.
 | Lo, « The Statistics of Sharpe Ratios », *Financial Analysts Journal* 58(4), 2002 | §7.2, §8.1 |
 | Mertens, « Comments on Variance of the IID Estimator in Lo (2002) », note de travail, 2002 † | §8.1 |
 | Jobson & Korkie, « Performance Hypothesis Testing with the Sharpe and Treynor Measures », *Journal of Finance* 36(4), 1981 | §8.4 |
-| Memmel, « Performance Hypothesis Testing with the Sharpe Ratio », *Finance Letters* 1(1), 2003 † | §8.4 |
+| Memmel, « Performance Hypothesis Testing with the Sharpe Ratio », *Finance Letters* 1, p. 21–23, 2003 (numéro non confirmé) † | §8.4 |
 | Ledoit & Wolf, « Robust Performance Hypothesis Testing with the Sharpe Ratio », *Journal of Empirical Finance* 15(5), 2008 | §8.4 |
 | Politis & Romano, « The Stationary Bootstrap », *Journal of the American Statistical Association* 89(428), 1994 | §8.3 |
 | Politis & White, « Automatic Block-Length Selection for the Dependent Bootstrap », *Econometric Reviews* 23(1), 2004 ; correction de Patton, Politis & White, *Econometric Reviews* 28(4), 2009 | §8.3 |
@@ -1179,8 +1179,8 @@ la page.
 |---|---|
 | Brown, Goetzmann, Ibbotson & Ross, « Survivorship Bias in Performance Studies », *Review of Financial Studies* 5(4), 1992 | §3.1 |
 | Shumway, « The Delisting Bias in CRSP Data », *Journal of Finance* 52(1), 1997 | §3.1 |
-| Almgren & Chriss, « Optimal Execution of Portfolio Transactions », *Journal of Risk* 3(2), 2000 | §5.1 |
-| Almgren, Thum, Hauptmann & Li, « Direct Estimation of Equity Market Impact », *Risk*, 2005 | §5.1 |
+| Almgren & Chriss, « Optimal Execution of Portfolio Transactions », *Journal of Risk* 3(2), hiver 2000/01 (2001 selon le DOI) | §5.1 |
+| Almgren, Thum, Hauptmann & Li, « Equity Market Impact », *Risk* 18(7), juillet 2005 (« Direct Estimation of Equity Market Impact » est le titre de la prépublication) | §5.1 |
 | Tóth et al., « Anomalous Price Impact and the Critical Nature of Liquidity in Financial Markets », *Physical Review X* 1, 2011 | §5.1 |
 | Corwin & Schultz, « A Simple Way to Estimate Bid-Ask Spreads from Daily High and Low Prices », *Journal of Finance* 67(2), 2012 | §5.1 |
 | Abdi & Ranaldo, « A Simple Estimation of Bid-Ask Spreads from Daily Close, High, and Low Prices », *Review of Financial Studies* 30(12), 2017 | §5.1 |
@@ -1204,8 +1204,8 @@ la page.
 | Bergomi, *Stochastic Volatility Modeling*, Chapman & Hall / CRC, 2016, ch. 1 | §11.1 |
 | El Karoui, Jeanblanc-Picqué & Shreve, « Robustness of the Black and Scholes Formula », *Mathematical Finance* 8(2), 1998 | §11.1 |
 | Carr & Madan, « Towards a Theory of Volatility Trading », dans *Volatility*, Risk Books, 1998 | §11.1 |
-| Ahmad & Wilmott, « Which Free Lunch Would You Like Today, Sir? Delta Hedging, Volatility Arbitrage and Optimal Portfolios », *Wilmott Magazine*, 2005 | §11.1 |
-| Derman & Kamal, « When You Cannot Hedge Continuously: The Corrections of Black-Scholes », Goldman Sachs Quantitative Strategies Research Notes, 1999 | §11.2 |
+| Ahmad & Wilmott, « Which Free Lunch Would You Like Today, Sir? Delta Hedging, Volatility Arbitrage and Optimal Portfolios », *Wilmott Magazine*, novembre 2005 | §11.1 |
+| Derman & Kamal, « When You Cannot Hedge Continuously: The Corrections of Black-Scholes », Goldman Sachs Quantitative Strategies Research Notes, 1998 ; publié dans *Risk* 12(1), 1999, sous le titre « Correcting Black-Scholes » | §11.2 |
 | Leland, « Option Pricing and Replication with Transactions Costs », *Journal of Finance* 40(5), 1985 | §11.2 |
 | Bakshi, Cao & Chen, « Empirical Performance of Alternative Option Pricing Models », *Journal of Finance* 52(5), 1997 | §11.3 |
 | Dumas, Fleming & Whaley, « Implied Volatility Functions: Empirical Tests », *Journal of Finance* 53(6), 1998 | §11.3 |
@@ -1223,7 +1223,7 @@ la page.
 | Christoffersen, *Elements of Financial Risk Management*, 2ᵉ éd., Academic Press, 2012 | §12 |
 | Kupiec, « Techniques for Verifying the Accuracy of Risk Measurement Models », *Journal of Derivatives* 3(2), 1995 | §12.1 |
 | Christoffersen, « Evaluating Interval Forecasts », *International Economic Review* 39(4), 1998 | §12.1 |
-| Comité de Bâle, *Supervisory Framework for the Use of "Backtesting" in Conjunction with the Internal Models Approach to Market Risk Capital Requirements*, 1996 † | §12.2 |
+| Comité de Bâle, *Supervisory Framework for the Use of "Backtesting" in Conjunction with the Internal Models Approach to Market Risk Capital Requirements*, janvier 1996 | §12.2 |
 | Cadre de Bâle, MAR32 (backtest et attribution du P&L par desk) et MAR33 (multiplicateur) † | §12.2, §12.3 |
 | Acerbi & Szekely, « Backtesting Expected Shortfall », *Risk*, 2014 | §12.4 |
 | Gneiting, « Making and Evaluating Point Forecasts », *Journal of the American Statistical Association* 106(494), 2011 | §12.4 |
@@ -1231,7 +1231,7 @@ la page.
 | Diebold, Gunther & Tay, « Evaluating Density Forecasts with Applications to Financial Risk Management », *International Economic Review* 39(4), 1998 | §12.4 |
 | Berkowitz, « Testing Density Forecasts, with Applications to Risk Management », *Journal of Business & Economic Statistics* 19(4), 2001 | §12.4 |
 | Comité de Bâle, *Sound Practices for Backtesting Counterparty Credit Risk Models* (BCBS 185), 2010 | §12.4 |
-| Anfuso, Karyampas & Nawroth, « A Sound Basel III Compliant Framework for Backtesting Credit Exposure Models », 2014 † | §12.4 |
+| Anfuso, Karyampas & Nawroth, « A Sound Basel III Compliant Framework for Backtesting Credit Exposure Models », prépublication, 2013 ; publié sous le titre « Credit Exposure Models Backtesting for Basel III », *Risk*, 2014 | §12.4 |
 | Fed / OCC, *SR 11-7 — Supervisory Guidance on Model Risk Management*, 2011 | §13 |
 
 ---
