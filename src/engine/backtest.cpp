@@ -237,7 +237,7 @@ namespace quantBacktest
             void decide(Index t)
             {
                 const MarketView view(market_, events_, t);
-                const BookView book{cash_, valueAt(price_), shares_, price_};
+                const BookView book{cash_, valueAt(price_), shares_, price_, pending_.size()};
                 decision_.kind = DecisionKind::None;
                 decision_.values.assign(assets_, kNaN);
                 strategy_.decide(view, book, decision_);

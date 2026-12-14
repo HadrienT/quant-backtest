@@ -65,6 +65,7 @@ add_library(quantBacktest
   src/construction/covariance.cpp
   src/construction/optimizer.cpp
   src/construction/allocation_strategy.cpp
+  src/construction/rebalance_policy.cpp
   src/construction/grid.cpp
   src/risk_models/var_backtest.cpp
   src/risk_models/pla_test.cpp

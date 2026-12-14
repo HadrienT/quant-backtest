@@ -21,6 +21,9 @@ namespace quantBacktest
         /// Last known price per asset, in today's share count; NaN if the
         /// asset has never been quoted.
         std::span<const Real> prices;
+        /// Number of decisions taken and not executed yet: a strategy that
+        /// compares the book with its target waits for them.
+        Index pending = 0;
     };
 
     enum class DecisionKind

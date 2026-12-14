@@ -472,7 +472,7 @@ namespace quantBacktest
                     AllocationConfig c;
                     c.method = method;
                     c.lookback = lookback;
-                    c.rebalance_every = 20;
+                    c.rebalancing.calendar.every = 20;
                     configurations.push_back(c);
                 }
             }
