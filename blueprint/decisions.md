@@ -375,7 +375,7 @@ assistant improvised.
 
 ## ADR-014 — Every trial is counted, outside the engine, and the count cannot shrink
 
-**Status.** Proposed (B15, and the trial ledger in `quant-modeling`).
+**Status.** Accepted on the engine side (B15, issue #37): every procedure takes the table of every trial. The ledger itself is quant-modeling#623.
 
 **Decision.** A trial is a run of a script on a research question. Trials are recorded in a ledger
 owned by `quant-modeling`, append-only, grouped by research family. The engine computes no count:

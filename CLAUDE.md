@@ -21,6 +21,10 @@ Modules present: `core/`, `data/`, `quality/`, `costs/`, `engine/`, `metrics/`, 
 - `decision_at()`, the decision of that strategy after the close of one date, bit-identical to the
   backtest on that day (B9);
 - `strategy_report()` and `reference_crises()`, the report of a run (B14);
+- `data_snooping()`, `model_confidence_set()`, `adjusted_p_values()`, `haircut_sharpe()`,
+  `effective_trials()`, `minimum_backtest_length()`, over every trial of a research family, and
+  `out_of_sample_r2()`, `diebold_mariano()`, `clark_west()`, `giacomini_white()`, for signals that
+  forecast returns (B15);
 - `run_allocation_grid()`, one backtest per configuration, which returns the table expected by
   validation;
 - `performance_report()`, `factor_regression()`, `sharpe_difference()`, and two default rules,
@@ -46,6 +50,11 @@ rolled by `FuturesAdapter` (ADR-019). **B14 is delivered**: `strategy_report()`,
 with its interval and every chart as a series (ADR-016), from the headline metrics to the expected
 maximum drawdown, smoothing, MPPM, exposure, factor and timing attribution, costs, crises and the
 validation over the trials; the backtest result gains `exposure` (currency per position per day).
+**B15 is delivered**: White's reality check, Hansen's SPA, Romano-Wolf StepM, the model confidence
+set, Holm/BH/BY adjusted p-values, the Harvey-Liu haircut Sharpe ratio, the effective number of
+trials (ONC) and the minimum backtest length, over the table of every trial (ADR-014), with their
+empirical size tested; out-of-sample R², Diebold-Mariano, Clark-West and Giacomini-White for
+forecasting signals. The report's validation section shows them, every trial against cash.
 
 Available optimization constraints: per-asset bounds and budget, nothing else (ADR-010).
 

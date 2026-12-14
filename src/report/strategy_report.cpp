@@ -7,6 +7,8 @@
 #include "quantBacktest/inference/sharpe_inference.hpp"
 #include "quantBacktest/metrics/performance.hpp"
 #include "quantBacktest/validation/cpcv.hpp"
+#include "quantBacktest/validation/effective_trials.hpp"
+#include "quantBacktest/validation/multiple_testing.hpp"
 #include "quantBacktest/validation/overfitting.hpp"
 #include "quantBacktest/validation/walk_forward.hpp"
 
@@ -71,60 +73,6 @@ namespace quantBacktest
             const Index below = static_cast<Index>(std::floor(position));
             const Index above = std::min(below + 1, sorted.size() - 1);
             return sorted[below] + (position - static_cast<Real>(below)) * (sorted[above] - sorted[below]);
-        }
-
-        // Survival function of the chi-square law with `degrees` degrees of
-        // freedom: the regularised upper incomplete gamma Q(k/2, x/2), by its
-        // series below a + 1 and its continued fraction above (Press,
-        // Teukolsky, Vetterling and Flannery, "Numerical Recipes", 3rd ed.,
-        // 2007, section 6.2).
-        Real chiSquareSurvival(Real x, Real degrees)
-        {
-            const Real a = 0.5 * degrees;
-            const Real z = 0.5 * x;
-            if (z <= 0.0)
-            {
-                return 1.0;
-            }
-            const Real logPrefix = a * std::log(z) - z - std::lgamma(a);
-            if (z < a + 1.0)
-            {
-                Real term = 1.0 / a;
-                Real sum = term;
-                for (int n = 1; n < 1000; ++n)
-                {
-                    term *= z / (a + n);
-                    sum += term;
-                    if (std::abs(term) < std::abs(sum) * 1e-16)
-                    {
-                        break;
-                    }
-                }
-                return std::max(0.0, 1.0 - sum * std::exp(logPrefix));
-            }
-            // Lentz's method.
-            constexpr Real tiny = 1e-300;
-            Real b = z + 1.0 - a;
-            Real c = 1.0 / tiny;
-            Real d = 1.0 / b;
-            Real h = d;
-            for (int i = 1; i < 1000; ++i)
-            {
-                const Real an = -i * (i - a);
-                b += 2.0;
-                d = an * d + b;
-                d = std::abs(d) < tiny ? tiny : d;
-                c = b + an / c;
-                c = std::abs(c) < tiny ? tiny : c;
-                d = 1.0 / d;
-                const Real step = d * c;
-                h *= step;
-                if (std::abs(step - 1.0) < 1e-16)
-                {
-                    break;
-                }
-            }
-            return std::exp(logPrefix) * h;
         }
 
         std::array<int, 2> yearMonth(Date date)
@@ -1071,6 +1019,228 @@ namespace quantBacktest
 
         // ---- Validation ----
 
+        // Work package B15: the trials against cash, corrected for their
+        // number.
+        void multipleTesting(ReportSection &s, const Context &c)
+        {
+            const MatrixView raw = c.in.trials;
+            const Index rows = raw.rows();
+            const Index cols = raw.cols();
+            const Real annual = std::sqrt(c.ppy);
+            const Real level = 1.0 - c.confidence;
+            const bool withCash = !c.in.cash_rate.empty();
+            if (withCash && rows != c.cash.size())
+            {
+                const std::string reason = "the table of trials does not have one row per period of the run, so the cash rate cannot be subtracted from it";
+                for (const char *name : {"data_snooping", "model_confidence_set", "trial_p_values", "haircut_sharpe_ratio", "effective_trials"})
+                {
+                    omit(s, name, reason);
+                }
+                return;
+            }
+            std::vector<Real> excess(raw.data(), raw.data() + rows * cols);
+            if (withCash)
+            {
+                for (Index t = 0; t < rows; ++t)
+                {
+                    for (Index j = 0; j < cols; ++j)
+                    {
+                        excess[t * cols + j] -= c.cash[t];
+                    }
+                }
+            }
+            const MatrixView trials(excess.data(), rows, cols);
+            const std::string against = withCash ? "in excess of the cash rate" : "against zero (no cash rate was given)";
+
+            // Per trial: Sharpe ratio, two-sided p-value of its t-statistic.
+            Table table{"trials", "one row per trial: its annualised Sharpe ratio " + against + ", the two-sided p-value of its t-statistic (Student, n - 1 degrees of freedom) and that p-value adjusted for the number of trials", {}};
+            std::vector<Real> sharpes(cols), pValues(cols);
+            for (Index j = 0; j < cols; ++j)
+            {
+                std::vector<Real> column(rows);
+                for (Index t = 0; t < rows; ++t)
+                {
+                    column[t] = trials(t, j);
+                }
+                sharpes[j] = sharpe_ratio(column);
+                const Real tStat = sharpes[j] * std::sqrt(static_cast<Real>(rows));
+                pValues[j] = std::isfinite(tStat) ? std::min(1.0, 2.0 * student_t_survival(std::abs(tStat), static_cast<Real>(rows - 1))) : 1.0;
+            }
+            std::vector<Real> trialIndex(cols), annualSharpes(cols);
+            for (Index j = 0; j < cols; ++j)
+            {
+                trialIndex[j] = static_cast<Real>(j);
+                annualSharpes[j] = sharpes[j] * annual;
+            }
+            table.columns.push_back({"trial", "column of the table", trialIndex});
+            table.columns.push_back({"sharpe_ratio", "annualised Sharpe ratio", annualSharpes});
+            table.columns.push_back({"p_value", "probability", pValues});
+            table.columns.push_back({"holm", "probability", adjusted_p_values(pValues, PValueAdjustment::holm)});
+            table.columns.push_back({"benjamini_hochberg", "probability", adjusted_p_values(pValues, PValueAdjustment::benjamini_hochberg)});
+            table.columns.push_back({"benjamini_yekutieli", "probability", adjusted_p_values(pValues, PValueAdjustment::benjamini_yekutieli)});
+            auto significant = [&](const std::vector<Real> &adjusted)
+            { return static_cast<Real>(std::count_if(adjusted.begin(), adjusted.end(), [&](Real p)
+                                                     { return p <= level; })); };
+            s.figures.push_back({"false_discovery_rate_discoveries",
+                                 statistic(significant(table.columns[4].values), c.confidence,
+                                           "Benjamini and Hochberg (1995): valid for independent or positively dependent trials",
+                                           "number of trials whose Sharpe ratio is significant " + against + " with the false discovery rate held at " +
+                                               number(level))});
+            s.figures.push_back({"benjamini_yekutieli_discoveries",
+                                 statistic(significant(table.columns[5].values), c.confidence, "Benjamini and Yekutieli (2001), theorem 1.3: valid under any dependence",
+                                           "number of trials significant with the false discovery rate held at " + number(level) + ", whatever their dependence")});
+            s.figures.push_back({"holm_discoveries",
+                                 statistic(significant(table.columns[3].values), c.confidence, "Holm (1979): familywise error rate",
+                                           "number of trials significant with the familywise error rate held at " + number(level))});
+
+            // The run's haircut Sharpe ratio, from the real p-values of the
+            // other trials (Harvey and Liu 2015).
+            try
+            {
+                const Real runSharpe = sharpe_ratio(c.excess) * annual;
+                HaircutConfig config;
+                config.observations = c.excess.size();
+                config.periods_per_year = c.ppy;
+                std::vector<Real> others;
+                for (Index j = 0; j < cols; ++j)
+                {
+                    if (j != c.in.chosen_trial)
+                    {
+                        others.push_back(pValues[j]);
+                    }
+                }
+                const HaircutSharpe h = haircut_sharpe_ratio(runSharpe, config, others);
+                const std::string how = "Harvey and Liu (2015), from the p-values of the " + std::to_string(others.size()) + " other trials" +
+                                        (c.in.chosen_trial == npos ? " (the run was not identified among them: it counts as one more test)" : "") +
+                                        ", " + std::to_string(h.tests) + " tests";
+                for (const auto &[name, adjustment] :
+                     {std::pair<const char *, const HaircutAdjustment *>{"haircut_sharpe_ratio_bonferroni", &h.bonferroni},
+                      {"haircut_sharpe_ratio_holm", &h.holm},
+                      {"haircut_sharpe_ratio_bhy", &h.bhy}})
+                {
+                    s.figures.push_back({name, statistic(adjustment->sharpe, c.confidence, how + ", adjusted p-value " + number(adjustment->p_value),
+                                                         "annualised Sharpe ratio of the run once its p-value is adjusted for the number of tests; haircut " +
+                                                             number(adjustment->haircut))});
+                }
+            }
+            catch (const Error &e)
+            {
+                omit(s, "haircut_sharpe_ratio", e.what());
+            }
+
+            // Minimum backtest length for that many trials.
+            {
+                const Real runSharpe = sharpe_ratio(c.excess) * annual;
+                if (runSharpe > 0.0)
+                {
+                    s.figures.push_back({"minimum_backtest_length",
+                                         statistic(minimum_backtest_length(cols, runSharpe), c.confidence,
+                                                   "Bailey, Borwein, Lopez de Prado and Zhu (2014), theorem 2, for " + std::to_string(cols) + " trials",
+                                                   "years of data under which the best of that many trials of no skill reaches the run's annualised Sharpe "
+                                                   "ratio on average; the run has " +
+                                                       number(static_cast<Real>(c.excess.size()) / c.ppy) + " years")});
+                }
+                else
+                {
+                    omit(s, "minimum_backtest_length", "the run's Sharpe ratio is not positive: there is no length to reach it by chance");
+                }
+            }
+
+            // Effective number of trials, and the deflated Sharpe ratio on it.
+            try
+            {
+                EffectiveTrialsConfig config;
+                config.seed = c.config.performance.bootstrap.seed;
+                config.threads = c.config.performance.bootstrap.threads;
+                config.max_clusters = c.config.validation.max_clusters;
+                const EffectiveTrials e = effective_number_of_trials(trials, config, c.control);
+                const std::string how = "optimal number of clusters of Lopez de Prado and Lewis (2019), " + std::to_string(cols) + " trials, quality " +
+                                        number(e.quality);
+                s.figures.push_back({"effective_trials",
+                                     statistic(static_cast<Real>(e.clusters), c.confidence, how, "number of clusters of correlated trials: the trials that count as independent")});
+                std::vector<Real> labels(e.labels.begin(), e.labels.end());
+                table.columns.push_back({"cluster", "cluster of correlated trials", labels});
+                if (e.clusters >= 2 && std::isfinite(e.sharpe_deviation))
+                {
+                    const Real sr = sharpe_ratio(c.excess);
+                    s.figures.push_back(
+                        {"effective_deflated_sharpe_ratio",
+                         statistic(deflated_sharpe_ratio(sr, skewness(c.excess), kurtosis(c.excess), c.excess.size(), e.clusters, e.sharpe_deviation),
+                                   c.confidence, how + ", dispersion of the Sharpe ratios of the clusters (inverse-variance weights within each)",
+                                   "probability that the run's true Sharpe ratio is positive, with the effective number of trials in place of their count")});
+                }
+                else
+                {
+                    omit(s, "effective_deflated_sharpe_ratio", "the trials form a single cluster: no dispersion of Sharpe ratios between clusters");
+                }
+            }
+            catch (const Error &e)
+            {
+                omit(s, "effective_trials", e.what());
+            }
+
+            // Data snooping and the model confidence set, by bootstrap.
+            const BootstrapConfig &bootstrap = c.config.performance.bootstrap;
+            if (bootstrap.replications == 0)
+            {
+                const std::string reason = "the bootstrap was not run (zero replications)";
+                omit(s, "data_snooping", reason);
+                omit(s, "model_confidence_set", reason);
+                s.tables.push_back(std::move(table));
+                return;
+            }
+            std::ostringstream setup;
+            setup << bootstrap.replications << " stationary bootstrap replications of mean block length " << bootstrap.mean_block_length;
+            try
+            {
+                const DataSnooping d = data_snooping(trials, {}, level, bootstrap, c.control);
+                s.figures.push_back({"reality_check_p_value",
+                                     statistic(d.reality_check.p_value, c.confidence, "White (2000), " + setup.str(),
+                                               "probability that the best of the trials looks this good " + against + " when none has a positive mean")});
+                const SuperiorPredictiveAbility &spa = d.superior_predictive_ability;
+                s.figures.push_back({"spa_p_value",
+                                     statistic(spa.p_consistent, c.confidence,
+                                               "Hansen (2005), consistent p-value, " + setup.str() + "; liberal " + number(spa.p_lower) + ", upper " +
+                                                   number(spa.p_upper),
+                                               "the reality check studentized, less sensitive to poor trials")});
+                s.figures.push_back({"stepm_discoveries",
+                                     statistic(static_cast<Real>(d.stepm.rejected.size()), c.confidence,
+                                               "Romano and Wolf (2005), studentized StepM, " + setup.str() + ", in " + std::to_string(d.stepm.critical_values.size()) +
+                                                   " steps",
+                                               "number of trials whose mean return " + against + " is positive, with the familywise error rate held at " +
+                                                   number(level))});
+                std::vector<Real> rejected(cols, 0.0);
+                for (const Index k : d.stepm.rejected)
+                {
+                    rejected[k] = 1.0;
+                }
+                table.columns.push_back({"stepm", "1 when StepM declares the trial better than cash", rejected});
+            }
+            catch (const Error &e)
+            {
+                omit(s, "data_snooping", e.what());
+            }
+            try
+            {
+                std::vector<Real> losses(excess.size());
+                for (Index k = 0; k < excess.size(); ++k)
+                {
+                    losses[k] = -excess[k];
+                }
+                const ModelConfidenceSet mcs = model_confidence_set(MatrixView(losses.data(), rows, cols), level, ConfidenceSetStatistic::maximum, bootstrap, c.control);
+                s.figures.push_back({"model_confidence_set_size",
+                                     statistic(static_cast<Real>(mcs.included.size()), c.confidence,
+                                               "Hansen, Lunde and Nason (2011), T_max statistic, loss = minus the return, " + setup.str(),
+                                               "number of trials in the set that contains the best one with probability " + number(c.confidence))});
+                table.columns.push_back({"mcs_p_value", "probability", mcs.p_values});
+            }
+            catch (const Error &e)
+            {
+                omit(s, "model_confidence_set", e.what());
+            }
+            s.tables.push_back(std::move(table));
+        }
+
         ReportSection validation(const Context &c)
         {
             ReportSection s{"validation", {}, {}, {}, {}};
@@ -1202,6 +1372,7 @@ namespace quantBacktest
             {
                 omit(s, "probability_of_backtest_overfitting", e.what());
             }
+            multipleTesting(s, c);
             return s;
         }
 
@@ -1441,7 +1612,7 @@ namespace quantBacktest
             q += rho * rho / (n - static_cast<Real>(k + 1));
         }
         q *= n * (n + 2.0);
-        return std::isnan(q) ? kNaN : chiSquareSurvival(q, static_cast<Real>(autocorrelations.size()));
+        return std::isnan(q) ? kNaN : chi_square_survival(q, static_cast<Real>(autocorrelations.size()));
     }
 
     Real sharpe_time_aggregation(std::span<const Real> autocorrelations, Real q)

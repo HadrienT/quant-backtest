@@ -5255,6 +5255,7 @@
     "blocks": 8,
     "embargo": 0,
     "groups": 6,
+    "max_clusters": 0,
     "purge": 0,
     "test": 60,
     "test_groups": 2,
@@ -6584,37 +6585,37 @@
     "unit": "annualised Sharpe ratio out of sample",
     "x": [
      1.7537789959740064,
-     1.8683025873913848,
-     1.6994374440293554,
-     1.8095938344640194,
-     1.7155242794037942,
-     1.8045815722731084,
-     1.567307500288327,
-     1.6498007914966497,
-     1.5375341418457893,
-     1.7478869888669426,
-     1.840559563247601,
-     1.6618732312619153,
-     1.5930346778116806,
-     1.480745637050554,
-     1.5942031624479447
+     1.923415008896734,
+     1.6603401676579574,
+     1.8119956035304092,
+     1.7179365216354636,
+     1.8520284857210862,
+     1.506136601379757,
+     1.6428151265705013,
+     1.5332302612854127,
+     1.7462084362302823,
+     1.894599075760929,
+     1.7135048785529177,
+     1.535420322530725,
+     1.4344432509966047,
+     1.5927112135530903
     ],
     "x_unit": "annualised Sharpe ratio in sample",
     "y": [
-     1.4625239119647226,
-     1.1804598905421169,
-     1.5982364016108124,
-     1.3525064478484776,
-     1.5515667613875233,
-     1.3156300724605632,
-     1.777697126389072,
-     1.6209063169123534,
-     1.8993221426436222,
+     1.4598635851679997,
+     0.9703652999164001,
+     1.6903571732900096,
+     1.3437511889181313,
+     1.5423680517300882,
+     1.217483567412667,
+     1.8954486446796406,
+     1.6301792028453888,
+     1.9037619007645947,
      1.4144121590451246,
-     1.2908019700821294,
-     1.4638736794807024,
-     1.7205858212013805,
-     2.0190838824777058,
+     1.1876988990205857,
+     1.3706851119815506,
+     1.822764578564339,
+     2.1038136160561445,
      1.7913245853480175
     ]
    },
@@ -6645,74 +6646,191 @@
     ],
     "x_unit": "logit of the out-of-sample rank",
     "y": [
-     0.5857142857142857,
+     0.5571428571428572,
      0.0,
      0.0,
      0.0,
      0.0,
      0.0,
      0.0,
-     0.2571428571428571,
+     0.2,
      0.0,
      0.0,
      0.0,
      0.0,
-     0.07142857142857142,
+     0.18571428571428572,
      0.0,
      0.0,
      0.0,
      0.0,
      0.0,
      0.0,
-     0.08571428571428572
+     0.05714285714285714
     ]
    }
   },
   "figures": {
+   "benjamini_yekutieli_discoveries": {
+    "confidence": 0.95,
+    "convention": "number of trials significant with the false discovery rate held at 0.05, whatever their dependence",
+    "lower": 4.0,
+    "method": "Benjamini and Yekutieli (2001), theorem 1.3: valid under any dependence",
+    "standard_error": 0.0,
+    "upper": 4.0,
+    "value": 4.0
+   },
    "best_trial_deflated_sharpe_ratio": {
     "confidence": 0.95,
     "convention": "probability that the true Sharpe ratio of the best trial is positive",
-    "lower": 0.9967017201371161,
-    "method": "Bailey and Lopez de Prado (2014), on the best column of the 4 trials of 698 periods",
+    "lower": 0.9967046074725967,
+    "method": "Bailey and Lopez de Prado (2014), on the best column of the 4 trials of 699 periods",
     "standard_error": 0.0,
-    "upper": 0.9967017201371161,
-    "value": 0.9967017201371161
+    "upper": 0.9967046074725967,
+    "value": 0.9967046074725967
    },
    "cpcv_median_path_sharpe": {
     "confidence": 0.95,
     "convention": "median annualised Sharpe ratio of the rebuilt out-of-sample paths",
-    "lower": 1.4955487688891929,
+    "lower": 1.496314481655076,
     "method": "spread of the out-of-sample paths of combinatorial purged cross-validation (Lopez de Prado 2018), 5 paths of 6 groups, 2 held out, purge 0 and embargo 0 periods: the paths share their data, so the bounds are quantiles, not a confidence interval",
     "standard_error": 0.0,
-    "upper": 1.6410399811430358,
-    "value": 1.5401947570469865
+    "upper": 1.6158917589257327,
+    "value": 1.56933156417981
    },
    "deflated_sharpe_ratio": {
     "confidence": 0.95,
     "convention": "probability that the run's true Sharpe ratio is positive, given the trials made",
-    "lower": 0.9926606627538662,
-    "method": "Bailey and Lopez de Prado (2014): the probabilistic Sharpe ratio of the run at the expected maximum of the 4 trials of 698 periods",
+    "lower": 0.9926616868498352,
+    "method": "Bailey and Lopez de Prado (2014): the probabilistic Sharpe ratio of the run at the expected maximum of the 4 trials of 699 periods",
     "standard_error": 0.0,
-    "upper": 0.9926606627538662,
-    "value": 0.9926606627538662
+    "upper": 0.9926616868498352,
+    "value": 0.9926616868498352
+   },
+   "effective_deflated_sharpe_ratio": {
+    "confidence": 0.95,
+    "convention": "probability that the run's true Sharpe ratio is positive, with the effective number of trials in place of their count",
+    "lower": 0.9929383238292085,
+    "method": "optimal number of clusters of Lopez de Prado and Lewis (2019), 4 trials, quality 1.642, dispersion of the Sharpe ratios of the clusters (inverse-variance weights within each)",
+    "standard_error": 0.0,
+    "upper": 0.9929383238292085,
+    "value": 0.9929383238292085
+   },
+   "effective_trials": {
+    "confidence": 0.95,
+    "convention": "number of clusters of correlated trials: the trials that count as independent",
+    "lower": 2.0,
+    "method": "optimal number of clusters of Lopez de Prado and Lewis (2019), 4 trials, quality 1.642",
+    "standard_error": 0.0,
+    "upper": 2.0,
+    "value": 2.0
    },
    "expected_maximum_sharpe": {
     "confidence": 0.95,
     "convention": "annualised Sharpe ratio the best of that many trials of no skill reaches on average",
-    "lower": 0.0375581761012467,
-    "method": "Bailey and Lopez de Prado (2014), from the 4 trials of 698 periods",
+    "lower": 0.037528031145122334,
+    "method": "Bailey and Lopez de Prado (2014), from the 4 trials of 699 periods",
     "standard_error": 0.0,
-    "upper": 0.0375581761012467,
-    "value": 0.0375581761012467
+    "upper": 0.037528031145122334,
+    "value": 0.037528031145122334
+   },
+   "false_discovery_rate_discoveries": {
+    "confidence": 0.95,
+    "convention": "number of trials whose Sharpe ratio is significant in excess of the cash rate with the false discovery rate held at 0.05",
+    "lower": 4.0,
+    "method": "Benjamini and Hochberg (1995): valid for independent or positively dependent trials",
+    "standard_error": 0.0,
+    "upper": 4.0,
+    "value": 4.0
+   },
+   "haircut_sharpe_ratio_bhy": {
+    "confidence": 0.95,
+    "convention": "annualised Sharpe ratio of the run once its p-value is adjusted for the number of tests; haircut 0.03989",
+    "lower": 1.4371739795162188,
+    "method": "Harvey and Liu (2015), from the p-values of the 3 other trials, 4 tests, adjusted p-value 0.01695",
+    "standard_error": 0.0,
+    "upper": 1.4371739795162188,
+    "value": 1.4371739795162188
+   },
+   "haircut_sharpe_ratio_bonferroni": {
+    "confidence": 0.95,
+    "convention": "annualised Sharpe ratio of the run once its p-value is adjusted for the number of tests; haircut 0.2179",
+    "lower": 1.1707874178671598,
+    "method": "Harvey and Liu (2015), from the p-values of the 3 other trials, 4 tests, adjusted p-value 0.05159",
+    "standard_error": 0.0,
+    "upper": 1.1707874178671598,
+    "value": 1.1707874178671598
+   },
+   "haircut_sharpe_ratio_holm": {
+    "confidence": 0.95,
+    "convention": "annualised Sharpe ratio of the run once its p-value is adjusted for the number of tests; haircut 0.1993",
+    "lower": 1.198607945908738,
+    "method": "Harvey and Liu (2015), from the p-values of the 3 other trials, 4 tests, adjusted p-value 0.04629",
+    "standard_error": 0.0,
+    "upper": 1.198607945908738,
+    "value": 1.198607945908738
+   },
+   "holm_discoveries": {
+    "confidence": 0.95,
+    "convention": "number of trials significant with the familywise error rate held at 0.05",
+    "lower": 4.0,
+    "method": "Holm (1979): familywise error rate",
+    "standard_error": 0.0,
+    "upper": 4.0,
+    "value": 4.0
+   },
+   "minimum_backtest_length": {
+    "confidence": 0.95,
+    "convention": "years of data under which the best of that many trials of no skill reaches the run's annualised Sharpe ratio on average; the run has 2.774 years",
+    "lower": 0.4940319164165728,
+    "method": "Bailey, Borwein, Lopez de Prado and Zhu (2014), theorem 2, for 4 trials",
+    "standard_error": 0.0,
+    "upper": 0.4940319164165728,
+    "value": 0.4940319164165728
+   },
+   "model_confidence_set_size": {
+    "confidence": 0.95,
+    "convention": "number of trials in the set that contains the best one with probability 0.95",
+    "lower": 4.0,
+    "method": "Hansen, Lunde and Nason (2011), T_max statistic, loss = minus the return, 200 stationary bootstrap replications of mean block length 5",
+    "standard_error": 0.0,
+    "upper": 4.0,
+    "value": 4.0
    },
    "probability_of_backtest_overfitting": {
     "confidence": 0.95,
     "convention": "share of the splits where the trial best in sample ranks below the median out of sample",
-    "lower": 0.8428571428571429,
+    "lower": 0.7571428571428571,
     "method": "Bailey, Borwein, Lopez de Prado and Zhu (2017), 70 splits of 8 blocks: a frequency over splits that share their data",
     "standard_error": 0.0,
-    "upper": 0.8428571428571429,
-    "value": 0.8428571428571429
+    "upper": 0.7571428571428571,
+    "value": 0.7571428571428571
+   },
+   "reality_check_p_value": {
+    "confidence": 0.95,
+    "convention": "probability that the best of the trials looks this good in excess of the cash rate when none has a positive mean",
+    "lower": 0.005,
+    "method": "White (2000), 200 stationary bootstrap replications of mean block length 5",
+    "standard_error": 0.0,
+    "upper": 0.005,
+    "value": 0.005
+   },
+   "spa_p_value": {
+    "confidence": 0.95,
+    "convention": "the reality check studentized, less sensitive to poor trials",
+    "lower": 0.005,
+    "method": "Hansen (2005), consistent p-value, 200 stationary bootstrap replications of mean block length 5; liberal 0.005, upper 0.005",
+    "standard_error": 0.0,
+    "upper": 0.005,
+    "value": 0.005
+   },
+   "stepm_discoveries": {
+    "confidence": 0.95,
+    "convention": "number of trials whose mean return in excess of the cash rate is positive, with the familywise error rate held at 0.05",
+    "lower": 4.0,
+    "method": "Romano and Wolf (2005), studentized StepM, 200 stationary bootstrap replications of mean block length 5, in 1 steps",
+    "standard_error": 0.0,
+    "upper": 4.0,
+    "value": 4.0
    },
    "trials": {
     "confidence": 0.95,
@@ -6726,15 +6844,85 @@
    "walk_forward_sharpe_ratio": {
     "confidence": 0.95,
     "convention": "annualised Sharpe ratio of the walk-forward returns: the trial chosen on each 200 periods, applied to the next 60",
-    "lower": 0.09619586511110634,
+    "lower": 0.13834293400454278,
     "method": "Lo (2002) standard error with the Mertens (2002) correction for skewness and kurtosis, independent returns, normal interval",
-    "standard_error": 0.7090288520630256,
-    "upper": 2.8755378931977216,
-    "value": 1.4858668791544138
+    "standard_error": 0.708451527443114,
+    "upper": 2.915421891166328,
+    "value": 1.5268824125854354
    }
   },
   "omitted": {},
   "tables": {
+   "trials": {
+    "convention": "one row per trial: its annualised Sharpe ratio in excess of the cash rate, the two-sided p-value of its t-statistic (Student, n - 1 degrees of freedom) and that p-value adjusted for the number of trials",
+    "units": {
+     "benjamini_hochberg": "probability",
+     "benjamini_yekutieli": "probability",
+     "cluster": "cluster of correlated trials",
+     "holm": "probability",
+     "mcs_p_value": "probability",
+     "p_value": "probability",
+     "sharpe_ratio": "annualised Sharpe ratio",
+     "stepm": "1 when StepM declares the trial better than cash",
+     "trial": "column of the table"
+    },
+    "values": {
+     "benjamini_hochberg": [
+      0.016948009379124645,
+      0.016948009379124645,
+      0.016948009379124645,
+      0.016948009379124645
+     ],
+     "benjamini_yekutieli": [
+      0.03530835287317634,
+      0.03530835287317634,
+      0.03530835287317634,
+      0.03530835287317634
+     ],
+     "cluster": [
+      0.0,
+      0.0,
+      1.0,
+      0.0
+     ],
+     "holm": [
+      0.04629447125431842,
+      0.04629447125431842,
+      0.04629447125431842,
+      0.04629447125431842
+     ],
+     "mcs_p_value": [
+      1.0,
+      0.975,
+      0.725,
+      0.89
+     ],
+     "p_value": [
+      0.012896473593473195,
+      0.011573617813579604,
+      0.016948009379124645,
+      0.011870584073985025
+     ],
+     "sharpe_ratio": [
+      1.4968867307412699,
+      1.5200287605505076,
+      1.4371739795162253,
+      1.514636376484528
+     ],
+     "stepm": [
+      1.0,
+      1.0,
+      1.0,
+      1.0
+     ],
+     "trial": [
+      0.0,
+      1.0,
+      2.0,
+      3.0
+     ]
+    }
+   },
    "walk_forward_folds": {
     "convention": "row of the table where each test starts, trial chosen, annualised Sharpe ratio in and out of sample",
     "units": {
@@ -6756,26 +6944,26 @@
       0.0
      ],
      "in_sample_sharpe": [
-      2.550798813742484,
-      2.124880629109187,
-      2.0167687411320956,
-      0.6170870994149903,
-      1.9514766022526675,
-      1.4082038083324673,
-      2.3508079275889027,
-      1.4256349858298425,
-      2.2369871584439798
+      2.4523339511322026,
+      2.267440981952375,
+      2.05089272410322,
+      0.7779794991907485,
+      1.8558017160116276,
+      1.1426989052182022,
+      2.2838030466048362,
+      1.4889877309104989,
+      2.1834588586779518
      ],
      "out_of_sample_sharpe": [
-      0.7815050784427986,
-      0.6321743567079449,
-      0.48963646678771355,
-      3.6847032413210234,
-      1.2131909259340645,
-      2.5827281483804216,
-      0.6131028241284586,
-      2.781769309982162,
-      -1.6427353241509646
+      1.345903984628986,
+      0.5319351819745588,
+      0.23963288999005908,
+      3.4613846475643517,
+      1.2719070885350825,
+      2.56892555062945,
+      1.0305645062338902,
+      2.253349504362626,
+      0.38064211994910674
      ],
      "test_begin": [
       200.0,

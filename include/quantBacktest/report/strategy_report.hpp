@@ -114,8 +114,13 @@ namespace quantBacktest
         std::vector<std::string> factor_names;
         Index market_factor = npos;
         /// The returns of every trial of the research family (ADR-014), one
-        /// row per period and one column per trial, or empty.
+        /// row per period and one column per trial, or empty. When the table
+        /// has one row per period of the run and a cash rate is given, the
+        /// tests of multiple testing compare each trial with cash.
         MatrixView trials;
+        /// The column of `trials` that is this run, or npos: the run is then
+        /// counted as one more test by the haircut Sharpe ratio.
+        Index chosen_trial = npos;
         std::vector<NamedWindow> crises;
     };
 
@@ -131,6 +136,9 @@ namespace quantBacktest
         Index embargo = 0;
         /// Blocks of the probability of backtest overfitting (even, at most 20).
         Index blocks = 16;
+        /// Largest number of clusters the effective number of trials tries;
+        /// zero is N - 1, as in Lopez de Prado and Lewis (2019).
+        Index max_clusters = 0;
     };
 
     struct ReportConfig

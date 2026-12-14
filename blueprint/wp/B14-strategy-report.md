@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Delivered (issue #36); capacity (B16) and the procedures of B15 add their sections when they arrive |
+| **Status** | Delivered (issue #36); the procedures of B15 are in its validation section (issue #37); capacity (B16) adds its section when it arrives |
 | **Depends on** | B3, B5 (delivered); B15 and B16 add sections as they arrive |
 | **Blocks** | the report page in `quant-modeling` |
 | **Decision** | [ADR-016](../decisions.md#adr-016--the-report-is-data-the-drawing-is-done-by-the-page) |
