@@ -18,6 +18,7 @@ add_executable(quantBacktest_tests
   testFutures.cpp
   testRiskModels.cpp
   testValidation.cpp
+  testReport.cpp
 )
 target_link_libraries(quantBacktest_tests
   PRIVATE

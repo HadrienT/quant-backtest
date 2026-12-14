@@ -145,6 +145,10 @@ namespace quantBacktest
         /// Shares (contracts for a future) held at the end of each day: one
         /// row per day, row-major.
         std::vector<Real> shares;
+        /// Exposure of each position at the end of each day, in currency:
+        /// shares x the price it is marked at x the multiplier. Same layout
+        /// as `shares`. Over `value` it is the weight of the asset.
+        std::vector<Real> exposure;
         Index assets = 0;
         /// Currency per point of each asset: 1 for an equity.
         std::vector<Real> multipliers;

@@ -139,6 +139,7 @@ namespace quantBacktest
                 }
                 result_.stale_positions.reserve(length);
                 result_.shares.reserve(length * assets_);
+                result_.exposure.reserve(length * assets_);
             }
 
             // Interest over the period that ends on day t, on the balance
@@ -812,6 +813,10 @@ namespace quantBacktest
                 result_.turnover.push_back(day_.turnover);
                 result_.stale_positions.push_back(day_.stale);
                 result_.shares.insert(result_.shares.end(), shares_.begin(), shares_.end());
+                for (Index i = 0; i < assets_; ++i)
+                {
+                    result_.exposure.push_back(shares_[i] == 0.0 ? 0.0 : shares_[i] * price_[i] * mult_[i]);
+                }
             }
 
             const MarketData &market_;

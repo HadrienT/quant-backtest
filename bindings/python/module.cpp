@@ -17,6 +17,7 @@
 #include "quantBacktest/inference/performance_report.hpp"
 #include "quantBacktest/inference/sharpe_difference.hpp"
 #include "quantBacktest/metrics/cost_report.hpp"
+#include "quantBacktest/report/strategy_report.hpp"
 #include "quantBacktest/risk_models/pla_test.hpp"
 #include "quantBacktest/risk_models/var_backtest.hpp"
 #include "quantBacktest/validation/cpcv.hpp"
@@ -339,6 +340,7 @@ namespace
         out["turnover"] = toArray(r.turnover);
         out["stale_positions"] = py::array_t<std::uint64_t>(static_cast<py::ssize_t>(days), r.stale_positions.data());
         out["shares"] = toArray(r.shares, days, r.assets);
+        out["exposure"] = toArray(r.exposure, days, r.assets);
         out["initial_margin"] = toArray(r.initial_margin);
         out["maintenance_margin"] = toArray(r.maintenance_margin);
         out["margin_calls"] = fromDates(r.margin_calls);
@@ -1464,6 +1466,420 @@ namespace
         return hash.hex();
     }
 
+    // ---- The strategy report (B14) ----
+
+    py::dict toDict(const qb::Series &s)
+    {
+        py::dict out;
+        if (s.x_unit == "date")
+        {
+            std::vector<qb::Date> days(s.x.size());
+            std::transform(s.x.begin(), s.x.end(), days.begin(), [](double x)
+                           { return static_cast<qb::Date>(x); });
+            out["x"] = fromDates(days);
+        }
+        else
+        {
+            out["x"] = toArray(s.x);
+        }
+        out["y"] = toArray(s.y);
+        if (!s.lower.empty())
+        {
+            out["lower"] = toArray(s.lower);
+            out["upper"] = toArray(s.upper);
+        }
+        out["x_unit"] = s.x_unit;
+        out["unit"] = s.unit;
+        out["convention"] = s.convention;
+        return out;
+    }
+
+    // A date column keeps NaT for an empty cell.
+    py::object column(const qb::TableColumn &c)
+    {
+        if (c.unit != "date")
+        {
+            return toArray(c.values);
+        }
+        py::array_t<std::int64_t> days(static_cast<py::ssize_t>(c.values.size()));
+        for (std::size_t k = 0; k < c.values.size(); ++k)
+        {
+            days.mutable_at(static_cast<py::ssize_t>(k)) =
+                std::isnan(c.values[k]) ? std::numeric_limits<std::int64_t>::min() : static_cast<std::int64_t>(c.values[k]);
+        }
+        return days.attr("astype")("datetime64[D]");
+    }
+
+    py::dict toDict(const qb::Table &t)
+    {
+        py::dict values;
+        py::dict units;
+        for (const qb::TableColumn &c : t.columns)
+        {
+            values[py::str(c.name)] = column(c);
+            units[py::str(c.name)] = c.unit;
+        }
+        py::dict out;
+        out["convention"] = t.convention;
+        out["units"] = units;
+        out["values"] = values;
+        return out;
+    }
+
+    py::dict toDict(const qb::ReportSection &s)
+    {
+        py::dict figures, charts, tables, omitted;
+        for (const qb::NamedEstimate &f : s.figures)
+        {
+            figures[py::str(f.name)] = toDict(f.estimate);
+        }
+        for (const qb::Series &c : s.charts)
+        {
+            charts[py::str(c.name)] = toDict(c);
+        }
+        for (const qb::Table &t : s.tables)
+        {
+            tables[py::str(t.name)] = toDict(t);
+        }
+        for (const qb::OmittedMetric &o : s.omitted)
+        {
+            omitted[py::str(o.name)] = o.reason;
+        }
+        py::dict out;
+        out["figures"] = figures;
+        out["charts"] = charts;
+        out["tables"] = tables;
+        out["omitted"] = omitted;
+        return out;
+    }
+
+    qb::Estimate toEstimate(const py::dict &d)
+    {
+        qb::Estimate e;
+        e.value = py::cast<double>(d["value"]);
+        e.standard_error = py::cast<double>(d["standard_error"]);
+        e.lower = py::cast<double>(d["lower"]);
+        e.upper = py::cast<double>(d["upper"]);
+        e.confidence = py::cast<double>(d["confidence"]);
+        e.method = py::cast<std::string>(d["method"]);
+        e.convention = py::cast<std::string>(d["convention"]);
+        return e;
+    }
+
+    std::vector<qb::NamedWindow> toWindows(const py::object &given)
+    {
+        if (given.is_none())
+        {
+            return qb::reference_crises();
+        }
+        std::vector<qb::NamedWindow> out;
+        for (const py::handle &item : given)
+        {
+            if (py::isinstance<py::dict>(item))
+            {
+                const py::dict d = keysOf(py::reinterpret_borrow<py::object>(item), "crises", {"name", "start", "end"}, {"name", "start", "end"});
+                out.push_back({py::cast<std::string>(d["name"]), toDate(d["start"], "crises start"), toDate(d["end"], "crises end")});
+                continue;
+            }
+            const py::tuple t = py::cast<py::tuple>(item);
+            if (t.size() != 3)
+            {
+                throw qb::Error("each crisis is a dict {name, start, end} or a tuple (name, start, end)");
+            }
+            out.push_back({py::cast<std::string>(t[0]), toDate(t[1], "crises start"), toDate(t[2], "crises end")});
+        }
+        for (const qb::NamedWindow &w : out)
+        {
+            if (w.end < w.start)
+            {
+                throw qb::Error("the crisis '" + w.name + "' ends before it starts");
+            }
+        }
+        return out;
+    }
+
+    // The rows of `given` (one per date of `seriesDates`, or one per date of
+    // the run when no dates are given) at the dates of the run. A date of the
+    // run missing from the series is an error, never a fill.
+    std::vector<double> atRunDates(const std::optional<Array> &given, const char *name, const std::vector<qb::Date> &runDates,
+                                   const std::optional<std::vector<qb::Date>> &seriesDates, bool twoDimensional, std::size_t &cols)
+    {
+        cols = 0;
+        if (!given)
+        {
+            return {};
+        }
+        if (static_cast<std::size_t>(given->ndim()) != (twoDimensional ? 2u : 1u))
+        {
+            throw qb::Error(std::string("'") + name + (twoDimensional ? "' must be a two-dimensional array, one row per date" : "' must be a one-dimensional array"));
+        }
+        const std::size_t rows = static_cast<std::size_t>(given->shape(0));
+        cols = twoDimensional ? static_cast<std::size_t>(given->shape(1)) : 1;
+        const double *data = given->data();
+        std::vector<double> out;
+        out.reserve(runDates.size() * cols);
+        if (!seriesDates)
+        {
+            if (rows != runDates.size())
+            {
+                throw qb::Error(std::string("'") + name + "' has " + std::to_string(rows) + " rows and the run " + std::to_string(runDates.size()) +
+                                " dates: give the dates of the series as 'dates'");
+            }
+            out.assign(data, data + rows * cols);
+            return out;
+        }
+        if (seriesDates->size() != rows)
+        {
+            throw qb::Error(std::string("'") + name + "' must have one row per date of 'dates'");
+        }
+        for (const qb::Date d : runDates)
+        {
+            const auto it = std::lower_bound(seriesDates->begin(), seriesDates->end(), d);
+            if (it == seriesDates->end() || *it != d)
+            {
+                throw qb::Error(std::string("'") + name + "' has no value on " + qb::format_date(d) + ", a date of the run");
+            }
+            const std::size_t row = static_cast<std::size_t>(it - seriesDates->begin());
+            out.insert(out.end(), data + row * cols, data + (row + 1) * cols);
+        }
+        return out;
+    }
+
+    std::vector<double> runSeries(const py::dict &result, const char *key)
+    {
+        const Array array = py::cast<Array>(result[key]);
+        return {array.data(), array.data() + array.size()};
+    }
+
+    // The parameters are in the order of the py::arg list at the bottom.
+    py::dict strategyReport(const py::dict &run, const std::optional<Array> &cashRate, const std::optional<Array> &benchmark, const py::object &dates,
+                            const std::optional<Array> &factors, const py::object &factorNames, const py::object &marketFactor,
+                            const std::optional<Array> &trials, const py::object &crises, const py::object &assets,
+                            std::size_t bootstrapReplications, double meanBlockLength, std::uint64_t seed,
+                            double periodsPerYear, double confidence, double tail, std::size_t rollingWindow, std::size_t autocorrelationLags,
+                            double mppmRiskAversion, double pointsPerYear, std::size_t drawdownPaths, std::size_t weightsShown,
+                            const py::object &neweyWestLags, const py::object &validation, const py::object &script, const py::object &dataFingerprint,
+                            std::size_t threads, const Callback &progress, const Callback &cancel)
+    {
+        // The result of run_allocation, or one backtest result alone.
+        const bool compared = run.contains("strategy");
+        const py::dict strategy = compared ? py::cast<py::dict>(run["strategy"]) : run;
+        const std::vector<qb::Date> runDates = toDates(strategy["dates"], "run dates");
+        const std::vector<double> value = runSeries(strategy, "value");
+        const auto other = [&](const char *key)
+        {
+            return compared && run.contains(key) && !run[key].is_none() ? runSeries(py::cast<py::dict>(run[key]), "value") : std::vector<double>{};
+        };
+        const std::vector<double> gross = other("gross");
+        const std::vector<double> equalWeight = other("equal_weight");
+        const std::vector<double> buyAndHold = other("buy_and_hold");
+        const std::vector<double> costs = strategy.contains("costs") ? runSeries(strategy, "costs") : std::vector<double>{};
+        const std::vector<double> turnover = strategy.contains("turnover") ? runSeries(strategy, "turnover") : std::vector<double>{};
+        std::vector<double> exposure;
+        std::size_t assetCount = 0;
+        if (strategy.contains("exposure"))
+        {
+            const Array e = py::cast<Array>(strategy["exposure"]);
+            if (e.ndim() != 2)
+            {
+                throw qb::Error("the exposure of the run must be a two-dimensional array");
+            }
+            assetCount = static_cast<std::size_t>(e.shape(1));
+            exposure.assign(e.data(), e.data() + e.size());
+        }
+
+        const std::optional<std::vector<qb::Date>> seriesDates = dates.is_none() ? std::nullopt : std::optional(toDates(dates, "dates"));
+        if (seriesDates && !std::is_sorted(seriesDates->begin(), seriesDates->end()))
+        {
+            throw qb::Error("'dates' must be increasing");
+        }
+        std::size_t cols = 0;
+        const std::vector<double> cash = atRunDates(cashRate, "cash_rate", runDates, seriesDates, false, cols);
+        const std::vector<double> bench = atRunDates(benchmark, "benchmark", runDates, seriesDates, false, cols);
+        std::size_t factorCount = 0;
+        const std::vector<double> factorRows = atRunDates(factors, "factors", runDates, seriesDates, true, factorCount);
+
+        qb::ReportInputs in;
+        in.dates = runDates;
+        in.value = value;
+        in.gross_value = gross;
+        in.equal_weight_value = equalWeight;
+        in.buy_and_hold_value = buyAndHold;
+        in.cash_rate = cash;
+        in.benchmark = bench;
+        in.costs = costs;
+        in.turnover = turnover;
+        if (!exposure.empty())
+        {
+            in.exposure = qb::MatrixView(exposure.data(), runDates.size(), assetCount);
+        }
+        if (!assets.is_none())
+        {
+            for (const py::handle &name : assets)
+            {
+                in.asset_names.push_back(py::str(name));
+            }
+        }
+        if (!factorRows.empty())
+        {
+            in.factors = qb::MatrixView(factorRows.data(), runDates.size(), factorCount);
+            if (!factorNames.is_none())
+            {
+                in.factor_names = py::cast<std::vector<std::string>>(factorNames);
+                if (in.factor_names.size() != factorCount)
+                {
+                    throw qb::Error("'factor_names' must name every column of 'factors'");
+                }
+            }
+            if (!marketFactor.is_none())
+            {
+                if (py::isinstance<py::str>(marketFactor))
+                {
+                    const std::string name = py::cast<std::string>(marketFactor);
+                    const auto it = std::find(in.factor_names.begin(), in.factor_names.end(), name);
+                    if (it == in.factor_names.end())
+                    {
+                        throw qb::Error("the market factor '" + name + "' is not in 'factor_names'");
+                    }
+                    in.market_factor = static_cast<std::size_t>(it - in.factor_names.begin());
+                }
+                else
+                {
+                    in.market_factor = py::cast<std::size_t>(marketFactor);
+                }
+            }
+        }
+        else if (!factorNames.is_none() || !marketFactor.is_none())
+        {
+            throw qb::Error("'factor_names' and 'market_factor' need 'factors'");
+        }
+        in.trials = table(trials, "trials");
+        in.crises = toWindows(crises);
+        if (compared && run.contains("cost_summary"))
+        {
+            const py::dict c = py::cast<py::dict>(run["cost_summary"]);
+            qb::CostSummary summary;
+            summary.annualized_turnover = py::cast<double>(c["annualized_turnover"]);
+            summary.annual_cost_bps = py::cast<double>(c["annual_cost_bps"]);
+            if (!c["break_even_cost"].is_none())
+            {
+                summary.break_even_cost = toEstimate(py::cast<py::dict>(c["break_even_cost"]));
+            }
+            in.cost_summary = summary;
+        }
+
+        qb::ReportConfig config;
+        config.performance.periods_per_year = periodsPerYear;
+        config.performance.confidence = confidence;
+        config.performance.tail = tail;
+        config.performance.bootstrap.replications = bootstrapReplications;
+        config.performance.bootstrap.mean_block_length = meanBlockLength;
+        config.performance.bootstrap.seed = seed;
+        config.performance.bootstrap.threads = threads;
+        config.rolling_window = rollingWindow;
+        config.autocorrelation_lags = autocorrelationLags;
+        config.mppm_risk_aversion = mppmRiskAversion;
+        config.points_per_year = pointsPerYear;
+        config.drawdown_paths = drawdownPaths;
+        config.weights_shown = weightsShown;
+        config.newey_west_lags = neweyWestLags.is_none() ? qb::npos : py::cast<std::size_t>(neweyWestLags);
+        if (!validation.is_none())
+        {
+            const py::dict v = keysOf(validation, "validation", {"train", "test", "groups", "test_groups", "purge", "embargo", "blocks"}, {});
+            const auto take = [&v](const char *key, std::size_t &target)
+            {
+                if (v.contains(key))
+                {
+                    target = py::cast<std::size_t>(v[key]);
+                }
+            };
+            take("train", config.validation.train);
+            take("test", config.validation.test);
+            take("groups", config.validation.groups);
+            take("test_groups", config.validation.test_groups);
+            take("purge", config.validation.purge);
+            take("embargo", config.validation.embargo);
+            take("blocks", config.validation.blocks);
+        }
+
+        const Control control(progress, cancel);
+        qb::StrategyReport report;
+        {
+            const py::gil_scoped_release release;
+            report = qb::strategy_report(in, config, control.get());
+        }
+
+        py::dict out;
+        py::list names;
+        for (const qb::ReportSection &s : report.sections)
+        {
+            names.append(s.name);
+            out[py::str(s.name)] = toDict(s);
+        }
+        py::dict omitted;
+        for (const qb::OmittedMetric &o : report.omitted)
+        {
+            omitted[py::str(o.name)] = o.reason;
+        }
+
+        // What the engine does not know: the script, the data, the wheel.
+        py::dict identity = out["identity"];
+        py::dict identityOmitted = identity["omitted"];
+        const auto given = [&](const char *key, const py::object &object, const char *reason)
+        {
+            if (object.is_none())
+            {
+                identityOmitted[key] = reason;
+                omitted[py::str(std::string("identity.") + key)] = reason;
+            }
+            else
+            {
+                identity[key] = object;
+            }
+        };
+        given("script", script, "no script was given: strategies described in a sentence come with work package B11");
+        given("data_fingerprint", dataFingerprint, "no fingerprint of the data was given (see fingerprint())");
+        given("conventions", compared && run.contains("conventions") ? py::object(run["conventions"]) : py::object(py::none()),
+              "the run carries no conventions");
+        const qb::BuildInfo &b = qb::build_info();
+        py::dict info;
+        info["version"] = std::string(b.version);
+        info["git_sha"] = std::string(b.git_sha);
+        identity["build_info"] = info;
+        py::dict settings;
+        settings["periods_per_year"] = periodsPerYear;
+        settings["confidence"] = confidence;
+        settings["tail"] = tail;
+        settings["bootstrap_replications"] = bootstrapReplications;
+        settings["mean_block_length"] = meanBlockLength;
+        settings["seed"] = seed;
+        settings["rolling_window"] = rollingWindow;
+        settings["autocorrelation_lags"] = autocorrelationLags;
+        settings["mppm_risk_aversion"] = mppmRiskAversion;
+        settings["points_per_year"] = pointsPerYear;
+        settings["drawdown_paths"] = drawdownPaths;
+        settings["weights_shown"] = weightsShown;
+        settings["newey_west_lags"] = neweyWestLags;
+        py::dict v;
+        v["train"] = config.validation.train;
+        v["test"] = config.validation.test;
+        v["groups"] = config.validation.groups;
+        v["test_groups"] = config.validation.test_groups;
+        v["purge"] = config.validation.purge;
+        v["embargo"] = config.validation.embargo;
+        v["blocks"] = config.validation.blocks;
+        settings["validation"] = v;
+        identity["settings"] = settings;
+
+        py::dict quality;
+        quality["issues"] = compared && run.contains("quality") ? py::object(run["quality"]) : py::object(py::list());
+        names.append("data_quality");
+        out["data_quality"] = quality;
+        out["sections"] = names;
+        out["omitted"] = omitted;
+        return out;
+    }
+
 } // namespace
 
 PYBIND11_MODULE(quantbacktest, m)
@@ -1551,6 +1967,68 @@ PYBIND11_MODULE(quantbacktest, m)
           "Returns a dict: observations, periods_per_year, years, metrics (name to value,\n"
           "standard_error, lower, upper, confidence, method, convention), omitted (name to\n"
           "reason), t_statistic, probabilistic_sharpe_ratio, minimum_track_record_years.");
+
+    m.def("strategy_report", &strategyReport,
+          py::arg("run"),
+          py::kw_only(),
+          py::arg("cash_rate") = py::none(), py::arg("benchmark") = py::none(), py::arg("dates") = py::none(),
+          py::arg("factors") = py::none(), py::arg("factor_names") = py::none(), py::arg("market_factor") = py::none(),
+          py::arg("trials") = py::none(), py::arg("crises") = py::none(), py::arg("assets") = py::none(),
+          py::arg("bootstrap_replications"), py::arg("mean_block_length"), py::arg("seed"),
+          py::arg("periods_per_year") = 252.0, py::arg("confidence") = 0.95, py::arg("tail") = 0.05,
+          py::arg("rolling_window") = 252, py::arg("autocorrelation_lags") = 10, py::arg("mppm_risk_aversion") = 3.0,
+          py::arg("points_per_year") = 52.0, py::arg("drawdown_paths") = 5000, py::arg("weights_shown") = 10,
+          py::arg("newey_west_lags") = py::none(), py::arg("validation") = py::none(),
+          py::arg("script") = py::none(), py::arg("data_fingerprint") = py::none(),
+          py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
+          "The report of a strategy run (work package B14, ADR-016): every figure with its\n"
+          "interval and convention, every chart as a series of numbers.\n\n"
+          "run: the result of run_allocation, or one backtest result (its 'strategy' entry).\n"
+          "cash_rate, benchmark: simple rate and benchmark return of each period, the value\n"
+          "    at a date being that of the period ending there; factors: factor returns, one\n"
+          "    row per date, named by factor_names; market_factor: the name or column of the\n"
+          "    market excess return, for the timing regressions. They have one row per date\n"
+          "    of the run, or one per date of 'dates', where every date of the run must be.\n"
+          "trials: returns of every trial of the research family (ADR-014), one column per\n"
+          "    trial (run_allocation_grid()['returns'] without its first row); without it the\n"
+          "    validation section is omitted, never computed on one trial.\n"
+          "crises: list of {name, start, end} (or tuples); None uses reference_crises(),\n"
+          "    [] none. assets: the names of the columns of the exposure.\n"
+          "bootstrap_replications, mean_block_length, seed: the stationary bootstrap of every\n"
+          "    interval that has no analytical form, and the seed of the drawdown simulation.\n"
+          "rolling_window: periods of the rolling charts. autocorrelation_lags: lags of the\n"
+          "    smoothing section. mppm_risk_aversion: 3 in Goetzmann et al. (2007).\n"
+          "points_per_year: charts over time keep at most this many points a year, plus the\n"
+          "    first, the last, the minimum and the maximum of each series.\n"
+          "drawdown_paths: random walks of the expected maximum drawdown; 0 omits it.\n"
+          "weights_shown: assets of the weights chart shown one by one, the rest summed.\n"
+          "newey_west_lags: None applies newey_west_lag(). validation: dict of train, test\n"
+          "    (walk-forward; default one year and a quarter), groups, test_groups, purge,\n"
+          "    embargo (CPCV; 6, 2, 0, 0: purge at least the lookback of the strategies),\n"
+          "    blocks (PBO; 16).\n"
+          "script, data_fingerprint: copied into the identity section.\n\n"
+          "Returns a dict: 'sections' (the names in order), one entry per section with\n"
+          "figures (name to estimate), charts (name to x, y, lower, upper, x_unit, unit,\n"
+          "convention), tables (name to convention, units and values by column) and omitted\n"
+          "(name to reason); 'data_quality'; and 'omitted', every omission as section.name.");
+
+    m.def(
+        "reference_crises",
+        []()
+        {
+            py::list out;
+            for (const qb::NamedWindow &w : qb::reference_crises())
+            {
+                py::dict item;
+                item["name"] = w.name;
+                item["start"] = py::module_::import("numpy").attr("datetime64")(qb::format_date(w.start), "D");
+                item["end"] = py::module_::import("numpy").attr("datetime64")(qb::format_date(w.end), "D");
+                out.append(item);
+            }
+            return out;
+        },
+        "The crisis windows the report uses by default: from the peak to the trough of the\n"
+        "S&P 500 in 2007-2009, 2011, 2020 and 2022.");
 
     m.def("var_backtest", &varBacktest,
           py::arg("pnl"), py::arg("value_at_risk"),

@@ -1,0 +1,1573 @@
+#include "quantBacktest/report/strategy_report.hpp"
+
+#include "quantBacktest/attribution/factor_regression.hpp"
+#include "quantBacktest/core/error.hpp"
+#include "quantBacktest/core/parallel.hpp"
+#include "quantBacktest/core/random.hpp"
+#include "quantBacktest/inference/sharpe_inference.hpp"
+#include "quantBacktest/metrics/performance.hpp"
+#include "quantBacktest/validation/cpcv.hpp"
+#include "quantBacktest/validation/overfitting.hpp"
+#include "quantBacktest/validation/walk_forward.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <limits>
+#include <numeric>
+#include <sstream>
+
+namespace quantBacktest
+{
+
+    namespace
+    {
+
+        constexpr Real kNaN = std::numeric_limits<Real>::quiet_NaN();
+
+        constexpr const char *kRealized = "realized on the run: an observed quantity, not an estimate, so no sampling interval";
+        constexpr const char *kBootstrap = "percentile interval of the stationary bootstrap (Politis and Romano 1994)";
+
+        std::string number(Real x)
+        {
+            std::ostringstream out;
+            out.precision(4);
+            out << x;
+            return out.str();
+        }
+
+        Estimate exact(Real value, Real confidence, std::string convention)
+        {
+            return {value, 0.0, value, value, confidence, kRealized, std::move(convention)};
+        }
+
+        Estimate normal(Real value, Real se, Real confidence, std::string method, std::string convention)
+        {
+            const Real z = normal_quantile(0.5 + 0.5 * confidence);
+            return {value, se, value - z * se, value + z * se, confidence, std::move(method), std::move(convention)};
+        }
+
+        // A probability or a test statistic: the figure is itself the
+        // statement of uncertainty.
+        Estimate statistic(Real value, Real confidence, std::string method, std::string convention)
+        {
+            return {value, 0.0, value, value, confidence, std::move(method), std::move(convention)};
+        }
+
+        void omit(ReportSection &section, std::string name, std::string reason)
+        {
+            section.omitted.push_back({std::move(name), std::move(reason)});
+        }
+
+        std::vector<Real> slice(std::span<const Real> series, Index first)
+        {
+            return {series.begin() + static_cast<std::ptrdiff_t>(first), series.end()};
+        }
+
+        Real quantileSorted(const std::vector<Real> &sorted, Real p)
+        {
+            const Real position = p * static_cast<Real>(sorted.size() - 1);
+            const Index below = static_cast<Index>(std::floor(position));
+            const Index above = std::min(below + 1, sorted.size() - 1);
+            return sorted[below] + (position - static_cast<Real>(below)) * (sorted[above] - sorted[below]);
+        }
+
+        // Survival function of the chi-square law with `degrees` degrees of
+        // freedom: the regularised upper incomplete gamma Q(k/2, x/2), by its
+        // series below a + 1 and its continued fraction above (Press,
+        // Teukolsky, Vetterling and Flannery, "Numerical Recipes", 3rd ed.,
+        // 2007, section 6.2).
+        Real chiSquareSurvival(Real x, Real degrees)
+        {
+            const Real a = 0.5 * degrees;
+            const Real z = 0.5 * x;
+            if (z <= 0.0)
+            {
+                return 1.0;
+            }
+            const Real logPrefix = a * std::log(z) - z - std::lgamma(a);
+            if (z < a + 1.0)
+            {
+                Real term = 1.0 / a;
+                Real sum = term;
+                for (int n = 1; n < 1000; ++n)
+                {
+                    term *= z / (a + n);
+                    sum += term;
+                    if (std::abs(term) < std::abs(sum) * 1e-16)
+                    {
+                        break;
+                    }
+                }
+                return std::max(0.0, 1.0 - sum * std::exp(logPrefix));
+            }
+            // Lentz's method.
+            constexpr Real tiny = 1e-300;
+            Real b = z + 1.0 - a;
+            Real c = 1.0 / tiny;
+            Real d = 1.0 / b;
+            Real h = d;
+            for (int i = 1; i < 1000; ++i)
+            {
+                const Real an = -i * (i - a);
+                b += 2.0;
+                d = an * d + b;
+                d = std::abs(d) < tiny ? tiny : d;
+                c = b + an / c;
+                c = std::abs(c) < tiny ? tiny : c;
+                d = 1.0 / d;
+                const Real step = d * c;
+                h *= step;
+                if (std::abs(step - 1.0) < 1e-16)
+                {
+                    break;
+                }
+            }
+            return std::exp(logPrefix) * h;
+        }
+
+        std::array<int, 2> yearMonth(Date date)
+        {
+            const std::chrono::year_month_day ymd{std::chrono::sys_days{std::chrono::days{date}}};
+            return {static_cast<int>(ymd.year()), static_cast<int>(static_cast<unsigned>(ymd.month()))};
+        }
+
+        // Everything the sections share, computed once.
+        struct Context
+        {
+            const ReportInputs &in;
+            const ReportConfig &config;
+            const RunControl &control;
+            Real confidence = 0.95;
+            Real z = 1.96;
+            Real ppy = 252.0;
+            Index days = 0;
+            // Per period, aligned: period k ends on dates[k + 1].
+            std::vector<Real> returns;
+            std::vector<Real> cash;
+            std::vector<Real> excess;
+            std::vector<Real> benchmark;
+            std::vector<Real> benchmarkExcess;
+            std::vector<Date> periodDates;
+
+            Context(const ReportInputs &inputs, const ReportConfig &cfg, const RunControl &ctl)
+                : in(inputs), config(cfg), control(ctl)
+            {
+            }
+
+            Series overTime(std::string name, std::span<const Date> x, std::vector<Real> y, std::string unit, std::string convention,
+                            const std::vector<Real> &lower = {}, const std::vector<Real> &upper = {}) const
+            {
+                Series s;
+                s.name = std::move(name);
+                s.x_unit = "date";
+                s.unit = std::move(unit);
+                const std::vector<Index> keep = sample_indices(y, ppy, config.points_per_year);
+                std::ostringstream text;
+                text << convention << "; sampled to at most " << number(config.points_per_year)
+                     << " points a year (the last period of each bucket, plus the first, the last, the minimum and the maximum)";
+                s.convention = text.str();
+                for (const Index k : keep)
+                {
+                    s.x.push_back(static_cast<Real>(x[k]));
+                    s.y.push_back(y[k]);
+                    if (!lower.empty())
+                    {
+                        s.lower.push_back(lower[k]);
+                        s.upper.push_back(upper[k]);
+                    }
+                }
+                return s;
+            }
+        };
+
+        // ---- Identity ----
+
+        ReportSection identity(const Context &c)
+        {
+            ReportSection s{"identity", {}, {}, {}, {}};
+            Table window{"data_window", "first and last date of the run, number of closes and of returns, length in years", {}};
+            window.columns.push_back({"first_date", "date", {static_cast<Real>(c.in.dates.front())}});
+            window.columns.push_back({"last_date", "date", {static_cast<Real>(c.in.dates.back())}});
+            window.columns.push_back({"closes", "count", {static_cast<Real>(c.days)}});
+            window.columns.push_back({"returns", "count", {static_cast<Real>(c.returns.size())}});
+            window.columns.push_back({"years", "years", {static_cast<Real>(c.returns.size()) / c.ppy}});
+            s.tables.push_back(std::move(window));
+            return s;
+        }
+
+        // ---- Headline ----
+
+        struct Resampled
+        {
+            // Bootstrap replications, one row each: Sharpe ratio (annualised),
+            // hit rate, gain over loss, MPPM of the strategy, MPPM of the
+            // benchmark.
+            std::vector<Real> table;
+            Index replications = 0;
+            static constexpr Index columns = 5;
+
+            std::vector<Real> column(Index j) const
+            {
+                std::vector<Real> out(replications);
+                for (Index b = 0; b < replications; ++b)
+                {
+                    out[b] = table[b * columns + j];
+                }
+                return out;
+            }
+        };
+
+        Resampled resample(const Context &c)
+        {
+            Resampled out;
+            const BootstrapConfig &bootstrap = c.config.performance.bootstrap;
+            out.replications = bootstrap.replications;
+            if (out.replications == 0)
+            {
+                return out;
+            }
+            const Index n = c.returns.size();
+            const Real rho = c.config.mppm_risk_aversion;
+            const bool withBenchmark = !c.benchmark.empty();
+            const BootstrapStatistic statistic = [&c, n, rho, withBenchmark](std::span<const Index> indices, std::span<Real> values)
+            {
+                std::vector<Real> r(n), rf(n), ex(n), b(withBenchmark ? n : 0);
+                for (Index k = 0; k < n; ++k)
+                {
+                    r[k] = c.returns[indices[k]];
+                    rf[k] = c.cash[indices[k]];
+                    ex[k] = c.excess[indices[k]];
+                    if (withBenchmark)
+                    {
+                        b[k] = c.benchmark[indices[k]];
+                    }
+                }
+                values[0] = sharpe_ratio(ex) * std::sqrt(c.ppy);
+                values[1] = win_rate(r);
+                values[2] = gain_loss_ratio(r);
+                values[3] = mppm(r, rf, rho, c.ppy);
+                values[4] = withBenchmark ? mppm(b, rf, rho, c.ppy) : kNaN;
+            };
+            out.table = stationary_bootstrap(n, Resampled::columns, statistic, bootstrap, c.control);
+            return out;
+        }
+
+        // A figure whose only interval is the bootstrap one.
+        void bootstrapped(ReportSection &s, const Context &c, const Resampled &boot, Index column, const char *name, Real value,
+                          std::string convention)
+        {
+            if (std::isnan(value))
+            {
+                omit(s, name, "not defined on this run");
+                return;
+            }
+            if (boot.replications == 0)
+            {
+                omit(s, name, "no bootstrap replication was asked for: no interval");
+                return;
+            }
+            const BootstrapInterval interval = percentile_interval(boot.column(column), c.confidence);
+            if (std::isnan(interval.lower))
+            {
+                omit(s, name, "not defined on some bootstrap resamples: no interval");
+                return;
+            }
+            s.figures.push_back({name, {value, interval.standard_error, interval.lower, interval.upper, c.confidence, kBootstrap, std::move(convention)}});
+        }
+
+        // Shares of `values` in `bins` bins of equal width between their
+        // extremes: x is the centre of each bin.
+        Series histogram(std::string name, std::vector<Real> values, Index bins, std::string unit, std::string convention)
+        {
+            Series s;
+            s.name = std::move(name);
+            s.x_unit = std::move(unit);
+            s.unit = "share of the observations";
+            s.convention = std::move(convention);
+            values.erase(std::remove_if(values.begin(), values.end(), [](Real v)
+                                        { return std::isnan(v); }),
+                         values.end());
+            if (values.empty())
+            {
+                return s;
+            }
+            const auto [lo, hi] = std::minmax_element(values.begin(), values.end());
+            const Real low = *lo;
+            const Real width = *hi > low ? (*hi - low) / static_cast<Real>(bins) : 1.0;
+            std::vector<Real> counts(bins, 0.0);
+            for (const Real v : values)
+            {
+                counts[std::min(bins - 1, static_cast<Index>((v - low) / width))] += 1.0;
+            }
+            for (Index b = 0; b < bins; ++b)
+            {
+                s.x.push_back(low + (static_cast<Real>(b) + 0.5) * width);
+                s.y.push_back(counts[b] / static_cast<Real>(values.size()));
+            }
+            return s;
+        }
+
+        ReportSection headline(const Context &c, const Resampled &boot)
+        {
+            ReportSection s{"headline", {}, {}, {}, {}};
+            const PerformanceReport report = performance_report(c.returns, c.cash, c.benchmark, c.config.performance, c.control);
+            s.figures = report.metrics;
+            s.omitted = report.omitted;
+            s.figures.push_back({"t_statistic", statistic(report.t_statistic, c.confidence, "mean excess return over its standard error (Lo 2002, Mertens 2002)",
+                                                          "per-period Sharpe ratio over its standard error")});
+            s.figures.push_back({"probabilistic_sharpe_ratio",
+                                 statistic(report.probabilistic_sharpe_ratio, c.confidence, "Bailey and Lopez de Prado (2012), threshold zero",
+                                           "probability that the true Sharpe ratio is positive")});
+            s.figures.push_back({"minimum_track_record_years",
+                                 statistic(report.minimum_track_record_years, c.confidence, "Bailey and Lopez de Prado (2012), threshold zero",
+                                           "years of history needed for the probabilistic Sharpe ratio to reach the confidence level")});
+            if (boot.replications == 0)
+            {
+                omit(s, "sharpe_bootstrap_distribution", "no bootstrap replication was asked for");
+            }
+            else
+            {
+                s.charts.push_back(histogram("sharpe_bootstrap_distribution", boot.column(0), 40, "annualised Sharpe ratio",
+                                             "distribution of the annualised Sharpe ratio over the stationary bootstrap resamples, 40 bins"));
+            }
+            return s;
+        }
+
+        // ---- Wealth ----
+
+        std::vector<Real> logWealth(std::span<const Real> values)
+        {
+            std::vector<Real> out(values.size());
+            for (Index t = 0; t < values.size(); ++t)
+            {
+                out[t] = std::log(values[t] / values[0]);
+            }
+            return out;
+        }
+
+        ReportSection wealth(const Context &c)
+        {
+            ReportSection s{"wealth", {}, {}, {}, {}};
+            constexpr const char *unit = "log of the value over the first value";
+            const auto add = [&](const char *name, std::span<const Real> values, const char *what)
+            {
+                if (values.empty())
+                {
+                    omit(s, name, what);
+                    return;
+                }
+                s.charts.push_back(c.overTime(name, c.in.dates, logWealth(values), unit, "log wealth at each close"));
+            };
+            add("strategy", c.in.value, "");
+            add("gross", c.in.gross_value, "the run had no cost, or the gross run was not given");
+            add("equal_weight", c.in.equal_weight_value, "the equal-weight run was not given");
+            add("buy_and_hold", c.in.buy_and_hold_value, "the buy-and-hold run was not given");
+            if (c.benchmark.empty())
+            {
+                omit(s, "benchmark", "no benchmark was given");
+            }
+            else
+            {
+                std::vector<Real> path = cumulative_values(c.benchmark);
+                s.charts.push_back(c.overTime("benchmark", c.in.dates, logWealth(path), unit, "log wealth of the benchmark, compounded from its returns"));
+            }
+            return s;
+        }
+
+        // ---- Drawdowns ----
+
+        ReportSection drawdownSection(const Context &c, Index threads)
+        {
+            ReportSection s{"drawdowns", {}, {}, {}, {}};
+            const std::vector<Real> under = drawdowns(c.in.value);
+            s.charts.push_back(c.overTime("underwater", c.in.dates, under, "return",
+                                          "drawdown at each close, V[t] / max(V[s], s <= t) - 1: its minimum is the maximum drawdown, its last point "
+                                          "the current drawdown"));
+            const Real deepest = *std::min_element(under.begin(), under.end());
+            s.figures.push_back({"max_drawdown", exact(deepest, c.confidence, "deepest drawdown of the run, zero or negative")});
+            s.figures.push_back({"current_drawdown", exact(under.back(), c.confidence, "drawdown at the last close, zero or negative")});
+
+            const std::vector<DrawdownEpisode> episodes = drawdown_episodes(c.in.value);
+            Table table{"deepest", "the five deepest drawdowns: the high before the fall, the low, the first close back at the high (empty if not yet), "
+                                   "the depth, and the periods from the high to the low and to the recovery (to the last close if not recovered)",
+                        {}};
+            table.columns = {{"peak", "date", {}}, {"trough", "date", {}}, {"recovery", "date", {}}, {"depth", "return", {}}, {"periods_to_trough", "periods", {}}, {"length", "periods", {}}};
+            for (Index k = 0; k < std::min<Index>(5, episodes.size()); ++k)
+            {
+                const DrawdownEpisode &e = episodes[k];
+                const bool recovered = e.recovery != npos;
+                table.columns[0].values.push_back(static_cast<Real>(c.in.dates[e.peak]));
+                table.columns[1].values.push_back(static_cast<Real>(c.in.dates[e.trough]));
+                table.columns[2].values.push_back(recovered ? static_cast<Real>(c.in.dates[e.recovery]) : kNaN);
+                table.columns[3].values.push_back(e.depth);
+                table.columns[4].values.push_back(static_cast<Real>(e.trough - e.peak));
+                table.columns[5].values.push_back(static_cast<Real>((recovered ? e.recovery : c.days - 1) - e.peak));
+            }
+            s.tables.push_back(std::move(table));
+
+            if (c.config.drawdown_paths == 0)
+            {
+                omit(s, "expected_max_drawdown", "no simulated path was asked for");
+                omit(s, "max_drawdown_exceedance", "no simulated path was asked for");
+                return s;
+            }
+            std::vector<Real> logReturns(c.returns.size());
+            for (Index k = 0; k < logReturns.size(); ++k)
+            {
+                logReturns[k] = std::log1p(c.returns[k]);
+            }
+            const Real drift = mean(logReturns);
+            const Real volatility = standard_deviation(logReturns);
+            if (!(volatility > 0.0))
+            {
+                omit(s, "expected_max_drawdown", "the run has no volatility");
+                omit(s, "max_drawdown_exceedance", "the run has no volatility");
+                return s;
+            }
+            const Index paths = c.config.drawdown_paths;
+            const ExpectedDrawdown expected = expected_max_drawdown(drift, volatility, logReturns.size(), -std::log1p(deepest), paths,
+                                                                    c.config.performance.bootstrap.seed, threads, c.control);
+            std::ostringstream method;
+            method << "Monte Carlo over " << paths << " Gaussian random walks of " << logReturns.size()
+                   << " steps with the drift and volatility of the log returns (Magdon-Ismail, Atiya, Pratap and Abu-Mostafa 2004, observed once a "
+                      "period); the interval is the simulation error alone, the drift and volatility are taken as known";
+            s.figures.push_back({"expected_max_drawdown",
+                                 normal(std::expm1(-expected.mean), std::exp(-expected.mean) * expected.standard_error, c.confidence, method.str(),
+                                        "maximum drawdown expected of a Brownian motion with the run's drift and volatility, as a simple return: "
+                                        "exp(-E[D]) - 1 with D the maximum drawdown of the log value")});
+            const Real p = expected.exceedance;
+            s.figures.push_back({"max_drawdown_exceedance",
+                                 normal(p, std::sqrt(p * (1.0 - p) / static_cast<Real>(paths)), c.confidence, method.str(),
+                                        "share of the simulated paths with a maximum drawdown at least as deep as the run's: a small share says the "
+                                        "drawdown is deeper than its drift and volatility explain")});
+            return s;
+        }
+
+        // ---- Rolling ----
+
+        ReportSection rolling(const Context &c)
+        {
+            ReportSection s{"rolling", {}, {}, {}, {}};
+            const Index w = c.config.rolling_window;
+            const Index n = c.returns.size();
+            if (w < 3 || n < w)
+            {
+                const std::string reason = "the run has " + std::to_string(n) + " returns, fewer than the rolling window of " + std::to_string(w);
+                for (const char *name : {"sharpe_ratio", "volatility", "beta"})
+                {
+                    omit(s, name, reason);
+                }
+                return s;
+            }
+            const Real annual = std::sqrt(c.ppy);
+            const Index points = n - w + 1;
+            std::vector<Real> sharpe(points), sharpeLow(points), sharpeHigh(points);
+            std::vector<Real> vol(points), volLow(points), volHigh(points);
+            const std::span<const Date> dates(c.periodDates.data() + (w - 1), points);
+            for (Index k = 0; k < points; ++k)
+            {
+                const std::span<const Real> ex(c.excess.data() + k, w);
+                const std::span<const Real> r(c.returns.data() + k, w);
+                const Real sr = sharpe_ratio(ex);
+                const Real kurt = kurtosis(r);
+                const Real se = std::isnan(sr) ? kNaN : sharpe_standard_error(sr, skewness(ex), kurtosis(ex), w);
+                sharpe[k] = sr * annual;
+                sharpeLow[k] = (sr - c.z * se) * annual;
+                sharpeHigh[k] = (sr + c.z * se) * annual;
+                const Real sd = standard_deviation(r);
+                const Real seVol = sd * std::sqrt(std::max(0.0, kurt - 1.0) / (4.0 * static_cast<Real>(w)));
+                vol[k] = sd * annual;
+                volLow[k] = (sd - c.z * seVol) * annual;
+                volHigh[k] = (sd + c.z * seVol) * annual;
+            }
+            const std::string window = "over the last " + std::to_string(w) + " periods";
+            s.charts.push_back(c.overTime("sharpe_ratio", dates, sharpe, "annualised Sharpe ratio",
+                                          "Sharpe ratio of the excess returns " + window +
+                                              "; band: standard error of Lo (2002) with the correction of Mertens (2002), normal",
+                                          sharpeLow, sharpeHigh));
+            s.charts.push_back(c.overTime("volatility", dates, vol, "annualised volatility",
+                                          "standard deviation of the returns " + window +
+                                              "; band: standard error sd sqrt((kurtosis - 1) / (4 n)) of the delta method, normal",
+                                          volLow, volHigh));
+            if (c.benchmarkExcess.empty())
+            {
+                omit(s, "beta", "no benchmark was given");
+                return s;
+            }
+            std::vector<Real> beta(points), betaLow(points), betaHigh(points);
+            for (Index k = 0; k < points; ++k)
+            {
+                Real mx = 0.0, my = 0.0;
+                for (Index j = k; j < k + w; ++j)
+                {
+                    mx += c.benchmarkExcess[j];
+                    my += c.excess[j];
+                }
+                mx /= static_cast<Real>(w);
+                my /= static_cast<Real>(w);
+                Real sxx = 0.0, sxy = 0.0;
+                for (Index j = k; j < k + w; ++j)
+                {
+                    sxx += (c.benchmarkExcess[j] - mx) * (c.benchmarkExcess[j] - mx);
+                    sxy += (c.benchmarkExcess[j] - mx) * (c.excess[j] - my);
+                }
+                const Real b = sxx > 0.0 ? sxy / sxx : kNaN;
+                Real rss = 0.0;
+                for (Index j = k; j < k + w; ++j)
+                {
+                    const Real e = c.excess[j] - my - b * (c.benchmarkExcess[j] - mx);
+                    rss += e * e;
+                }
+                const Real se = std::sqrt(rss / static_cast<Real>(w - 2) / sxx);
+                beta[k] = b;
+                betaLow[k] = b - c.z * se;
+                betaHigh[k] = b + c.z * se;
+            }
+            s.charts.push_back(c.overTime("beta", dates, beta, "beta",
+                                          "slope of the excess return on the benchmark excess return " + window +
+                                              "; band: ordinary least squares standard error, homoskedastic, normal",
+                                          betaLow, betaHigh));
+            return s;
+        }
+
+        // ---- Calendar ----
+
+        ReportSection calendar(const Context &c)
+        {
+            ReportSection s{"calendar", {}, {}, {}, {}};
+            const std::vector<YearReturn> years = calendar_year_returns(c.periodDates, c.returns);
+            Table table{"monthly",
+                        "return of each month, compounded from the returns of the periods that end in it; a month covered in part is compounded over "
+                        "the periods in the data, an empty cell has none. The last column compounds the months of the year",
+                        {}};
+            static constexpr std::array<const char *, 12> names{"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"};
+            table.columns.push_back({"year", "year", {}});
+            for (const char *name : names)
+            {
+                table.columns.push_back({name, "return", {}});
+            }
+            table.columns.push_back({"year_return", "return", {}});
+            for (const YearReturn &year : years)
+            {
+                table.columns[0].values.push_back(year.year);
+                for (Index m = 1; m <= 13; ++m)
+                {
+                    table.columns[m].values.push_back(kNaN);
+                }
+                table.columns[13].values.back() = year.value;
+            }
+            for (Index k = 0; k < c.returns.size(); ++k)
+            {
+                const auto [year, month] = yearMonth(c.periodDates[k]);
+                const Index r = static_cast<Index>(
+                    std::lower_bound(years.begin(), years.end(), year, [](const YearReturn &y, int value)
+                                     { return y.year < value; }) -
+                    years.begin());
+                Real &cell = table.columns[static_cast<Index>(month)].values[r];
+                cell = std::isnan(cell) ? c.returns[k] : (1.0 + cell) * (1.0 + c.returns[k]) - 1.0;
+            }
+            s.tables.push_back(std::move(table));
+            return s;
+        }
+
+        // ---- Distribution ----
+
+        ReportSection distribution(const Context &c, const Resampled &boot)
+        {
+            ReportSection s{"distribution", {}, {}, {}, {}};
+            bootstrapped(s, c, boot, 1, "hit_rate", win_rate(c.returns), "share of the periods with a positive return");
+            bootstrapped(s, c, boot, 2, "gain_loss_ratio", gain_loss_ratio(c.returns), "mean gain over mean absolute loss, per period");
+
+            std::vector<Real> sorted = c.returns;
+            std::sort(sorted.begin(), sorted.end());
+            const Index n = sorted.size();
+            // Freedman and Diaconis, "On the Histogram as a Density Estimator:
+            // L2 Theory", Z. Wahrscheinlichkeitstheorie 57, 1981: bins of
+            // width 2 IQR n^(-1/3), here kept between 10 and 100.
+            const Real iqr = quantileSorted(sorted, 0.75) - quantileSorted(sorted, 0.25);
+            const Real range = sorted.back() - sorted.front();
+            Index bins = 10;
+            if (iqr > 0.0)
+            {
+                bins = static_cast<Index>(std::ceil(range / (2.0 * iqr * std::cbrt(static_cast<Real>(n)))));
+                bins = std::clamp<Index>(bins, 10, 100);
+            }
+            Series hist = histogram("histogram", c.returns, bins, "return",
+                                    "share of the periods by return, bins of Freedman and Diaconis (1981) kept between 10 and 100");
+            // The share a normal law with the same mean and deviation puts
+            // in each bin, for comparison.
+            const Real m = mean(c.returns);
+            const Real sd = standard_deviation(c.returns);
+            Series gauss = hist;
+            gauss.name = "normal";
+            gauss.convention = "share a normal law with the sample mean and standard deviation puts in each bin of the histogram";
+            const Real width = hist.x.size() > 1 ? hist.x[1] - hist.x[0] : 1.0;
+            for (Index b = 0; b < gauss.x.size(); ++b)
+            {
+                gauss.y[b] = sd > 0.0 ? normal_cdf((gauss.x[b] + 0.5 * width - m) / sd) - normal_cdf((gauss.x[b] - 0.5 * width - m) / sd) : kNaN;
+            }
+            s.charts.push_back(std::move(hist));
+            s.charts.push_back(std::move(gauss));
+
+            Series qq;
+            qq.name = "qq";
+            qq.x_unit = "standard normal quantile";
+            qq.unit = "standardised return";
+            qq.convention = "quantile of the standardised returns (minus the mean, over the standard deviation) against the standard normal quantile, "
+                            "at probabilities (j - 1/2) / m, m = min(100, returns): on the diagonal for a normal law";
+            const Index points = std::min<Index>(100, n);
+            if (sd > 0.0)
+            {
+                for (Index j = 1; j <= points; ++j)
+                {
+                    const Real p = (static_cast<Real>(j) - 0.5) / static_cast<Real>(points);
+                    qq.x.push_back(normal_quantile(p));
+                    qq.y.push_back((quantileSorted(sorted, p) - m) / sd);
+                }
+                s.charts.push_back(std::move(qq));
+            }
+            else
+            {
+                omit(s, "qq", "the returns have no dispersion");
+            }
+            return s;
+        }
+
+        // ---- Smoothing ----
+
+        ReportSection smoothing(const Context &c)
+        {
+            ReportSection s{"smoothing", {}, {}, {}, {}};
+            const Index n = c.returns.size();
+            const Index lags = std::min(c.config.autocorrelation_lags, n / 4);
+            if (lags == 0)
+            {
+                omit(s, "autocorrelations", "too few returns");
+                omit(s, "smoothed_sharpe_ratio", "too few returns");
+                return s;
+            }
+            const std::vector<Real> rho = autocorrelations(c.returns, lags);
+            const Real band = c.z / std::sqrt(static_cast<Real>(n));
+            Series chart;
+            chart.name = "autocorrelogram";
+            chart.x_unit = "lag in periods";
+            chart.unit = "autocorrelation";
+            chart.convention = "sample autocorrelation of the returns at each lag; band: +/- z / sqrt(T), the interval of an uncorrelated series";
+            for (Index k = 0; k < lags; ++k)
+            {
+                chart.x.push_back(static_cast<Real>(k + 1));
+                chart.y.push_back(rho[k]);
+                chart.lower.push_back(-band);
+                chart.upper.push_back(band);
+            }
+            s.charts.push_back(std::move(chart));
+            s.figures.push_back({"first_autocorrelation",
+                                 normal(rho[0], 1.0 / std::sqrt(static_cast<Real>(n)), c.confidence,
+                                        "standard error 1 / sqrt(T) of an uncorrelated series (Bartlett 1946)",
+                                        "autocorrelation of the returns at lag 1: positive in smoothed or illiquid returns (Getmansky, Lo and Makarov 2004)")});
+            const Real p = ljung_box_p_value(rho, n);
+            s.figures.push_back({"ljung_box_p_value", statistic(p, c.confidence,
+                                                                "Ljung and Box (1978), chi-square with " + std::to_string(lags) + " degrees of freedom",
+                                                                "probability of autocorrelations at least this large in an uncorrelated series")});
+            if (!(p < 1.0 - c.confidence))
+            {
+                omit(s, "smoothed_sharpe_ratio",
+                     "the autocorrelations are not significant (Ljung-Box p-value " + number(p) + "): the Sharpe ratio of the headline stands");
+                return s;
+            }
+            const Real sr = sharpe_ratio(c.excess);
+            const Real se = sharpe_standard_error(sr, skewness(c.excess), kurtosis(c.excess), n);
+            const Real eta = sharpe_time_aggregation(rho, c.ppy);
+            s.figures.push_back({"smoothed_sharpe_ratio",
+                                 {eta * sr, eta * se, eta * (sr - c.z * se), eta * (sr + c.z * se), c.confidence,
+                                  "the interval of the per-period Sharpe ratio (Lo 2002, Mertens 2002) times eta, eta taken as known",
+                                  "annualised Sharpe ratio eta(q) SR with q the periods per year and the " + std::to_string(lags) +
+                                      " autocorrelations of the returns, zero beyond (Lo 2002; Getmansky, Lo and Makarov 2004, eq. 80)"}});
+            s.figures.push_back({"time_aggregation_factor",
+                                 exact(eta, c.confidence, "eta(q) of Getmansky, Lo and Makarov (2004, eq. 80); sqrt(q) without autocorrelation")});
+            return s;
+        }
+
+        // ---- Manipulation-proof ----
+
+        ReportSection manipulationProof(const Context &c, const Resampled &boot)
+        {
+            ReportSection s{"manipulation_proof", {}, {}, {}, {}};
+            const std::string convention = "annualised certainty-equivalent excess return, in log terms, at relative risk aversion " +
+                                           number(c.config.mppm_risk_aversion) + " (Goetzmann, Ingersoll, Spiegel and Welch 2007, eq. 18)";
+            bootstrapped(s, c, boot, 3, "mppm", mppm(c.returns, c.cash, c.config.mppm_risk_aversion, c.ppy), convention);
+            if (c.benchmark.empty())
+            {
+                omit(s, "mppm_benchmark", "no benchmark was given");
+            }
+            else
+            {
+                bootstrapped(s, c, boot, 4, "mppm_benchmark", mppm(c.benchmark, c.cash, c.config.mppm_risk_aversion, c.ppy), convention + ", of the benchmark");
+            }
+            return s;
+        }
+
+        // ---- Exposure ----
+
+        ReportSection exposure(const Context &c)
+        {
+            ReportSection s{"exposure", {}, {}, {}, {}};
+            if (c.in.exposure.empty())
+            {
+                for (const char *name : {"gross", "net", "positions", "weights", "turnover"})
+                {
+                    omit(s, name, "the exposure of the book was not given");
+                }
+                return s;
+            }
+            const Index assets = c.in.exposure.cols();
+            std::vector<Real> gross(c.days), net(c.days), positions(c.days), meanAbs(assets, 0.0);
+            for (Index t = 0; t < c.days; ++t)
+            {
+                for (Index i = 0; i < assets; ++i)
+                {
+                    const Real w = c.in.exposure(t, i) / c.in.value[t];
+                    gross[t] += std::abs(w);
+                    net[t] += w;
+                    positions[t] += c.in.exposure(t, i) != 0.0 ? 1.0 : 0.0;
+                    meanAbs[i] += std::abs(w);
+                }
+            }
+            const auto average = [](const std::vector<Real> &x)
+            { return std::accumulate(x.begin(), x.end(), 0.0) / static_cast<Real>(x.size()); };
+            s.figures.push_back({"average_gross_exposure", exact(average(gross), c.confidence, "mean over the closes of sum |exposure| / value: the leverage")});
+            s.figures.push_back({"maximum_gross_exposure", exact(*std::max_element(gross.begin(), gross.end()), c.confidence,
+                                                                 "largest sum |exposure| / value over the closes")});
+            s.figures.push_back({"average_net_exposure", exact(average(net), c.confidence, "mean over the closes of sum exposure / value")});
+            s.figures.push_back({"average_positions", exact(average(positions), c.confidence, "mean number of assets held at the close")});
+            if (!c.in.turnover.empty())
+            {
+                std::vector<Real> turnover(c.in.turnover.begin(), c.in.turnover.end());
+                s.figures.push_back({"annualized_turnover", exact(average(turnover) * c.ppy, c.confidence,
+                                                                  "mean daily one-way turnover (half the amount traded over the value) times periods per year")});
+            }
+            else
+            {
+                omit(s, "turnover", "the turnover of the run was not given");
+            }
+            s.charts.push_back(c.overTime("gross", c.in.dates, gross, "fraction of the value", "sum of |exposure| over the value at each close"));
+            s.charts.push_back(c.overTime("net", c.in.dates, net, "fraction of the value", "sum of the exposures over the value at each close"));
+            s.charts.push_back(c.overTime("positions", c.in.dates, positions, "count", "number of assets held at each close"));
+
+            // The assets with the largest mean |weight| one by one, the rest
+            // summed: the chart stays small with a large universe.
+            std::vector<Index> order(assets);
+            std::iota(order.begin(), order.end(), Index{0});
+            std::stable_sort(order.begin(), order.end(), [&](Index a, Index b)
+                             { return meanAbs[a] > meanAbs[b]; });
+            const Index shown = std::min(c.config.weights_shown, assets);
+            std::vector<bool> isShown(assets, false);
+            for (Index k = 0; k < shown; ++k)
+            {
+                const Index i = order[k];
+                if (meanAbs[i] == 0.0)
+                {
+                    break;
+                }
+                isShown[i] = true;
+                std::vector<Real> w(c.days);
+                for (Index t = 0; t < c.days; ++t)
+                {
+                    w[t] = c.in.exposure(t, i) / c.in.value[t];
+                }
+                const std::string name = i < c.in.asset_names.size() ? c.in.asset_names[i] : std::to_string(i);
+                s.charts.push_back(c.overTime("weight " + name, c.in.dates, w, "fraction of the value", "exposure of " + name + " over the value"));
+            }
+            if (shown < assets)
+            {
+                std::vector<Real> rest(c.days, 0.0);
+                for (Index t = 0; t < c.days; ++t)
+                {
+                    for (Index i = 0; i < assets; ++i)
+                    {
+                        rest[t] += isShown[i] ? 0.0 : c.in.exposure(t, i) / c.in.value[t];
+                    }
+                }
+                s.charts.push_back(c.overTime("weight other", c.in.dates, rest, "fraction of the value",
+                                              "summed exposure over the value of the " + std::to_string(assets - shown) + " other assets"));
+            }
+            omit(s, "weights_by_sector", "no sector map is an input of the report yet");
+            return s;
+        }
+
+        // ---- Attribution ----
+
+        // Regression of `y` on the columns of `x` (one row per period), its
+        // figures named "<prefix>alpha" and "<prefix>beta <name>".
+        void regression(ReportSection &s, const Context &c, std::span<const Real> y, const std::vector<std::vector<Real>> &columns,
+                        const std::vector<std::string> &names, const std::string &prefix, const std::string &what)
+        {
+            const Index n = y.size();
+            std::vector<Real> x(n * columns.size());
+            for (Index k = 0; k < n; ++k)
+            {
+                for (Index j = 0; j < columns.size(); ++j)
+                {
+                    x[k * columns.size() + j] = columns[j][k];
+                }
+            }
+            FactorRegressionConfig config;
+            config.periods_per_year = c.ppy;
+            config.confidence = c.confidence;
+            config.newey_west_lags = c.config.newey_west_lags == npos ? newey_west_lag_rule(n) : c.config.newey_west_lags;
+            const FactorRegression fit = factor_regression(y, MatrixView(x.data(), n, columns.size()), config);
+            std::string method = fit.alpha.method;
+            Estimate alpha = fit.alpha;
+            alpha.convention = "annualised intercept of the " + what + ": " + alpha.convention;
+            s.figures.push_back({prefix + "alpha", alpha});
+            for (Index j = 0; j < names.size(); ++j)
+            {
+                Estimate beta = fit.betas[j];
+                beta.convention = "loading on " + names[j] + " in the " + what;
+                s.figures.push_back({prefix + "beta " + names[j], beta});
+            }
+            s.figures.push_back({prefix + "r_squared", exact(fit.r_squared, c.confidence, "share of the variance of the excess return the " + what + " explains")});
+        }
+
+        ReportSection attribution(const Context &c)
+        {
+            ReportSection s{"attribution", {}, {}, {}, {}};
+            const Index n = c.returns.size();
+            std::vector<std::vector<Real>> factors;
+            std::vector<std::string> names;
+            if (!c.in.factors.empty())
+            {
+                for (Index j = 0; j < c.in.factors.cols(); ++j)
+                {
+                    std::vector<Real> column(n);
+                    for (Index k = 0; k < n; ++k)
+                    {
+                        column[k] = c.in.factors(k + 1, j);
+                    }
+                    factors.push_back(std::move(column));
+                    names.push_back(j < c.in.factor_names.size() ? c.in.factor_names[j] : "factor " + std::to_string(j));
+                }
+                regression(s, c, c.excess, factors, names, "", "factor regression (Fama and French 1993, 2015; Carhart 1997)");
+            }
+            else if (!c.benchmarkExcess.empty())
+            {
+                factors.push_back(c.benchmarkExcess);
+                names.push_back("benchmark");
+                regression(s, c, c.excess, factors, names, "", "regression on the benchmark excess return (CAPM)");
+            }
+            else
+            {
+                for (const char *name : {"alpha", "timing", "rolling_loadings"})
+                {
+                    omit(s, name, "neither factors nor a benchmark were given");
+                }
+                return s;
+            }
+
+            // Market timing, as Goetzmann et al. (2007, appendix D, eq. D1)
+            // set the two side by side: x = g0 + g1 m + g2 w, with w = m^2 for
+            // Treynor and Mazuy (1966) and w = max(-m, 0) for Henriksson and
+            // Merton (1981). g2 > 0 is timing ability.
+            const std::vector<Real> *market = nullptr;
+            if (!c.in.factors.empty() && c.in.market_factor != npos)
+            {
+                market = &factors[c.in.market_factor];
+            }
+            else if (c.in.factors.empty())
+            {
+                market = &factors[0];
+            }
+            if (market == nullptr)
+            {
+                omit(s, "timing", "no factor was named as the market");
+            }
+            else
+            {
+                std::vector<Real> square(n), put(n);
+                for (Index k = 0; k < n; ++k)
+                {
+                    square[k] = (*market)[k] * (*market)[k];
+                    put[k] = std::max(-(*market)[k], 0.0);
+                }
+                const std::string m = c.in.factors.empty() ? "benchmark" : names[c.in.market_factor];
+                regression(s, c, c.excess, {*market, square}, {m, m + " squared"}, "treynor_mazuy ", "Treynor-Mazuy (1966) timing regression");
+                regression(s, c, c.excess, {*market, put}, {m, "max(-" + m + ", 0)"}, "henriksson_merton ", "Henriksson-Merton (1981) timing regression");
+            }
+
+            const Index w = c.config.rolling_window;
+            if (n < w || w <= factors.size() + 1)
+            {
+                omit(s, "rolling_loadings", "the run has fewer returns than the rolling window");
+                return s;
+            }
+            std::vector<Real> x(n * factors.size());
+            for (Index k = 0; k < n; ++k)
+            {
+                for (Index j = 0; j < factors.size(); ++j)
+                {
+                    x[k * factors.size() + j] = factors[j][k];
+                }
+            }
+            const std::vector<Real> betas = rolling_betas(c.excess, MatrixView(x.data(), n, factors.size()), w);
+            const Index points = n - w + 1;
+            const std::span<const Date> dates(c.periodDates.data() + (w - 1), points);
+            for (Index j = 0; j < factors.size(); ++j)
+            {
+                std::vector<Real> y(points);
+                for (Index k = 0; k < points; ++k)
+                {
+                    y[k] = betas[(k + w - 1) * factors.size() + j];
+                }
+                s.charts.push_back(c.overTime("rolling_beta " + names[j], dates, y, "loading",
+                                              "loading on " + names[j] + " over the last " + std::to_string(w) + " periods, ordinary least squares"));
+            }
+            return s;
+        }
+
+        // ---- Costs ----
+
+        ReportSection costs(const Context &c)
+        {
+            ReportSection s{"costs", {}, {}, {}, {}};
+            if (c.in.cost_summary)
+            {
+                const CostSummary &summary = *c.in.cost_summary;
+                s.figures.push_back({"annualized_turnover", exact(summary.annualized_turnover, c.confidence,
+                                                                  "mean daily one-way turnover times periods per year (companion, section 5.2)")});
+                s.figures.push_back({"annual_cost_bps", exact(summary.annual_cost_bps, c.confidence, "costs paid over the value, per year, in basis points")});
+                if (summary.break_even_cost)
+                {
+                    s.figures.push_back({"break_even_cost", *summary.break_even_cost});
+                }
+                else
+                {
+                    omit(s, "break_even_cost", "the run did not trade");
+                }
+            }
+            else
+            {
+                omit(s, "cost_summary", "the cost summary of the run was not given");
+            }
+            if (!c.in.gross_value.empty())
+            {
+                const std::vector<Real> grossReturns = simple_returns(c.in.gross_value);
+                s.figures.push_back({"cost_drag", exact(cagr(grossReturns, c.ppy) - cagr(c.returns, c.ppy), c.confidence,
+                                                        "annualised return of the run without costs minus that of the run with them")});
+                s.charts.push_back(c.overTime("gross", c.in.dates, logWealth(c.in.gross_value), "log of the value over the first value", "log wealth without costs"));
+                s.charts.push_back(c.overTime("net", c.in.dates, logWealth(c.in.value), "log of the value over the first value", "log wealth with costs"));
+            }
+            else
+            {
+                omit(s, "cost_drag", "the run had no cost, or the gross run was not given");
+            }
+            if (!c.in.costs.empty())
+            {
+                std::vector<Real> cumulative(c.days);
+                Real total = 0.0;
+                for (Index t = 0; t < c.days; ++t)
+                {
+                    total += c.in.costs[t];
+                    cumulative[t] = total / c.in.value[0];
+                }
+                s.charts.push_back(c.overTime("cumulative_costs", c.in.dates, cumulative, "fraction of the initial value",
+                                              "costs paid since the start, over the initial value"));
+            }
+            else
+            {
+                omit(s, "cumulative_costs", "the costs of the run were not given");
+            }
+            omit(s, "capacity", "the capacity curve and the break-even capital come with work package B16, not delivered");
+            return s;
+        }
+
+        // ---- Crises ----
+
+        ReportSection crises(const Context &c)
+        {
+            ReportSection s{"crises", {}, {}, {}, {}};
+            if (c.in.crises.empty())
+            {
+                omit(s, "windows", "no window was given");
+                return s;
+            }
+            for (const NamedWindow &window : c.in.crises)
+            {
+                if (window.start < c.in.dates.front() || window.end > c.in.dates.back())
+                {
+                    omit(s, window.name,
+                         "the window " + format_date(window.start) + " to " + format_date(window.end) + " is not covered by the run (" +
+                             format_date(c.in.dates.front()) + " to " + format_date(c.in.dates.back()) + ")");
+                    continue;
+                }
+                const Index first = static_cast<Index>(std::lower_bound(c.in.dates.begin(), c.in.dates.end(), window.start) - c.in.dates.begin());
+                const Index last = static_cast<Index>(std::upper_bound(c.in.dates.begin(), c.in.dates.end(), window.end) - c.in.dates.begin()) - 1;
+                if (last <= first)
+                {
+                    omit(s, window.name, "the window holds fewer than two closes");
+                    continue;
+                }
+                const std::span<const Real> values = c.in.value.subspan(first, last - first + 1);
+                const std::string where = " from the close of " + format_date(c.in.dates[first]) + " to that of " + format_date(c.in.dates[last]);
+                s.figures.push_back({window.name + " return", exact(values.back() / values.front() - 1.0, c.confidence, "return of the run" + where)});
+                s.figures.push_back({window.name + " max_drawdown", exact(max_drawdown(values), c.confidence, "deepest drawdown of the run" + where)});
+                std::vector<Real> path(values.size());
+                for (Index t = 0; t < values.size(); ++t)
+                {
+                    path[t] = values[t] / values[0];
+                }
+                s.charts.push_back(c.overTime(window.name, c.in.dates.subspan(first, path.size()), path, "value over the first value", "wealth of the run" + where));
+                if (c.benchmark.empty())
+                {
+                    continue;
+                }
+                // Periods first .. last - 1 of the per-period series end in
+                // the window.
+                Real growth = 1.0;
+                for (Index k = first; k < last; ++k)
+                {
+                    growth *= 1.0 + c.benchmark[k];
+                }
+                s.figures.push_back({window.name + " benchmark_return", exact(growth - 1.0, c.confidence, "return of the benchmark" + where)});
+                const Index n = last - first;
+                if (n < 3)
+                {
+                    omit(s, window.name + " beta", "fewer than three returns in the window");
+                    continue;
+                }
+                Real mx = 0.0, my = 0.0;
+                for (Index k = first; k < last; ++k)
+                {
+                    mx += c.benchmarkExcess[k];
+                    my += c.excess[k];
+                }
+                mx /= static_cast<Real>(n);
+                my /= static_cast<Real>(n);
+                Real sxx = 0.0, sxy = 0.0;
+                for (Index k = first; k < last; ++k)
+                {
+                    sxx += (c.benchmarkExcess[k] - mx) * (c.benchmarkExcess[k] - mx);
+                    sxy += (c.benchmarkExcess[k] - mx) * (c.excess[k] - my);
+                }
+                if (!(sxx > 0.0))
+                {
+                    omit(s, window.name + " beta", "the benchmark did not move in the window");
+                    continue;
+                }
+                const Real b = sxy / sxx;
+                Real rss = 0.0;
+                for (Index k = first; k < last; ++k)
+                {
+                    const Real e = c.excess[k] - my - b * (c.benchmarkExcess[k] - mx);
+                    rss += e * e;
+                }
+                s.figures.push_back({window.name + " beta", normal(b, std::sqrt(rss / static_cast<Real>(n - 2) / sxx), c.confidence,
+                                                                   "ordinary least squares standard error, homoskedastic, normal interval",
+                                                                   "slope of the excess return on the benchmark excess return" + where)});
+            }
+            return s;
+        }
+
+        // ---- Validation ----
+
+        ReportSection validation(const Context &c)
+        {
+            ReportSection s{"validation", {}, {}, {}, {}};
+            const MatrixView trials = c.in.trials;
+            if (trials.empty() || trials.cols() < 2)
+            {
+                const std::string reason = trials.empty() ? "no table of trials was given: a deflated Sharpe ratio needs every trial of the research family"
+                                                          : "one trial only: there is nothing to correct for, and a deflated Sharpe ratio on one trial "
+                                                            "would not be a correction";
+                for (const char *name : {"deflated_sharpe_ratio", "walk_forward", "cpcv", "probability_of_backtest_overfitting"})
+                {
+                    omit(s, name, reason);
+                }
+                return s;
+            }
+            const Index rows = trials.rows();
+            const Index cols = trials.cols();
+            const Real annual = std::sqrt(c.ppy);
+            const std::string family = std::to_string(cols) + " trials of " + std::to_string(rows) + " periods";
+
+            // The run's own Sharpe ratio, deflated by the number of trials and
+            // the dispersion of their Sharpe ratios (Bailey and Lopez de
+            // Prado 2014).
+            std::vector<Real> sharpes(cols);
+            for (Index j = 0; j < cols; ++j)
+            {
+                std::vector<Real> column(rows);
+                for (Index t = 0; t < rows; ++t)
+                {
+                    column[t] = trials(t, j);
+                }
+                sharpes[j] = sharpe_ratio(column);
+            }
+            const Real deviation = standard_deviation(sharpes);
+            const Real sr = sharpe_ratio(c.excess);
+            const Real threshold = expected_maximum_sharpe(cols, deviation);
+            s.figures.push_back({"trials", exact(static_cast<Real>(cols), c.confidence, "number of trials of the research family (columns of the table)")});
+            s.figures.push_back({"expected_maximum_sharpe",
+                                 statistic(threshold * annual, c.confidence, "Bailey and Lopez de Prado (2014), from the " + family,
+                                           "annualised Sharpe ratio the best of that many trials of no skill reaches on average")});
+            s.figures.push_back({"deflated_sharpe_ratio",
+                                 statistic(deflated_sharpe_ratio(sr, skewness(c.excess), kurtosis(c.excess), c.excess.size(), cols, deviation), c.confidence,
+                                           "Bailey and Lopez de Prado (2014): the probabilistic Sharpe ratio of the run at the expected maximum of the " + family,
+                                           "probability that the run's true Sharpe ratio is positive, given the trials made")});
+            try
+            {
+                const DeflatedSharpe best = deflated_sharpe_of_best(trials);
+                s.figures.push_back({"best_trial_deflated_sharpe_ratio",
+                                     statistic(best.deflated_sharpe_ratio, c.confidence, "Bailey and Lopez de Prado (2014), on the best column of the " + family,
+                                               "probability that the true Sharpe ratio of the best trial is positive")});
+            }
+            catch (const Error &e)
+            {
+                omit(s, "best_trial_deflated_sharpe_ratio", e.what());
+            }
+
+            const ValidationSettings &v = c.config.validation;
+            try
+            {
+                WalkForwardConfig config;
+                config.train = v.train == 0 ? static_cast<Index>(std::lround(c.ppy)) : v.train;
+                config.test = v.test == 0 ? std::max<Index>(1, static_cast<Index>(std::lround(c.ppy / 4.0))) : v.test;
+                config.periods_per_year = c.ppy;
+                const WalkForwardResult wf = walk_forward(trials, config);
+                const Estimate oos = sharpe_estimate(wf.returns, c.ppy, c.confidence);
+                Estimate figure = oos;
+                figure.convention = "annualised Sharpe ratio of the walk-forward returns: the trial chosen on each " + std::to_string(config.train) +
+                                    " periods, applied to the next " + std::to_string(config.test);
+                s.figures.push_back({"walk_forward_sharpe_ratio", figure});
+                Table folds{"walk_forward_folds", "row of the table where each test starts, trial chosen, annualised Sharpe ratio in and out of sample", {}};
+                folds.columns = {{"test_begin", "row", {}}, {"chosen", "trial", {}}, {"in_sample_sharpe", "annualised Sharpe ratio", {}}, {"out_of_sample_sharpe", "annualised Sharpe ratio", {}}};
+                for (const WalkForwardFold &fold : wf.folds)
+                {
+                    folds.columns[0].values.push_back(static_cast<Real>(fold.test_begin));
+                    folds.columns[1].values.push_back(static_cast<Real>(fold.chosen));
+                    folds.columns[2].values.push_back(fold.in_sample_sharpe);
+                    folds.columns[3].values.push_back(fold.out_of_sample_sharpe);
+                }
+                s.tables.push_back(std::move(folds));
+            }
+            catch (const Error &e)
+            {
+                omit(s, "walk_forward", e.what());
+            }
+            try
+            {
+                CpcvConfig config;
+                config.groups = v.groups;
+                config.test_groups = v.test_groups;
+                config.purge = v.purge;
+                config.embargo = v.embargo;
+                config.periods_per_year = c.ppy;
+                const CpcvResult cv = combinatorial_purged_cv(trials, config);
+                std::vector<Real> sorted = cv.path_sharpes;
+                std::sort(sorted.begin(), sorted.end());
+                const std::string setup = std::to_string(cv.paths) + " paths of " + std::to_string(v.groups) + " groups, " + std::to_string(v.test_groups) +
+                                          " held out, purge " + std::to_string(v.purge) + " and embargo " + std::to_string(v.embargo) + " periods";
+                s.figures.push_back({"cpcv_median_path_sharpe",
+                                     {quantileSorted(sorted, 0.5), 0.0, quantileSorted(sorted, 0.5 - 0.5 * c.confidence),
+                                      quantileSorted(sorted, 0.5 + 0.5 * c.confidence), c.confidence,
+                                      "spread of the out-of-sample paths of combinatorial purged cross-validation (Lopez de Prado 2018), " + setup +
+                                          ": the paths share their data, so the bounds are quantiles, not a confidence interval",
+                                      "median annualised Sharpe ratio of the rebuilt out-of-sample paths"}});
+                Series scatter;
+                scatter.name = "in_sample_vs_out_of_sample";
+                scatter.x_unit = "annualised Sharpe ratio in sample";
+                scatter.unit = "annualised Sharpe ratio out of sample";
+                scatter.convention = "for each split of the cross-validation, the Sharpe ratio of the trial chosen, on its training and on its test rows";
+                scatter.x = cv.in_sample_sharpes;
+                scatter.y = cv.out_of_sample_sharpes;
+                s.charts.push_back(std::move(scatter));
+            }
+            catch (const Error &e)
+            {
+                omit(s, "cpcv", e.what());
+            }
+            try
+            {
+                const BacktestOverfitting pbo = probability_of_backtest_overfitting(trials, v.blocks);
+                s.figures.push_back({"probability_of_backtest_overfitting",
+                                     statistic(pbo.probability, c.confidence,
+                                               "Bailey, Borwein, Lopez de Prado and Zhu (2017), " + std::to_string(pbo.splits) + " splits of " +
+                                                   std::to_string(v.blocks) + " blocks: a frequency over splits that share their data",
+                                               "share of the splits where the trial best in sample ranks below the median out of sample")});
+                s.charts.push_back(histogram("pbo_logits", pbo.logits, 20, "logit of the out-of-sample rank",
+                                             "distribution over the splits of ln(w / (1 - w)), w the out-of-sample rank of the in-sample champion"));
+            }
+            catch (const Error &e)
+            {
+                omit(s, "probability_of_backtest_overfitting", e.what());
+            }
+            return s;
+        }
+
+        void check(std::span<const Real> series, Index days, const char *name)
+        {
+            if (!series.empty() && series.size() != days)
+            {
+                throw Error(std::string("strategy report: ") + name + " must have one value per date of the run");
+            }
+        }
+
+    } // namespace
+
+    const Estimate *ReportSection::figure(const std::string &figure_name) const noexcept
+    {
+        for (const NamedEstimate &f : figures)
+        {
+            if (f.name == figure_name)
+            {
+                return &f.estimate;
+            }
+        }
+        return nullptr;
+    }
+
+    const Series *ReportSection::chart(const std::string &chart_name) const noexcept
+    {
+        for (const Series &c : charts)
+        {
+            if (c.name == chart_name)
+            {
+                return &c;
+            }
+        }
+        return nullptr;
+    }
+
+    const Table *ReportSection::table(const std::string &table_name) const noexcept
+    {
+        for (const Table &t : tables)
+        {
+            if (t.name == table_name)
+            {
+                return &t;
+            }
+        }
+        return nullptr;
+    }
+
+    const ReportSection *StrategyReport::section(const std::string &name) const noexcept
+    {
+        for (const ReportSection &s : sections)
+        {
+            if (s.name == name)
+            {
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    std::vector<NamedWindow> reference_crises()
+    {
+        using std::chrono::day;
+        using std::chrono::month;
+        using std::chrono::year;
+        const auto d = [](int y, unsigned m, unsigned dd)
+        { return static_cast<Date>(std::chrono::sys_days{year{y} / month{m} / day{dd}}.time_since_epoch().count()); };
+        return {
+            {"global_financial_crisis", d(2007, 10, 9), d(2009, 3, 9)},
+            {"us_downgrade_2011", d(2011, 4, 29), d(2011, 10, 3)},
+            {"covid_crash", d(2020, 2, 19), d(2020, 3, 23)},
+            {"inflation_2022", d(2022, 1, 3), d(2022, 10, 12)},
+        };
+    }
+
+    std::vector<Index> sample_indices(std::span<const Real> y, Real periods_per_year, Real points_per_year)
+    {
+        const Index n = y.size();
+        if (n == 0)
+        {
+            return {};
+        }
+        if (!(points_per_year > 0.0) || !(periods_per_year > 0.0))
+        {
+            throw Error("chart sampling: the points per year and the periods per year must be positive");
+        }
+        const Index bucket = std::max<Index>(1, static_cast<Index>(std::ceil(periods_per_year / points_per_year)));
+        std::vector<Index> keep;
+        keep.push_back(0);
+        for (Index t = bucket - 1; t < n; t += bucket)
+        {
+            keep.push_back(t);
+        }
+        keep.push_back(n - 1);
+        Index low = npos, high = npos;
+        for (Index t = 0; t < n; ++t)
+        {
+            if (std::isnan(y[t]))
+            {
+                continue;
+            }
+            if (low == npos || y[t] < y[low])
+            {
+                low = t;
+            }
+            if (high == npos || y[t] > y[high])
+            {
+                high = t;
+            }
+        }
+        if (low != npos)
+        {
+            keep.push_back(low);
+            keep.push_back(high);
+        }
+        std::sort(keep.begin(), keep.end());
+        keep.erase(std::unique(keep.begin(), keep.end()), keep.end());
+        return keep;
+    }
+
+    std::vector<DrawdownEpisode> drawdown_episodes(std::span<const Real> values)
+    {
+        std::vector<DrawdownEpisode> out;
+        if (values.empty())
+        {
+            return out;
+        }
+        Index peak = 0;
+        bool under = false;
+        DrawdownEpisode current;
+        for (Index t = 1; t < values.size(); ++t)
+        {
+            if (values[t] >= values[peak])
+            {
+                if (under)
+                {
+                    current.recovery = t;
+                    out.push_back(current);
+                    under = false;
+                }
+                peak = t;
+                continue;
+            }
+            if (!under)
+            {
+                under = true;
+                current = {peak, t, npos, values[t] / values[peak] - 1.0};
+            }
+            else if (values[t] < values[current.trough])
+            {
+                current.trough = t;
+                current.depth = values[t] / values[peak] - 1.0;
+            }
+        }
+        if (under)
+        {
+            out.push_back(current);
+        }
+        std::stable_sort(out.begin(), out.end(), [](const DrawdownEpisode &a, const DrawdownEpisode &b)
+                         { return a.depth < b.depth; });
+        return out;
+    }
+
+    ExpectedDrawdown expected_max_drawdown(Real drift, Real volatility, Index periods, Real observed, Index paths, std::uint64_t seed, Index threads,
+                                           const RunControl &control)
+    {
+        if (paths < 2 || periods == 0 || !(volatility >= 0.0))
+        {
+            throw Error("expected maximum drawdown: needs two paths, one period and a volatility that is not negative");
+        }
+        std::vector<Real> deepest(paths);
+        parallel_for(paths, threads, control,
+                     [&](Index p)
+                     {
+                         Random random(seed, p);
+                         Real x = 0.0;
+                         Real high = 0.0;
+                         Real worst = 0.0;
+                         for (Index t = 0; t < periods; ++t)
+                         {
+                             x += drift + volatility * random.normal();
+                             high = std::max(high, x);
+                             worst = std::max(worst, high - x);
+                         }
+                         deepest[p] = worst;
+                     });
+        ExpectedDrawdown out;
+        Real exceed = 0.0;
+        for (const Real d : deepest)
+        {
+            exceed += d >= observed ? 1.0 : 0.0;
+        }
+        out.mean = mean(deepest);
+        out.standard_error = standard_deviation(deepest) / std::sqrt(static_cast<Real>(paths));
+        out.exceedance = exceed / static_cast<Real>(paths);
+        return out;
+    }
+
+    std::vector<Real> autocorrelations(std::span<const Real> x, Index lags)
+    {
+        const Index n = x.size();
+        if (lags >= n)
+        {
+            throw Error("autocorrelations: fewer observations than lags");
+        }
+        const Real m = mean(x);
+        Real variance = 0.0;
+        for (const Real v : x)
+        {
+            variance += (v - m) * (v - m);
+        }
+        std::vector<Real> out(lags, kNaN);
+        if (!(variance > 0.0))
+        {
+            return out;
+        }
+        for (Index k = 1; k <= lags; ++k)
+        {
+            Real sum = 0.0;
+            for (Index t = k; t < n; ++t)
+            {
+                sum += (x[t] - m) * (x[t - k] - m);
+            }
+            out[k - 1] = sum / variance;
+        }
+        return out;
+    }
+
+    Real ljung_box_p_value(std::span<const Real> autocorrelations, Index observations)
+    {
+        const Real n = static_cast<Real>(observations);
+        Real q = 0.0;
+        for (Index k = 0; k < autocorrelations.size(); ++k)
+        {
+            const Real rho = autocorrelations[k];
+            q += rho * rho / (n - static_cast<Real>(k + 1));
+        }
+        q *= n * (n + 2.0);
+        return std::isnan(q) ? kNaN : chiSquareSurvival(q, static_cast<Real>(autocorrelations.size()));
+    }
+
+    Real sharpe_time_aggregation(std::span<const Real> autocorrelations, Real q)
+    {
+        Real sum = 0.0;
+        for (Index k = 1; k <= autocorrelations.size() && static_cast<Real>(k) < q; ++k)
+        {
+            sum += (q - static_cast<Real>(k)) * autocorrelations[k - 1];
+        }
+        const Real inside = q + 2.0 * sum;
+        return inside > 0.0 ? q / std::sqrt(inside) : kNaN;
+    }
+
+    Real mppm(std::span<const Real> returns, std::span<const Real> cash_rate, Real risk_aversion, Real periods_per_year)
+    {
+        if (returns.size() != cash_rate.size() || returns.empty())
+        {
+            throw Error("MPPM: one rate per return");
+        }
+        if (risk_aversion == 1.0)
+        {
+            throw Error("MPPM: a risk aversion of 1 is the limit of the log; give another");
+        }
+        Real sum = 0.0;
+        for (Index t = 0; t < returns.size(); ++t)
+        {
+            const Real ratio = (1.0 + returns[t]) / (1.0 + cash_rate[t]);
+            if (!(ratio > 0.0))
+            {
+                return kNaN;
+            }
+            sum += std::pow(ratio, 1.0 - risk_aversion);
+        }
+        const Real dt = 1.0 / periods_per_year;
+        return std::log(sum / static_cast<Real>(returns.size())) / ((1.0 - risk_aversion) * dt);
+    }
+
+    StrategyReport strategy_report(const ReportInputs &in, const ReportConfig &config, const RunControl &control)
+    {
+        const Index days = in.dates.size();
+        if (days < 5 || in.value.size() != days)
+        {
+            throw Error("strategy report: needs the value of the run at five closes at least, one per date");
+        }
+        for (Index t = 0; t < days; ++t)
+        {
+            if (!(in.value[t] > 0.0))
+            {
+                throw Error("strategy report: the value of the run must stay positive, it is " + number(in.value[t]) + " on " + format_date(in.dates[t]));
+            }
+            if (t > 0 && in.dates[t] <= in.dates[t - 1])
+            {
+                throw Error("strategy report: the dates must be increasing");
+            }
+        }
+        check(in.gross_value, days, "the gross run");
+        check(in.equal_weight_value, days, "the equal-weight run");
+        check(in.buy_and_hold_value, days, "the buy-and-hold run");
+        check(in.cash_rate, days, "the cash rate");
+        check(in.benchmark, days, "the benchmark");
+        check(in.costs, days, "the costs");
+        check(in.turnover, days, "the turnover");
+        if (!in.exposure.empty() && in.exposure.rows() != days)
+        {
+            throw Error("strategy report: the exposure must have one row per date of the run");
+        }
+        if (!in.factors.empty())
+        {
+            if (in.factors.rows() != days)
+            {
+                throw Error("strategy report: the factors must have one row per date of the run");
+            }
+            if (in.market_factor != npos && in.market_factor >= in.factors.cols())
+            {
+                throw Error("strategy report: the market factor is not a column of the factors");
+            }
+        }
+        if (!(config.performance.confidence > 0.0 && config.performance.confidence < 1.0) || !(config.performance.periods_per_year > 0.0))
+        {
+            throw Error("strategy report: the confidence level must be strictly between 0 and 1 and the periods per year positive");
+        }
+
+        Context c(in, config, control);
+        c.confidence = config.performance.confidence;
+        c.z = normal_quantile(0.5 + 0.5 * c.confidence);
+        c.ppy = config.performance.periods_per_year;
+        c.days = days;
+        c.returns = simple_returns(in.value);
+        c.cash = in.cash_rate.empty() ? std::vector<Real>(days - 1, 0.0) : slice(in.cash_rate, 1);
+        c.excess = excess_returns(c.returns, c.cash);
+        if (!in.benchmark.empty())
+        {
+            c.benchmark = slice(in.benchmark, 1);
+            c.benchmarkExcess = excess_returns(c.benchmark, c.cash);
+        }
+        c.periodDates.assign(in.dates.begin() + 1, in.dates.end());
+
+        const Index threads = config.performance.bootstrap.threads;
+        StrategyReport report;
+        report.sections.push_back(identity(c));
+        const Resampled boot = resample(c);
+        control.report(0.4);
+        report.sections.push_back(headline(c, boot));
+        control.report(0.6);
+        report.sections.push_back(wealth(c));
+        report.sections.push_back(drawdownSection(c, threads));
+        control.report(0.8);
+        report.sections.push_back(rolling(c));
+        report.sections.push_back(calendar(c));
+        report.sections.push_back(distribution(c, boot));
+        report.sections.push_back(smoothing(c));
+        report.sections.push_back(manipulationProof(c, boot));
+        report.sections.push_back(exposure(c));
+        report.sections.push_back(attribution(c));
+        report.sections.push_back(costs(c));
+        report.sections.push_back(crises(c));
+        report.sections.push_back(validation(c));
+        for (const ReportSection &section : report.sections)
+        {
+            for (const OmittedMetric &o : section.omitted)
+            {
+                report.omitted.push_back({section.name + "." + o.name, o.reason});
+            }
+        }
+        control.report(1.0);
+        return report;
+    }
+
+} // namespace quantBacktest

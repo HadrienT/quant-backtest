@@ -416,7 +416,7 @@ The bounds no longer hold afterwards. That is finding 5 again.
 
 ## ADR-016 — The report is data; the drawing is done by the page
 
-**Status.** Proposed (B14).
+**Status.** Accepted (B14, issue #36).
 
 **Decision.** `strategy_report()` returns, in one call, every figure with its interval and its
 convention, and every chart **as series**: x, y, the unit and the convention. It returns no image.
