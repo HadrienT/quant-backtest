@@ -288,7 +288,8 @@ namespace quantBacktest
                                                    "manipulation_proof", "exposure", "attribution", "costs", "crises", "validation"}));
         const auto omitted = [&](const std::string &name)
         {
-            return std::any_of(report.omitted.begin(), report.omitted.end(), [&](const OmittedMetric &o) { return o.name == name && !o.reason.empty(); });
+            return std::any_of(report.omitted.begin(), report.omitted.end(), [&](const OmittedMetric &o)
+                               { return o.name == name && !o.reason.empty(); });
         };
         EXPECT_TRUE(omitted("validation.deflated_sharpe_ratio"));
         EXPECT_TRUE(omitted("wealth.benchmark"));

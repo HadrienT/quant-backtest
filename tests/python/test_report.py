@@ -22,7 +22,9 @@ def market(days=700, assets=6, seed=3):
     close = 100.0 * np.cumprod(1.0 + returns, axis=0)
     gap = np.diff(dates).astype("int64")
     cash = np.concatenate([[0.0], 0.02 * gap / 360.0])
-    benchmark = np.concatenate([[0.0], np.diff(close.mean(axis=1)) / close.mean(axis=1)[:-1]])
+    benchmark = np.concatenate(
+        [[0.0], np.diff(close.mean(axis=1)) / close.mean(axis=1)[:-1]]
+    )
     return dates, close, cash, benchmark
 
 
@@ -61,9 +63,19 @@ def full():
         dates,
         close,
         grid=[
-            {"method": "minimum_variance", "lookback": 60, "rebalance": 20, "max_weight": 0.4},
+            {
+                "method": "minimum_variance",
+                "lookback": 60,
+                "rebalance": 20,
+                "max_weight": 0.4,
+            },
             {"method": "equal_weight", "lookback": 60, "rebalance": 20},
-            {"method": "minimum_variance", "lookback": 120, "rebalance": 20, "max_weight": 0.4},
+            {
+                "method": "minimum_variance",
+                "lookback": 120,
+                "rebalance": 20,
+                "max_weight": 0.4,
+            },
             {"method": "risk_parity", "lookback": 60, "rebalance": 20},
         ],
         initial_capital=1e6,
@@ -79,7 +91,10 @@ def full():
         factor_names=["market", "lagged"],
         market_factor="market",
         trials=grid["returns"][1:],
-        crises=[{"name": "covid", "start": "2020-02-19", "end": "2020-03-23"}, ("late", "2030-01-01", "2030-02-01")],
+        crises=[
+            {"name": "covid", "start": "2020-02-19", "end": "2020-03-23"},
+            ("late", "2030-01-01", "2030-02-01"),
+        ],
         validation={"train": 200, "test": 60, "blocks": 8},
     )
     return dates, close, cash, benchmark, run, out
@@ -130,14 +145,42 @@ def test_charts_agree_with_the_figures(full):
     assert math.isclose(under["y"].min(), (value / peak - 1.0).min(), rel_tol=1e-12)
 
     monthly = out["calendar"]["tables"]["monthly"]["values"]
-    months = np.column_stack([monthly[m] for m in ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")])
+    months = np.column_stack(
+        [
+            monthly[m]
+            for m in (
+                "jan",
+                "feb",
+                "mar",
+                "apr",
+                "may",
+                "jun",
+                "jul",
+                "aug",
+                "sep",
+                "oct",
+                "nov",
+                "dec",
+            )
+        ]
+    )
     years = np.nanprod(1.0 + months, axis=1) - 1.0
     assert np.allclose(years, monthly["year_return"], rtol=0, atol=1e-12)
-    assert math.isclose(np.prod(1.0 + monthly["year_return"]), value[-1] / value[0], rel_tol=1e-9)
+    assert math.isclose(
+        np.prod(1.0 + monthly["year_return"]), value[-1] / value[0], rel_tol=1e-9
+    )
 
     wealth = out["wealth"]["charts"]
-    assert set(wealth) == {"strategy", "gross", "equal_weight", "buy_and_hold", "benchmark"}
-    assert math.isclose(wealth["strategy"]["y"][-1], math.log(value[-1] / value[0]), rel_tol=1e-12)
+    assert set(wealth) == {
+        "strategy",
+        "gross",
+        "equal_weight",
+        "buy_and_hold",
+        "benchmark",
+    }
+    assert math.isclose(
+        wealth["strategy"]["y"][-1], math.log(value[-1] / value[0]), rel_tol=1e-12
+    )
     for chart in wealth.values():
         assert len(chart["x"]) <= math.ceil(len(dates) / 252 * 52) + 5
 
@@ -147,7 +190,11 @@ def test_the_engine_reports_the_exposure_of_each_position(full):
     s = run["strategy"]
     assert np.allclose(s["exposure"], s["shares"] * close, rtol=1e-12, atol=1e-9)
     gross = (np.abs(s["exposure"]).sum(axis=1) / s["value"]).mean()
-    assert math.isclose(out["exposure"]["figures"]["average_gross_exposure"]["value"], gross, rel_tol=1e-12)
+    assert math.isclose(
+        out["exposure"]["figures"]["average_gross_exposure"]["value"],
+        gross,
+        rel_tol=1e-12,
+    )
 
 
 def test_validation_needs_more_than_one_trial():
@@ -157,7 +204,14 @@ def test_validation_needs_more_than_one_trial():
     assert without["validation"]["figures"] == {}
     assert "deflated_sharpe_ratio" in without["validation"]["omitted"]
     returns = np.diff(run["strategy"]["value"]) / run["strategy"]["value"][:-1]
-    one = report(run, cash, benchmark, trials=returns[:, None], bootstrap_replications=0, drawdown_paths=0)
+    one = report(
+        run,
+        cash,
+        benchmark,
+        trials=returns[:, None],
+        bootstrap_replications=0,
+        drawdown_paths=0,
+    )
     assert "one trial" in one["validation"]["omitted"]["deflated_sharpe_ratio"]
     # No bootstrap: the figures with only a bootstrap interval are omitted.
     assert "mppm" in without["manipulation_proof"]["omitted"]
@@ -175,17 +229,39 @@ def test_series_are_aligned_by_date_and_a_missing_date_is_an_error():
     wide_bench = np.zeros(len(longer))
     wide_bench[position] = benchmark
     a = report(run, cash, benchmark, bootstrap_replications=0, drawdown_paths=0)
-    b = report(run, wide_cash, wide_bench, dates=longer, bootstrap_replications=0, drawdown_paths=0)
-    assert a["headline"]["figures"]["sharpe_ratio"] == b["headline"]["figures"]["sharpe_ratio"]
+    b = report(
+        run,
+        wide_cash,
+        wide_bench,
+        dates=longer,
+        bootstrap_replications=0,
+        drawdown_paths=0,
+    )
+    assert (
+        a["headline"]["figures"]["sharpe_ratio"]
+        == b["headline"]["figures"]["sharpe_ratio"]
+    )
     with pytest.raises(qb.Error, match="no value on"):
-        report(run, cash[1:], benchmark[1:], dates=dates[1:], bootstrap_replications=0, drawdown_paths=0)
+        report(
+            run,
+            cash[1:],
+            benchmark[1:],
+            dates=dates[1:],
+            bootstrap_replications=0,
+            drawdown_paths=0,
+        )
     with pytest.raises(qb.Error, match="give the dates"):
         report(run, cash[1:], benchmark[1:], bootstrap_replications=0, drawdown_paths=0)
 
 
 def test_reference_crises():
     crises = qb.reference_crises()
-    assert [c["name"] for c in crises] == ["global_financial_crisis", "us_downgrade_2011", "covid_crash", "inflation_2022"]
+    assert [c["name"] for c in crises] == [
+        "global_financial_crisis",
+        "us_downgrade_2011",
+        "covid_crash",
+        "inflation_2022",
+    ]
     assert all(c["start"] < c["end"] for c in crises)
 
 
@@ -211,7 +287,9 @@ def jsonable(x):
 
 
 def compare(expected, actual, path=""):
-    assert type(expected) is type(actual) or (isinstance(expected, (int, float)) and isinstance(actual, (int, float))), path
+    assert type(expected) is type(actual) or (
+        isinstance(expected, (int, float)) and isinstance(actual, (int, float))
+    ), path
     if isinstance(expected, dict):
         assert sorted(expected) == sorted(actual), path
         for k in expected:
@@ -221,7 +299,9 @@ def compare(expected, actual, path=""):
         for k, (e, a) in enumerate(zip(expected, actual)):
             compare(e, a, f"{path}[{k}]")
     elif isinstance(expected, float) or isinstance(actual, float):
-        assert math.isclose(expected, actual, rel_tol=1e-9, abs_tol=1e-12), f"{path}: {expected} != {actual}"
+        assert math.isclose(
+            expected, actual, rel_tol=1e-9, abs_tol=1e-12
+        ), f"{path}: {expected} != {actual}"
     else:
         assert expected == actual, path
 

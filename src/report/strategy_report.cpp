@@ -151,7 +151,8 @@ namespace quantBacktest
             std::vector<Real> benchmarkExcess;
             std::vector<Date> periodDates;
 
-            Context(const ReportInputs &inputs, const ReportConfig &cfg, const RunControl &ctl) : in(inputs), config(cfg), control(ctl)
+            Context(const ReportInputs &inputs, const ReportConfig &cfg, const RunControl &ctl)
+                : in(inputs), config(cfg), control(ctl)
             {
             }
 
@@ -285,7 +286,9 @@ namespace quantBacktest
             s.x_unit = std::move(unit);
             s.unit = "share of the observations";
             s.convention = std::move(convention);
-            values.erase(std::remove_if(values.begin(), values.end(), [](Real v) { return std::isnan(v); }), values.end());
+            values.erase(std::remove_if(values.begin(), values.end(), [](Real v)
+                                        { return std::isnan(v); }),
+                         values.end());
             if (values.empty())
             {
                 return s;
@@ -390,8 +393,7 @@ namespace quantBacktest
             Table table{"deepest", "the five deepest drawdowns: the high before the fall, the low, the first close back at the high (empty if not yet), "
                                    "the depth, and the periods from the high to the low and to the recovery (to the last close if not recovered)",
                         {}};
-            table.columns = {{"peak", "date", {}},       {"trough", "date", {}},          {"recovery", "date", {}},
-                             {"depth", "return", {}},    {"periods_to_trough", "periods", {}}, {"length", "periods", {}}};
+            table.columns = {{"peak", "date", {}}, {"trough", "date", {}}, {"recovery", "date", {}}, {"depth", "return", {}}, {"periods_to_trough", "periods", {}}, {"length", "periods", {}}};
             for (Index k = 0; k < std::min<Index>(5, episodes.size()); ++k)
             {
                 const DrawdownEpisode &e = episodes[k];
@@ -560,7 +562,9 @@ namespace quantBacktest
             {
                 const auto [year, month] = yearMonth(c.periodDates[k]);
                 const Index r = static_cast<Index>(
-                    std::lower_bound(years.begin(), years.end(), year, [](const YearReturn &y, int value) { return y.year < value; }) - years.begin());
+                    std::lower_bound(years.begin(), years.end(), year, [](const YearReturn &y, int value)
+                                     { return y.year < value; }) -
+                    years.begin());
                 Real &cell = table.columns[static_cast<Index>(month)].values[r];
                 cell = std::isnan(cell) ? c.returns[k] : (1.0 + cell) * (1.0 + c.returns[k]) - 1.0;
             }
@@ -731,7 +735,8 @@ namespace quantBacktest
                     meanAbs[i] += std::abs(w);
                 }
             }
-            const auto average = [](const std::vector<Real> &x) { return std::accumulate(x.begin(), x.end(), 0.0) / static_cast<Real>(x.size()); };
+            const auto average = [](const std::vector<Real> &x)
+            { return std::accumulate(x.begin(), x.end(), 0.0) / static_cast<Real>(x.size()); };
             s.figures.push_back({"average_gross_exposure", exact(average(gross), c.confidence, "mean over the closes of sum |exposure| / value: the leverage")});
             s.figures.push_back({"maximum_gross_exposure", exact(*std::max_element(gross.begin(), gross.end()), c.confidence,
                                                                  "largest sum |exposure| / value over the closes")});
@@ -755,7 +760,8 @@ namespace quantBacktest
             // summed: the chart stays small with a large universe.
             std::vector<Index> order(assets);
             std::iota(order.begin(), order.end(), Index{0});
-            std::stable_sort(order.begin(), order.end(), [&](Index a, Index b) { return meanAbs[a] > meanAbs[b]; });
+            std::stable_sort(order.begin(), order.end(), [&](Index a, Index b)
+                             { return meanAbs[a] > meanAbs[b]; });
             const Index shown = std::min(c.config.weights_shown, assets);
             std::vector<bool> isShown(assets, false);
             for (Index k = 0; k < shown; ++k)
@@ -1135,8 +1141,7 @@ namespace quantBacktest
                                     " periods, applied to the next " + std::to_string(config.test);
                 s.figures.push_back({"walk_forward_sharpe_ratio", figure});
                 Table folds{"walk_forward_folds", "row of the table where each test starts, trial chosen, annualised Sharpe ratio in and out of sample", {}};
-                folds.columns = {{"test_begin", "row", {}}, {"chosen", "trial", {}}, {"in_sample_sharpe", "annualised Sharpe ratio", {}},
-                                 {"out_of_sample_sharpe", "annualised Sharpe ratio", {}}};
+                folds.columns = {{"test_begin", "row", {}}, {"chosen", "trial", {}}, {"in_sample_sharpe", "annualised Sharpe ratio", {}}, {"out_of_sample_sharpe", "annualised Sharpe ratio", {}}};
                 for (const WalkForwardFold &fold : wf.folds)
                 {
                     folds.columns[0].values.push_back(static_cast<Real>(fold.test_begin));
@@ -1356,7 +1361,8 @@ namespace quantBacktest
         {
             out.push_back(current);
         }
-        std::stable_sort(out.begin(), out.end(), [](const DrawdownEpisode &a, const DrawdownEpisode &b) { return a.depth < b.depth; });
+        std::stable_sort(out.begin(), out.end(), [](const DrawdownEpisode &a, const DrawdownEpisode &b)
+                         { return a.depth < b.depth; });
         return out;
     }
 
