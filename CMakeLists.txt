@@ -71,6 +71,7 @@ add_library(quantBacktest
   src/risk_models/var_backtest.cpp
   src/risk_models/pla_test.cpp
   src/validation/validation.cpp
+  src/report/strategy_report.cpp
 )
 
 set_target_properties(quantBacktest PROPERTIES

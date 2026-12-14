@@ -1097,6 +1097,14 @@ every trial. See [`../blueprint/README.md`](../blueprint/README.md) §5 and the 
   cash left; after a margin call, back to the initial margin; a strategy over
   products holds only the active contract once its roll is executed, and its
   decision at a date is the backtest on that day.
+- **Strategy report (B14)**: every chart agrees with a figure (the last point
+  of the underwater curve is the current drawdown, its minimum the maximum
+  drawdown; the months compound to the years and the years to the run); the
+  simulated maximum drawdown meets Magdon-Ismail et al. (2004) at zero drift
+  and their asymptotes for positive and negative drift; the Ljung-Box test
+  has its size on independent returns; the MPPM is ln of the gross excess
+  ratio without risk and falls with a mean-preserving spread; a golden report
+  pins every figure; no input given, no figure: an omission with its reason.
 
 ---
 
@@ -1185,6 +1193,12 @@ la page.
 | Fama & French, « Common Risk Factors in the Returns on Stocks and Bonds », *Journal of Financial Economics* 33(1), 1993 ; « A Five-Factor Asset Pricing Model », *JFE* 116(1), 2015 | §10.1 |
 | Carhart, « On Persistence in Mutual Fund Performance », *Journal of Finance* 52(1), 1997 | §10.1 |
 | Brinson, Hood & Beebower, « Determinants of Portfolio Performance », *Financial Analysts Journal* 42(4), 1986 ; Brinson & Fachler, « Measuring Non-US Equity Portfolio Performance », *Journal of Portfolio Management* 11(3), 1985 | §10.2 |
+| Magdon-Ismail, Atiya, Pratap & Abu-Mostafa, "On the Maximum Drawdown of a Brownian Motion", *Journal of Applied Probability* 41(1), 2004 | B14 (expected maximum drawdown) |
+| Getmansky, Lo & Makarov, "An Econometric Model of Serial Correlation and Illiquidity in Hedge Fund Returns", *Journal of Financial Economics* 74(3), 2004 | B14 (smoothing) |
+| Goetzmann, Ingersoll, Spiegel & Welch, "Portfolio Performance Manipulation and Manipulation-proof Performance Measures", *Review of Financial Studies* 20(5), 2007 | B14 (MPPM, timing regressions) |
+| Treynor & Mazuy, "Can Mutual Funds Outguess the Market?", *Harvard Business Review* 44(4), 1966 †; Henriksson & Merton, "On Market Timing and Investment Performance. II", *Journal of Business* 54(4), 1981 † | B14 (timing) |
+| Ljung & Box, "On a Measure of Lack of Fit in Time Series Models", *Biometrika* 65(2), 1978 | B14 (smoothing) |
+| Freedman & Diaconis, "On the Histogram as a Density Estimator: L2 Theory", *Zeitschrift für Wahrscheinlichkeitstheorie* 57, 1981 | B14 (histogram) |
 
 **Données, coûts, construction**
 

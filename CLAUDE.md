@@ -20,6 +20,7 @@ Modules present: `core/`, `data/`, `quality/`, `costs/`, `engine/`, `metrics/`, 
   cost breakdown;
 - `decision_at()`, the decision of that strategy after the close of one date, bit-identical to the
   backtest on that day (B9);
+- `strategy_report()` and `reference_crises()`, the report of a run (B14);
 - `run_allocation_grid()`, one backtest per configuration, which returns the table expected by
   validation;
 - `performance_report()`, `factor_regression()`, `sharpe_difference()`, and two default rules,
@@ -41,7 +42,10 @@ risk-contribution cap, volatility target, minimum trade, cooldown, with the reas
 rebalancing) and `decision_at`. **B10 is delivered**: futures in the accounting engine (one column
 per contract, variation margin in cash, margins as rates or historical tables, forced liquidation
 on a margin call, cash settlement at expiry, whole contracts) and strategies over futures products
-rolled by `FuturesAdapter` (ADR-019).
+rolled by `FuturesAdapter` (ADR-019). **B14 is delivered**: `strategy_report()`, every figure of a run
+with its interval and every chart as a series (ADR-016), from the headline metrics to the expected
+maximum drawdown, smoothing, MPPM, exposure, factor and timing attribution, costs, crises and the
+validation over the trials; the backtest result gains `exposure` (currency per position per day).
 
 Available optimization constraints: per-asset bounds and budget, nothing else (ADR-010).
 
