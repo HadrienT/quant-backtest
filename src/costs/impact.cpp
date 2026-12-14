@@ -120,7 +120,7 @@ namespace quantBacktest
             {
                 for (Index i = 0; i < assets; ++i)
                 {
-                    const Real amount = market.close(s, i) * market.volume(s, i);
+                    const Real amount = market.close(s, i) * market.volume(s, i) * market.multiplier(i);
                     if (!is_missing(amount))
                     {
                         sum[i] += amount;
@@ -168,7 +168,7 @@ namespace quantBacktest
         {
             return kNaN;
         }
-        const Real amount = std::abs(fill.quantity) * fill.price;
+        const Real amount = fill.amount();
         return coefficient_ * volatility * std::sqrt(amount / volume) * amount;
     }
 
@@ -201,7 +201,7 @@ namespace quantBacktest
             const Real volume = dollar_volume(static_cast<Index>(it - dates.begin()), order.asset);
             if (volume > 0.0)
             {
-                shares.push_back(std::abs(order.quantity) * order.price / volume);
+                shares.push_back(std::abs(order.quantity) * order.price * (result.multipliers.empty() ? 1.0 : result.multipliers[order.asset]) / volume);
             }
         }
         Participation out;

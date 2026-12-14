@@ -35,10 +35,13 @@ accept weights computed on the Python side, which would bypass point-in-time.
 **Phase 2 is under way** ([`blueprint/README.md`](blueprint/README.md) §5, umbrella issue #39): a
 strategy described in a sentence becomes a script that the engine checks and runs (B11), built from
 reference signals (B12), with a complete report (B14) and multiple-testing corrections over every
-trial (B15). Work packages B9 to B18, decisions ADR-012 to ADR-018. **B9 is delivered**: the
+trial (B15). Work packages B9 to B18, decisions ADR-012 to ADR-019. **B9 is delivered**: the
 rebalancing policy of ADR-018 (a calendar anchored on dates, drift bands, volatility cap,
 risk-contribution cap, volatility target, minimum trade, cooldown, with the reasons of each
-rebalancing) and `decision_at`. `quant-trading` waits for B10 (#30).
+rebalancing) and `decision_at`. **B10 is delivered**: futures in the accounting engine (one column
+per contract, variation margin in cash, margins as rates or historical tables, forced liquidation
+on a margin call, cash settlement at expiry, whole contracts) and strategies over futures products
+rolled by `FuturesAdapter` (ADR-019).
 
 Available optimization constraints: per-asset bounds and budget, nothing else (ADR-010).
 

@@ -3,6 +3,7 @@
 #include "quantBacktest/core/error.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <string>
 
@@ -160,6 +161,114 @@ namespace quantBacktest
             throw Error(std::string("the '") + name + "' table was not given");
         }
         return table;
+    }
+
+} // namespace quantBacktest
+
+namespace quantBacktest
+{
+
+    bool MarketData::has_futures() const noexcept
+    {
+        return std::any_of(instruments.begin(), instruments.end(), [](const InstrumentSpec &s)
+                           { return s.kind == InstrumentKind::Future; });
+    }
+
+    void validate_instruments(const MarketData &market)
+    {
+        if (market.instruments.empty())
+        {
+            if (!market.initial_margin.empty() || !market.maintenance_margin.empty())
+            {
+                throw Error("margin tables were given without instruments: every column is an equity");
+            }
+            return;
+        }
+        const Index assets = market.assets;
+        const Index days = market.dates.size();
+        if (market.instruments.size() != assets)
+        {
+            throw Error("one instrument spec per asset is needed: " + std::to_string(market.instruments.size()) + " specs for " +
+                        std::to_string(assets) + " assets");
+        }
+        for (const MatrixView *table : {&market.initial_margin, &market.maintenance_margin})
+        {
+            if (!table->empty() && (table->rows() != days || table->cols() != assets))
+            {
+                throw Error("a margin table must have one row per date and one column per asset");
+            }
+        }
+        for (Index i = 0; i < assets; ++i)
+        {
+            const InstrumentSpec &s = market.instruments[i];
+            const std::string name = "asset " + std::to_string(i);
+            if (s.kind == InstrumentKind::Equity)
+            {
+                if (s.multiplier != 1.0 || s.expiry)
+                {
+                    throw Error(name + " is an equity: its multiplier is 1 and it has no expiry");
+                }
+                continue;
+            }
+            if (!(std::isfinite(s.multiplier) && s.multiplier > 0.0))
+            {
+                throw Error(name + " is a future: its multiplier must be a positive number");
+            }
+            if (!s.expiry)
+            {
+                throw Error(name + " is a future: it needs its expiry, the day of its final settlement");
+            }
+            if (!is_missing(s.final_settlement) && !(std::isfinite(s.final_settlement) && s.final_settlement > 0.0))
+            {
+                throw Error(name + ": the final settlement price must be positive, or NaN when unknown");
+            }
+            const auto source = [&](Real rate, const MatrixView &table, const char *what)
+            {
+                bool inTable = false;
+                if (!table.empty())
+                {
+                    for (Index t = 0; t < days && !inTable; ++t)
+                    {
+                        inTable = !is_missing(table(t, i));
+                    }
+                }
+                if (!is_missing(rate))
+                {
+                    if (!(std::isfinite(rate) && rate >= 0.0 && rate <= 1.0))
+                    {
+                        throw Error(name + ": the " + what + " margin rate must be a fraction of the notional, between 0 and 1");
+                    }
+                    if (inTable)
+                    {
+                        throw Error(name + " has two " + what + " margins, a rate and a table column: declare one");
+                    }
+                }
+                else if (!inTable)
+                {
+                    throw Error(name + " is a future without " + what + " margin: declare a rate or give its column in the margin table");
+                }
+            };
+            source(s.initial_margin, market.initial_margin, "initial");
+            source(s.maintenance_margin, market.maintenance_margin, "maintenance");
+            if (!is_missing(s.initial_margin) && !is_missing(s.maintenance_margin) && s.maintenance_margin > s.initial_margin)
+            {
+                throw Error(name + ": the maintenance margin cannot be above the initial margin");
+            }
+        }
+        for (const Dividend &d : market.dividends)
+        {
+            if (d.asset < assets && market.is_future(d.asset))
+            {
+                throw Error("asset " + std::to_string(d.asset) + " is a future: it pays no dividend");
+            }
+        }
+        for (const Split &sp : market.splits)
+        {
+            if (sp.asset < assets && market.is_future(sp.asset))
+            {
+                throw Error("asset " + std::to_string(sp.asset) + " is a future: it has no split");
+            }
+        }
     }
 
 } // namespace quantBacktest

@@ -521,3 +521,73 @@ path dependent: its decisions cannot be computed for one date without its histor
 **References not yet in the knowledge base** (requested from AgenticEnv): RiskMetrics Technical
 Document (J.P. Morgan and Reuters, 1996); Leland (2000) on optimal portfolio rebalancing with
 transaction costs; Donohue and Yip (2003); Masters (2003); Sun et al. (2006).
+
+---
+
+## ADR-019 — Futures: one column per contract, variation margin in cash, margins declared or historical, products rolled by an adapter
+
+**Status.** Accepted (B10, issue #30).
+
+**Decision.**
+
+- **One column per contract and expiry**, described by an `InstrumentSpec` (kind, multiplier,
+  expiry, final settlement, margins). Its `close` is the **daily settlement price**. There is no
+  continuous series in the data: the roll stays a decision.
+- **Accounting.** Buying a future exchanges no cash. Each change of quantity × multiplier ×
+  settlement, the variation margin, is paid into or out of cash when the price is marked, at an
+  execution or at the close. A futures position therefore counts nothing in the value, and the
+  conservation of §16 holds unchanged. The cash posted as margin earns the cash rate: collateral in
+  bills is the institutional practice, and it is what makes a future equal to its financed
+  underlying up to the basis. A short future needs no borrow rate. The commission per contract is a
+  `PerUnitCost`, and every cost reads the amount as contracts × multiplier × price.
+- **Whole contracts, rounded to the nearest position.** Rounding towards zero would drop a target of
+  0.6 contract entirely. A close is always exact. Property tests may switch the rounding off.
+- **Margins, two declarations, one per instrument.** The basic one is a rate of the notional,
+  initial and maintenance, declared per instrument. It follows the price level over a long history,
+  which a fixed amount per contract does not. The historical one is a table per day and contract, in
+  currency per contract, as the clearing house published it. Giving both for one instrument is
+  refused. A missing value of the table while a position is open stops the run: it is never filled
+  in (principle 3). The maintenance margin is at most the initial one (Hull, 11th edition, 2.4,
+  quotes about 75 %).
+- **Opening is limited by the initial margin.** The trades that add exposure are scaled down together
+  until the cash left after them covers the initial margin of the book (with borrowing, until the
+  value covers it), then truncated to whole contracts.
+- **A margin call is a forced liquidation.** When the value at a close is below the maintenance
+  margin, every future that can trade is reduced at the next execution by the same fraction, in whole
+  contracts rounded up, back to the initial margin, as a broker does. The journal records it as
+  `liquidated` and the day is listed in `margin_calls`.
+- **Expiry.** A contract cannot be traded on or after its expiry, the day of its final settlement.
+  An order then is `rejected_expired`. A position still open is settled in cash, before any
+  execution of the day, at the declared final settlement price. Without that price the run stops.
+- **Products and roll.** A strategy over products (ES, NQ) decides on a `RootMarket`: the equities,
+  then one column per product, whose close is a collateralised total-return index chained on the
+  contract active at the previous close (excess return of the future plus the cash rate; Moskowitz,
+  Ooi and Pedersen 2012, 2.1). The **active contract** is the first one whose expiry is more than
+  `roll_days` **calendar** days away. Calendar days are known in advance; trading days of the data
+  would need the future calendar. A `FuturesAdapter` puts the target weight of a product on its
+  active contract and closes the others. On a day the strategy leaves the product alone, it rolls a
+  position that is no longer in the active contract, at the same notional as a fraction of the
+  value. The engine nets and costs both legs. The allocations, `run_with_comparisons` (buy and hold
+  rolls too), the grid and `decide_at` take the book of products.
+
+**Why.**
+- quant-trading paper-trades index futures with the same code as the backtest (its ADR-004), and B12
+  (carry, time-series momentum) and B18 build on the chain of contracts.
+- Keeping contracts as columns keeps point-in-time and the roll explicit. A back-adjusted continuous
+  series rewrites the past at each roll.
+
+**Set aside.**
+- *A continuous back-adjusted series in the data*: it rewrites past prices and hides the cost and the
+  date of the roll.
+- *Rolling on volume or open interest*: it needs both series per contract, which the data do not
+  have yet (data-ingest#44). The calendar rule is the one the indices use.
+- *Margin without interest*: more conservative for a small account, but it breaks the replication
+  identity and does not match collateral in bills. Possible later as an option.
+- *A run that stops at a margin call*: the liquidation is what happens to the account, and the
+  journal and `margin_calls` make it visible.
+
+**References.** Hull, *Options, Futures and Other Derivatives*, 11th edition, 2.4 (margin accounts,
+daily settlement), 3.4 (impact of daily settlement, tailing) and 3.6 (stack and roll); Cornell and
+French (1983) and MacKinlay and Ramaswamy (1988) for the basis; Moskowitz, Ooi and Pedersen (2012),
+2.1. The CME contract specifications and roll calendar, and a history of CME margins, are not in
+the knowledge base yet.

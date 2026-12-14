@@ -2,14 +2,18 @@
 
 #include "quantBacktest/core/parallel.hpp"
 
+#include <memory>
 #include <string>
 
 namespace quantBacktest
 {
 
     GridResult run_allocation_grid(const MarketData &market, std::span<const AllocationConfig> configurations, const BacktestConfig &backtest,
-                                   Index threads, const RunControl &control)
+                                   Index threads, const RunControl &control, const FuturesBook *futures)
     {
+        check_futures(market, futures);
+        // Built once, read by every thread.
+        const std::unique_ptr<RootMarket> roots = futures != nullptr ? std::make_unique<RootMarket>(market, *futures) : nullptr;
         if (configurations.empty())
         {
             throw Error("the grid needs at least one configuration");
@@ -35,7 +39,7 @@ namespace quantBacktest
                              check_against(configurations[m], each);
                              AllocationStrategy strategy(configurations[m]);
                              out.descriptions[m] = strategy.describe();
-                             results[m] = run_backtest(market, strategy, each);
+                             results[m] = run_strategy(market, strategy, roots.get(), each);
                          }
                          catch (const Cancelled &)
                          {

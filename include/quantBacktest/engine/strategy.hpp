@@ -24,6 +24,11 @@ namespace quantBacktest
         /// Number of decisions taken and not executed yet: a strategy that
         /// compares the book with its target waits for them.
         Index pending = 0;
+        /// Currency per point per asset; empty when every asset is an equity
+        /// (all 1). The exposure of a position is shares x price x multiplier.
+        std::span<const Real> multipliers;
+
+        Real exposure(Index asset) const noexcept { return shares[asset] * prices[asset] * (multipliers.empty() ? 1.0 : multipliers[asset]); }
     };
 
     enum class DecisionKind
@@ -31,11 +36,12 @@ namespace quantBacktest
         /// Nothing to do today.
         None,
         /// `values[i]` is the fraction of the portfolio value to hold in
-        /// asset i once the orders are executed; what is left is cash. NaN
-        /// leaves the asset untouched.
+        /// asset i once the orders are executed; what is left is cash. For a
+        /// future, the fraction is its notional, quantity x multiplier x
+        /// price. NaN leaves the asset untouched.
         TargetWeights,
-        /// `values[i]` is a number of shares to buy (positive) or sell
-        /// (negative). NaN or zero is no order.
+        /// `values[i]` is a number of shares or contracts to buy (positive)
+        /// or sell (negative). NaN or zero is no order.
         Orders,
     };
 
