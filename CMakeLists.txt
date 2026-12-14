@@ -61,6 +61,7 @@ add_library(quantBacktest
   src/inference/bootstrap.cpp
   src/inference/performance_report.cpp
   src/inference/sharpe_difference.cpp
+  src/inference/forecast_evaluation.cpp
   src/attribution/factor_regression.cpp
   src/construction/covariance.cpp
   src/construction/optimizer.cpp
@@ -71,6 +72,8 @@ add_library(quantBacktest
   src/risk_models/var_backtest.cpp
   src/risk_models/pla_test.cpp
   src/validation/validation.cpp
+  src/validation/multiple_testing.cpp
+  src/validation/effective_trials.cpp
   src/report/strategy_report.cpp
 )
 

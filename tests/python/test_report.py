@@ -90,7 +90,8 @@ def full():
         factors=factors,
         factor_names=["market", "lagged"],
         market_factor="market",
-        trials=grid["returns"][1:],
+        trials=grid["returns"],
+        chosen_trial=0,
         crises=[
             {"name": "covid", "start": "2020-02-19", "end": "2020-03-23"},
             ("late", "2030-01-01", "2030-02-01"),
@@ -132,6 +133,22 @@ def test_every_section_is_there_and_every_figure_carries_its_convention(full):
     assert out["omitted"]["costs.capacity"]
     assert out["identity"]["omitted"]["script"]
     assert out["identity"]["build_info"]["version"] == qb.__version__
+    # B15: the four trials against cash, corrected for their number.
+    validation = out["validation"]
+    for figure in (
+        "reality_check_p_value",
+        "spa_p_value",
+        "stepm_discoveries",
+        "model_confidence_set_size",
+        "haircut_sharpe_ratio_bhy",
+        "effective_trials",
+        "minimum_backtest_length",
+    ):
+        assert figure in validation["figures"], figure
+    assert (
+        "3 other trials" in validation["figures"]["haircut_sharpe_ratio_holm"]["method"]
+    )
+    assert len(validation["tables"]["trials"]["values"]["mcs_p_value"]) == 4
 
 
 def test_charts_agree_with_the_figures(full):

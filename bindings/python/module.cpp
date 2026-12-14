@@ -21,6 +21,9 @@
 #include "quantBacktest/risk_models/pla_test.hpp"
 #include "quantBacktest/risk_models/var_backtest.hpp"
 #include "quantBacktest/validation/cpcv.hpp"
+#include "quantBacktest/validation/effective_trials.hpp"
+#include "quantBacktest/validation/multiple_testing.hpp"
+#include "quantBacktest/inference/forecast_evaluation.hpp"
 #include "quantBacktest/validation/overfitting.hpp"
 #include "quantBacktest/validation/walk_forward.hpp"
 
@@ -1303,6 +1306,283 @@ namespace
         return out;
     }
 
+    // ---- Multiple testing and forecast evaluation (B15) ----
+
+    qb::BootstrapConfig bootstrapOf(std::size_t replications, double meanBlockLength, std::uint64_t seed, std::size_t threads)
+    {
+        qb::BootstrapConfig b;
+        b.replications = replications;
+        b.mean_block_length = meanBlockLength;
+        b.seed = seed;
+        b.threads = threads;
+        return b;
+    }
+
+    py::dict dataSnooping(const Array &returns, const std::optional<Array> &benchmark, double level, std::size_t replications, double meanBlockLength,
+                          std::uint64_t seed, std::size_t threads, const Callback &progress, const Callback &cancel)
+    {
+        const qb::MatrixView view = configurations(returns);
+        const std::span<const double> b = benchmark ? vector(*benchmark, "benchmark") : std::span<const double>{};
+        const Control control(progress, cancel);
+        qb::DataSnooping d;
+        {
+            const py::gil_scoped_release release;
+            d = qb::data_snooping(view, b, level, bootstrapOf(replications, meanBlockLength, seed, threads), control.get());
+        }
+        py::dict rc;
+        rc["best"] = d.reality_check.best;
+        rc["statistic"] = d.reality_check.statistic;
+        rc["p_value"] = d.reality_check.p_value;
+        py::dict spa;
+        spa["statistic"] = d.superior_predictive_ability.statistic;
+        spa["p_lower"] = d.superior_predictive_ability.p_lower;
+        spa["p_consistent"] = d.superior_predictive_ability.p_consistent;
+        spa["p_upper"] = d.superior_predictive_ability.p_upper;
+        spa["standard_errors"] = toArray(d.superior_predictive_ability.standard_errors);
+        py::dict stepm;
+        stepm["rejected"] = toIndexArray(d.stepm.rejected);
+        stepm["critical_values"] = toArray(d.stepm.critical_values);
+        stepm["t_statistics"] = toArray(d.stepm.t_statistics);
+        stepm["level"] = d.stepm.level;
+        py::dict out;
+        out["trials"] = d.trials;
+        out["observations"] = d.observations;
+        out["reality_check"] = rc;
+        out["superior_predictive_ability"] = spa;
+        out["stepm"] = stepm;
+        return out;
+    }
+
+    py::dict modelConfidenceSet(const Array &losses, double level, const std::string &statistic, std::size_t replications, double meanBlockLength,
+                                std::uint64_t seed, std::size_t threads, const Callback &progress, const Callback &cancel)
+    {
+        qb::ConfidenceSetStatistic kind;
+        if (statistic == "max")
+        {
+            kind = qb::ConfidenceSetStatistic::maximum;
+        }
+        else if (statistic == "range")
+        {
+            kind = qb::ConfidenceSetStatistic::range;
+        }
+        else
+        {
+            throw qb::Error("'statistic' must be 'max' or 'range'");
+        }
+        if (losses.ndim() != 2)
+        {
+            throw qb::Error("'losses' must be a two-dimensional array, one row per period and one column per model");
+        }
+        const qb::MatrixView view(losses.data(), static_cast<std::size_t>(losses.shape(0)), static_cast<std::size_t>(losses.shape(1)));
+        const Control control(progress, cancel);
+        qb::ModelConfidenceSet r;
+        {
+            const py::gil_scoped_release release;
+            r = qb::model_confidence_set(view, level, kind, bootstrapOf(replications, meanBlockLength, seed, threads), control.get());
+        }
+        py::dict out;
+        out["p_values"] = toArray(r.p_values);
+        out["elimination_order"] = toIndexArray(r.elimination_order);
+        out["included"] = toIndexArray(r.included);
+        out["level"] = r.level;
+        return out;
+    }
+
+    py::array_t<double> adjustedPValues(const Array &pValues, const std::string &method)
+    {
+        qb::PValueAdjustment kind;
+        if (method == "bonferroni")
+        {
+            kind = qb::PValueAdjustment::bonferroni;
+        }
+        else if (method == "holm")
+        {
+            kind = qb::PValueAdjustment::holm;
+        }
+        else if (method == "benjamini_hochberg")
+        {
+            kind = qb::PValueAdjustment::benjamini_hochberg;
+        }
+        else if (method == "benjamini_yekutieli")
+        {
+            kind = qb::PValueAdjustment::benjamini_yekutieli;
+        }
+        else
+        {
+            throw qb::Error("'method' must be 'bonferroni', 'holm', 'benjamini_hochberg' or 'benjamini_yekutieli'");
+        }
+        return toArray(qb::adjusted_p_values(vector(pValues, "p_values"), kind));
+    }
+
+    py::dict toDict(const qb::HaircutAdjustment &a)
+    {
+        py::dict out;
+        out["p_value"] = a.p_value;
+        out["sharpe"] = a.sharpe;
+        out["haircut"] = a.haircut;
+        return out;
+    }
+
+    py::dict haircutSharpe(double sharpe, std::size_t observations, double periodsPerYear, double autocorrelation, const py::object &tests,
+                           double correlation, std::size_t simulations, std::uint64_t seed, const std::optional<Array> &otherPValues, std::size_t threads)
+    {
+        qb::HaircutConfig config;
+        config.observations = observations;
+        config.periods_per_year = periodsPerYear;
+        config.autocorrelation = autocorrelation;
+        config.correlation = correlation;
+        config.simulations = simulations;
+        config.seed = seed;
+        config.threads = threads;
+        qb::HaircutSharpe h;
+        if (otherPValues)
+        {
+            if (!tests.is_none())
+            {
+                throw qb::Error("give 'tests' or 'other_p_values', not both: with the p-values, the number of tests is one plus their number");
+            }
+            h = qb::haircut_sharpe_ratio(sharpe, config, vector(*otherPValues, "other_p_values"));
+        }
+        else
+        {
+            if (tests.is_none())
+            {
+                throw qb::Error("the haircut needs 'tests' (the number of tests, this one included) or 'other_p_values'");
+            }
+            config.tests = py::cast<std::size_t>(tests);
+            const py::gil_scoped_release release;
+            h = qb::haircut_sharpe_ratio(sharpe, config);
+        }
+        py::dict out;
+        out["sharpe"] = h.sharpe;
+        out["corrected_sharpe"] = h.corrected_sharpe;
+        out["t_statistic"] = h.t_statistic;
+        out["p_value"] = h.p_value;
+        out["tests"] = h.tests;
+        out["bonferroni"] = toDict(h.bonferroni);
+        out["holm"] = toDict(h.holm);
+        out["bhy"] = toDict(h.bhy);
+        out["average"] = toDict(h.average);
+        return out;
+    }
+
+    py::dict effectiveTrials(const Array &returns, std::uint64_t seed, std::size_t initializations, std::size_t maxClusters, double periodsPerYear,
+                             std::size_t threads, const Callback &progress, const Callback &cancel)
+    {
+        const qb::MatrixView view = configurations(returns);
+        qb::EffectiveTrialsConfig config;
+        config.seed = seed;
+        config.initializations = initializations;
+        config.max_clusters = maxClusters;
+        config.threads = threads;
+        const Control control(progress, cancel);
+        qb::EffectiveTrials e;
+        {
+            const py::gil_scoped_release release;
+            e = qb::effective_number_of_trials(view, config, control.get());
+        }
+        const double annual = std::sqrt(periodsPerYear);
+        std::vector<double> sharpes = e.cluster_sharpes;
+        for (double &x : sharpes)
+        {
+            x *= annual;
+        }
+        py::dict out;
+        out["trials"] = e.trials;
+        out["clusters"] = e.clusters;
+        out["labels"] = toIndexArray(e.labels);
+        out["silhouettes"] = toArray(e.silhouettes);
+        out["quality"] = e.quality;
+        out["cluster_sharpes"] = toArray(sharpes);
+        out["sharpe_deviation"] = e.sharpe_deviation * annual;
+        return out;
+    }
+
+    qb::ForecastLoss lossOf(const std::string &loss)
+    {
+        if (loss == "squared")
+        {
+            return qb::ForecastLoss::squared;
+        }
+        if (loss == "absolute")
+        {
+            return qb::ForecastLoss::absolute;
+        }
+        throw qb::Error("'loss' must be 'squared' or 'absolute'");
+    }
+
+    py::dict toDict(const qb::ForecastTest &t)
+    {
+        py::dict out;
+        out["statistic"] = t.statistic;
+        out["p_value"] = t.p_value;
+        out["observations"] = t.observations;
+        out["lags"] = t.lags;
+        out["mean_differential"] = t.mean_differential;
+        return out;
+    }
+
+    py::dict outOfSampleR2(const Array &actual, const Array &forecast, const std::optional<Array> &benchmark, bool truncateNegative, double confidence,
+                           std::size_t replications, double meanBlockLength, std::uint64_t seed, std::size_t threads)
+    {
+        std::span<const double> y = vector(actual, "actual");
+        std::span<const double> f = vector(forecast, "forecast");
+        std::vector<double> mean;
+        std::span<const double> b;
+        if (benchmark)
+        {
+            b = vector(*benchmark, "benchmark");
+        }
+        else
+        {
+            // The historical mean of the realised values, from the second
+            // period on.
+            mean = qb::expanding_mean_forecasts(y);
+            y = y.subspan(1);
+            if (f.size() != actual.size())
+            {
+                throw qb::Error("the realised values and the forecasts must have the same length");
+            }
+            f = f.subspan(1);
+            b = std::span<const double>(mean).subspan(1);
+        }
+        qb::OutOfSampleRSquared r;
+        {
+            const py::gil_scoped_release release;
+            r = qb::out_of_sample_r_squared(y, f, b, truncateNegative, confidence, bootstrapOf(replications, meanBlockLength, seed, threads));
+        }
+        py::dict out;
+        out["r_squared"] = toDict(r.r_squared);
+        out["observations"] = r.observations;
+        out["truncated"] = r.truncated;
+        return out;
+    }
+
+    py::dict dieboldMariano(const Array &actual, const Array &first, const Array &second, std::size_t horizon, const std::string &loss)
+    {
+        const qb::DieboldMariano d =
+            qb::diebold_mariano(vector(actual, "actual"), vector(first, "first"), vector(second, "second"), horizon, lossOf(loss));
+        py::dict out = toDict(d.test);
+        out["corrected_statistic"] = d.corrected_statistic;
+        out["corrected_p_value"] = d.corrected_p_value;
+        return out;
+    }
+
+    py::dict clarkWest(const Array &actual, const Array &nested, const Array &larger, std::size_t horizon)
+    {
+        return toDict(qb::clark_west(vector(actual, "actual"), vector(nested, "nested"), vector(larger, "larger"), horizon));
+    }
+
+    py::dict giacominiWhite(const Array &actual, const Array &first, const Array &second, std::size_t horizon, const std::string &loss, bool conditional)
+    {
+        const qb::GiacominiWhite g =
+            qb::giacomini_white(vector(actual, "actual"), vector(first, "first"), vector(second, "second"), horizon, lossOf(loss), conditional);
+        py::dict out = toDict(g.test);
+        out["degrees_of_freedom"] = g.degrees_of_freedom;
+        out["second_preferred_share"] = g.second_preferred_share;
+        return out;
+    }
+
 #ifdef QB_HAS_HEDGING
     double number(const py::dict &values, const char *key, const char *where)
     {
@@ -1654,7 +1934,7 @@ namespace
     // The parameters are in the order of the py::arg list at the bottom.
     py::dict strategyReport(const py::dict &run, const std::optional<Array> &cashRate, const std::optional<Array> &benchmark, const py::object &dates,
                             const std::optional<Array> &factors, const py::object &factorNames, const py::object &marketFactor,
-                            const std::optional<Array> &trials, const py::object &crises, const py::object &assets,
+                            const std::optional<Array> &trials, const py::object &chosenTrial, const py::object &crises, const py::object &assets,
                             std::size_t bootstrapReplications, double meanBlockLength, std::uint64_t seed,
                             double periodsPerYear, double confidence, double tail, std::size_t rollingWindow, std::size_t autocorrelationLags,
                             double mppmRiskAversion, double pointsPerYear, std::size_t drawdownPaths, std::size_t weightsShown,
@@ -1754,6 +2034,18 @@ namespace
             throw qb::Error("'factor_names' and 'market_factor' need 'factors'");
         }
         in.trials = table(trials, "trials");
+        if (!chosenTrial.is_none())
+        {
+            if (in.trials.empty())
+            {
+                throw qb::Error("'chosen_trial' needs 'trials'");
+            }
+            in.chosen_trial = py::cast<std::size_t>(chosenTrial);
+            if (in.chosen_trial >= in.trials.cols())
+            {
+                throw qb::Error("'chosen_trial' must be a column of 'trials'");
+            }
+        }
         in.crises = toWindows(crises);
         if (compared && run.contains("cost_summary"))
         {
@@ -1785,7 +2077,7 @@ namespace
         config.newey_west_lags = neweyWestLags.is_none() ? qb::npos : py::cast<std::size_t>(neweyWestLags);
         if (!validation.is_none())
         {
-            const py::dict v = keysOf(validation, "validation", {"train", "test", "groups", "test_groups", "purge", "embargo", "blocks"}, {});
+            const py::dict v = keysOf(validation, "validation", {"train", "test", "groups", "test_groups", "purge", "embargo", "blocks", "max_clusters"}, {});
             const auto take = [&v](const char *key, std::size_t &target)
             {
                 if (v.contains(key))
@@ -1800,6 +2092,7 @@ namespace
             take("purge", config.validation.purge);
             take("embargo", config.validation.embargo);
             take("blocks", config.validation.blocks);
+            take("max_clusters", config.validation.max_clusters);
         }
 
         const Control control(progress, cancel);
@@ -1868,6 +2161,7 @@ namespace
         v["purge"] = config.validation.purge;
         v["embargo"] = config.validation.embargo;
         v["blocks"] = config.validation.blocks;
+        v["max_clusters"] = config.validation.max_clusters;
         settings["validation"] = v;
         identity["settings"] = settings;
 
@@ -1973,7 +2267,7 @@ PYBIND11_MODULE(quantbacktest, m)
           py::kw_only(),
           py::arg("cash_rate") = py::none(), py::arg("benchmark") = py::none(), py::arg("dates") = py::none(),
           py::arg("factors") = py::none(), py::arg("factor_names") = py::none(), py::arg("market_factor") = py::none(),
-          py::arg("trials") = py::none(), py::arg("crises") = py::none(), py::arg("assets") = py::none(),
+          py::arg("trials") = py::none(), py::arg("chosen_trial") = py::none(), py::arg("crises") = py::none(), py::arg("assets") = py::none(),
           py::arg("bootstrap_replications"), py::arg("mean_block_length"), py::arg("seed"),
           py::arg("periods_per_year") = 252.0, py::arg("confidence") = 0.95, py::arg("tail") = 0.05,
           py::arg("rolling_window") = 252, py::arg("autocorrelation_lags") = 10, py::arg("mppm_risk_aversion") = 3.0,
@@ -1990,8 +2284,11 @@ PYBIND11_MODULE(quantbacktest, m)
           "    market excess return, for the timing regressions. They have one row per date\n"
           "    of the run, or one per date of 'dates', where every date of the run must be.\n"
           "trials: returns of every trial of the research family (ADR-014), one column per\n"
-          "    trial (run_allocation_grid()['returns'] without its first row); without it the\n"
-          "    validation section is omitted, never computed on one trial.\n"
+          "    trial (run_allocation_grid()['returns'], one row per period); without it the\n"
+          "    validation section is omitted, never computed on one trial. With one row per\n"
+          "    period of the run and a cash rate, the multiple-testing figures compare each\n"
+          "    trial with cash. chosen_trial: the column of trials that is this run, or None\n"
+          "    (the haircut Sharpe ratio then counts the run as one more test).\n"
           "crises: list of {name, start, end} (or tuples); None uses reference_crises(),\n"
           "    [] none. assets: the names of the columns of the exposure.\n"
           "bootstrap_replications, mean_block_length, seed: the stationary bootstrap of every\n"
@@ -2005,7 +2302,7 @@ PYBIND11_MODULE(quantbacktest, m)
           "newey_west_lags: None applies newey_west_lag(). validation: dict of train, test\n"
           "    (walk-forward; default one year and a quarter), groups, test_groups, purge,\n"
           "    embargo (CPCV; 6, 2, 0, 0: purge at least the lookback of the strategies),\n"
-          "    blocks (PBO; 16).\n"
+          "    blocks (PBO; 16), max_clusters (effective number of trials; 0 is N - 1).\n"
           "script, data_fingerprint: copied into the identity section.\n\n"
           "Returns a dict: 'sections' (the names in order), one entry per section with\n"
           "figures (name to estimate), charts (name to x, y, lower, upper, x_unit, unit,\n"
@@ -2217,6 +2514,118 @@ PYBIND11_MODULE(quantbacktest, m)
           "(Bailey, Borwein, Lopez de Prado and Zhu 2017); `blocks` is even, at most 20.\n\n"
           "Returns a dict: probability, splits, logits (one per split), and the champion's\n"
           "mean_in_sample_sharpe and mean_out_of_sample_sharpe (annualised).");
+
+    m.def("data_snooping", &dataSnooping,
+          py::arg("returns"), py::arg("benchmark") = py::none(),
+          py::kw_only(),
+          py::arg("level") = 0.05,
+          py::arg("bootstrap_replications"), py::arg("mean_block_length"), py::arg("seed"),
+          py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
+          "Data-snooping tests over every trial of a research family (ADR-014): does the best\n"
+          "trial beat the benchmark, given every trial made, and which ones do?\n\n"
+          "returns: one row per period, one column per trial. benchmark: the benchmark's\n"
+          "return each period, or None (zero: returns already in excess of it).\n\n"
+          "Returns a dict: trials, observations; reality_check (White 2000: best, statistic,\n"
+          "p_value); superior_predictive_ability (Hansen 2005: statistic, p_lower,\n"
+          "p_consistent (recommended), p_upper, standard_errors); stepm (Romano and Wolf\n"
+          "2005, studentized: rejected, the trials better than the benchmark with the\n"
+          "familywise error held at level, critical_values, t_statistics, level).");
+
+    m.def("model_confidence_set", &modelConfidenceSet,
+          py::arg("losses"),
+          py::kw_only(),
+          py::arg("level") = 0.1, py::arg("statistic") = "max",
+          py::arg("bootstrap_replications"), py::arg("mean_block_length"), py::arg("seed"),
+          py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
+          "Model confidence set of Hansen, Lunde and Nason (2011).\n\n"
+          "losses: one row per period, one column per model, smaller is better (pass minus\n"
+          "the returns to rank trials by return). statistic: 'max' (T_max) or 'range' (T_R).\n\n"
+          "Returns a dict: p_values (MCS p-value of each model), elimination_order (the last\n"
+          "one survives), included (the models whose p-value is at least level), level.");
+
+    m.def("adjusted_p_values", &adjustedPValues,
+          py::arg("p_values"),
+          py::kw_only(),
+          py::arg("method"),
+          "p-values adjusted for the number of tests, in the order given: reject at level a\n"
+          "when the adjusted p-value is at most a. method: 'bonferroni' or 'holm' (familywise\n"
+          "error), 'benjamini_hochberg' (false discovery rate, independent or positively\n"
+          "dependent tests) or 'benjamini_yekutieli' (false discovery rate, any dependence).");
+
+    m.def("haircut_sharpe", &haircutSharpe,
+          py::arg("sharpe"),
+          py::kw_only(),
+          py::arg("observations"), py::arg("periods_per_year") = 12.0, py::arg("autocorrelation") = 0.0,
+          py::arg("tests") = py::none(), py::arg("correlation") = 0.2, py::arg("simulations") = 5000, py::arg("seed") = 0,
+          py::arg("other_p_values") = py::none(), py::arg("threads") = 1,
+          "Haircut Sharpe ratio of Harvey and Liu (2015): the annualised Sharpe ratio once its\n"
+          "p-value is adjusted for the number of tests.\n\n"
+          "sharpe: annualised; observations at periods_per_year; autocorrelation: first-order,\n"
+          "to correct the annualisation (Lo 2002). Either tests (the total number, this one\n"
+          "included; the others simulated from the model of Harvey, Liu and Zhu 2016 at the\n"
+          "average correlation given) or other_p_values (the real p-values of the other\n"
+          "trials, no simulation).\n\n"
+          "Returns a dict: sharpe, corrected_sharpe, t_statistic, p_value, tests, and for\n"
+          "bonferroni, holm, bhy and average: p_value, sharpe (the haircut Sharpe ratio),\n"
+          "haircut (the share taken off).");
+
+    m.def("effective_trials", &effectiveTrials,
+          py::arg("returns"),
+          py::kw_only(),
+          py::arg("seed"), py::arg("initializations") = 10, py::arg("max_clusters") = 0, py::arg("periods_per_year") = 252.0,
+          py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
+          "Effective number of trials: the clusters of correlated trials found by the ONC\n"
+          "algorithm of Lopez de Prado and Lewis (2019). max_clusters: 0 tries up to N - 1,\n"
+          "as the paper does; the cost grows as N^4.\n\n"
+          "Returns a dict: trials, clusters (the E[K] that replaces N in the deflated Sharpe\n"
+          "ratio), labels, silhouettes, quality, cluster_sharpes and sharpe_deviation\n"
+          "(annualised; each cluster's members weighted by inverse variance).");
+
+    m.def("minimum_backtest_length", &qb::minimum_backtest_length,
+          py::arg("trials"), py::arg("sharpe"),
+          "Years of data under which the best of `trials` strategies of no skill reaches an\n"
+          "annualised in-sample Sharpe ratio of `sharpe` on average (Bailey, Borwein, Lopez de\n"
+          "Prado and Zhu 2014, theorem 2).");
+
+    m.def("out_of_sample_r2", &outOfSampleR2,
+          py::arg("actual"), py::arg("forecast"), py::arg("benchmark") = py::none(),
+          py::kw_only(),
+          py::arg("truncate_negative") = false, py::arg("confidence") = 0.95,
+          py::arg("bootstrap_replications"), py::arg("mean_block_length"), py::arg("seed"), py::arg("threads") = 1,
+          "Out-of-sample R^2 of Campbell and Thompson (2008): 1 - MSPE(forecast) /\n"
+          "MSPE(benchmark). forecast[t] is made before period t. benchmark: the benchmark\n"
+          "forecast; None uses the historical mean of `actual` and drops the first period.\n"
+          "truncate_negative: their sign restriction, for forecasts of an excess return.\n"
+          "Its significance is Clark-West's test.\n\n"
+          "Returns a dict: r_squared (estimate with a stationary bootstrap interval),\n"
+          "observations, truncated.");
+
+    m.def("diebold_mariano", &dieboldMariano,
+          py::arg("actual"), py::arg("first"), py::arg("second"),
+          py::kw_only(),
+          py::arg("horizon") = 1, py::arg("loss") = "squared",
+          "Diebold-Mariano (1995) test of equal accuracy of two non-nested forecasts, two-sided;\n"
+          "loss 'squared' or 'absolute'. Against the historical mean, use clark_west.\n\n"
+          "Returns a dict: statistic, p_value (NaN when the variance is not positive),\n"
+          "observations, lags, mean_differential (positive: the second is better),\n"
+          "corrected_statistic and corrected_p_value (Harvey, Leybourne and Newbold 1997).");
+
+    m.def("clark_west", &clarkWest,
+          py::arg("actual"), py::arg("nested"), py::arg("larger"),
+          py::kw_only(),
+          py::arg("horizon") = 1,
+          "Clark-West (2007) test of equal MSPE when `nested` comes from a model nested in\n"
+          "that of `larger` (the historical mean against a signal); one-sided, conservative.\n\n"
+          "Returns a dict: statistic, p_value, observations, lags, mean_differential.");
+
+    m.def("giacomini_white", &giacominiWhite,
+          py::arg("actual"), py::arg("first"), py::arg("second"),
+          py::kw_only(),
+          py::arg("horizon") = 1, py::arg("loss") = "squared", py::arg("conditional") = true,
+          "Giacomini-White (2006) test of conditional predictive ability: test function\n"
+          "(1, last known loss differential) when conditional, 1 otherwise; chi-square.\n\n"
+          "Returns a dict: statistic, p_value, observations, lags, mean_differential,\n"
+          "degrees_of_freedom, second_preferred_share (their decision rule).");
 
     m.def("run_allocation_grid", &runAllocationGrid,
           py::arg("dates"), py::arg("close"),

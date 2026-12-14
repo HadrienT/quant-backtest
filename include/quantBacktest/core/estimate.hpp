@@ -29,6 +29,20 @@ namespace quantBacktest
     Real normal_cdf(Real x) noexcept;
     Real normal_quantile(Real p);
 
+    /// Survival function of the chi-square law with `degrees` degrees of
+    /// freedom: the regularised upper incomplete gamma Q(k/2, x/2), by its
+    /// series below a + 1 and its continued fraction above (Press, Teukolsky,
+    /// Vetterling and Flannery, "Numerical Recipes", 3rd ed., 2007,
+    /// section 6.2). One for x <= 0.
+    Real chi_square_survival(Real x, Real degrees);
+
+    /// Survival function P(T > t) of Student's t law with `degrees` degrees
+    /// of freedom, through the regularised incomplete beta function
+    /// I_x(a, b) evaluated by its continued fraction (same reference,
+    /// section 6.4), and its inverse for p in (0, 1), by bisection.
+    Real student_t_survival(Real t, Real degrees);
+    Real student_t_quantile(Real p, Real degrees);
+
 } // namespace quantBacktest
 
 #endif

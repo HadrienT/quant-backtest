@@ -388,6 +388,7 @@ namespace quantBacktest
         in.factor_names = {"market", "other"};
         in.market_factor = 0;
         in.trials = MatrixView(trials.data(), days - 1, 3);
+        in.chosen_trial = 0;
         in.crises = {{"window", runs.strategy.dates[300], runs.strategy.dates[400]},
                      {"outside", runs.strategy.dates.back() + 10, runs.strategy.dates.back() + 40}};
         ReportConfig c = config(100);
@@ -416,6 +417,20 @@ namespace quantBacktest
         EXPECT_NE(validation->figure("walk_forward_sharpe_ratio"), nullptr);
         EXPECT_NE(validation->figure("cpcv_median_path_sharpe"), nullptr);
         EXPECT_NE(validation->figure("probability_of_backtest_overfitting"), nullptr);
+        // Work package B15: the trials against cash, corrected for their
+        // number. Column 0 is the run itself.
+        for (const char *figure : {"reality_check_p_value", "spa_p_value", "stepm_discoveries", "model_confidence_set_size", "holm_discoveries",
+                                   "false_discovery_rate_discoveries", "haircut_sharpe_ratio_bhy", "effective_trials"})
+        {
+            EXPECT_NE(validation->figure(figure), nullptr) << figure;
+        }
+        const Table *trialTable = validation->table("trials");
+        ASSERT_NE(trialTable, nullptr);
+        EXPECT_EQ(trialTable->columns.front().values.size(), 3u);
+        EXPECT_NE(validation->figure("haircut_sharpe_ratio_bonferroni")->method.find("2 other trials"), std::string::npos);
+        const Real spa = validation->figure("spa_p_value")->value;
+        EXPECT_GE(validation->figure("reality_check_p_value")->value + 1e-12, 0.0);
+        EXPECT_TRUE(spa >= 0.0 && spa <= 1.0);
         EXPECT_NE(report.section("costs")->figure("cost_drag"), nullptr);
         EXPECT_GT(report.section("costs")->figure("cost_drag")->value, 0.0);
         EXPECT_NE(report.section("wealth")->chart("gross"), nullptr);

@@ -1105,6 +1105,14 @@ every trial. See [`../blueprint/README.md`](../blueprint/README.md) §5 and the 
   has its size on independent returns; the MPPM is ln of the gross excess
   ratio without risk and falls with a mean-preserving spread; a golden report
   pins every figure; no input given, no figure: an omission with its reason.
+- **Multiple testing and forecast evaluation (B15)**: on trials of zero true
+  mean, the reality check, SPA_c and StepM reject at their level for 1, 10 and
+  100 trials, and so do the model confidence set, Benjamini-Hochberg,
+  Diebold-Mariano and Giacomini-White; Clark-West stays between 1 and 5 %; a
+  planted trial is found by StepM at least as often as by Bonferroni and kept
+  in the model confidence set; exhibit 5 of Harvey and Liu (2015) and the
+  minimum backtest lengths of Bailey et al. (2014) are reproduced; the
+  effective number of trials recovers blocks of correlated trials.
 
 ---
 
@@ -1199,6 +1207,18 @@ la page.
 | Treynor & Mazuy, "Can Mutual Funds Outguess the Market?", *Harvard Business Review* 44(4), 1966 †; Henriksson & Merton, "On Market Timing and Investment Performance. II", *Journal of Business* 54(4), 1981 † | B14 (timing) |
 | Ljung & Box, "On a Measure of Lack of Fit in Time Series Models", *Biometrika* 65(2), 1978 | B14 (smoothing) |
 | Freedman & Diaconis, "On the Histogram as a Density Estimator: L2 Theory", *Zeitschrift für Wahrscheinlichkeitstheorie* 57, 1981 | B14 (histogram) |
+| Romano & Wolf, "Stepwise Multiple Testing as Formalized Data Snooping", *Econometrica* 73(4), 2005 | B15 (StepM) |
+| Hansen, Lunde & Nason, "The Model Confidence Set", *Econometrica* 79(2), 2011 | B15 |
+| Holm, "A Simple Sequentially Rejective Multiple Test Procedure", *Scandinavian Journal of Statistics* 6(2), 1979 † | B15 |
+| Benjamini & Hochberg, "Controlling the False Discovery Rate: A Practical and Powerful Approach to Multiple Testing", *Journal of the Royal Statistical Society B* 57(1), 1995 | B15 |
+| Benjamini & Yekutieli, "The Control of the False Discovery Rate in Multiple Testing under Dependency", *Annals of Statistics* 29(4), 2001 | B15 |
+| López de Prado & Lewis, "Detection of False Investment Strategies Using Unsupervised Learning Methods", *Quantitative Finance* 19(9), 2019 | B15 (effective number of trials) |
+| Rousseeuw, "Silhouettes: A Graphical Aid to the Interpretation and Validation of Cluster Analysis", *Journal of Computational and Applied Mathematics* 20, 1987 †; Arthur & Vassilvitskii, "k-means++: The Advantages of Careful Seeding", SODA 2007 † | B15 (clustering) |
+| Campbell & Thompson, "Predicting Excess Stock Returns Out of Sample: Can Anything Beat the Historical Average?", *Review of Financial Studies* 21(4), 2008 | B15 (out-of-sample R²) |
+| Diebold & Mariano, "Comparing Predictive Accuracy", *Journal of Business & Economic Statistics* 13(3), 1995 | B15 |
+| Harvey, Leybourne & Newbold, "Testing the Equality of Prediction Mean Squared Errors", *International Journal of Forecasting* 13(2), 1997 † | B15 (small-sample correction) |
+| Clark & West, "Approximately Normal Tests for Equal Predictive Accuracy in Nested Models", *Journal of Econometrics* 138(1), 2007 | B15 |
+| Giacomini & White, "Tests of Conditional Predictive Ability", *Econometrica* 74(6), 2006 | B15 |
 
 **Données, coûts, construction**
 
