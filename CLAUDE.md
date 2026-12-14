@@ -30,8 +30,11 @@ Modules present: `core/`, `data/`, `quality/`, `costs/`, `engine/`, `metrics/`, 
 Their shape is in §5 of [`docs/contract.md`](docs/contract.md). A strategy is C++: the wheel does not
 accept weights computed on the Python side, which would bypass point-in-time.
 
-`quant-trading` needs two additions before its lot T3: the decision of a strategy at one date
-(issue #29) and futures in the accounting engine (issue #30).
+**Phase 2 is designed, not started** ([`blueprint/README.md`](blueprint/README.md) §5, umbrella
+issue #39): a strategy described in a sentence becomes a script that the engine checks and runs
+(B11), built from reference signals (B12), with a complete report (B14) and multiple-testing
+corrections over every trial (B15). Work packages B9 to B18, decisions ADR-012 to ADR-017.
+`quant-trading` waits for B9 (#29) and B10 (#30).
 
 Available optimization constraints: per-asset bounds and budget, nothing else (ADR-010).
 
