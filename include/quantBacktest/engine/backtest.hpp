@@ -50,6 +50,10 @@ namespace quantBacktest
         /// shares; what it does not spend stays in cash. A split can still
         /// leave a fraction of a share.
         bool whole_shares = false;
+        /// Futures trade in whole contracts: each order is rounded to the
+        /// nearest whole position (a target of 0.6 contract holds one). Off
+        /// only for property tests that need fractional contracts.
+        bool whole_contracts = true;
         /// Not owned; null means no transaction cost.
         const CostModel *costs = nullptr;
         QualityThresholds quality;
@@ -70,6 +74,14 @@ namespace quantBacktest
         RejectedNoQuote,
         /// The cost model could not estimate the cost of the fill.
         RejectedNoCostEstimate,
+        /// The futures contract has reached its expiry: it cannot be traded.
+        RejectedExpired,
+        /// A futures position still open on its expiry, settled in cash at
+        /// the final settlement price. Not an order of the strategy.
+        Expired,
+        /// Forced reduction after a margin call. Not an order of the
+        /// strategy.
+        Liquidated,
     };
 
     /// One line of the order journal (companion, section 4.3).
@@ -78,7 +90,8 @@ namespace quantBacktest
         Date decision_date = 0;
         Date execution_date = 0;
         Index asset = 0;
-        /// Shares asked for, positive to buy; NaN if it could not be sized.
+        /// Shares or contracts asked for, positive to buy; NaN if it could
+        /// not be sized.
         Real requested = 0.0;
         /// Shares executed; zero if rejected.
         Real quantity = 0.0;
@@ -98,15 +111,20 @@ namespace quantBacktest
         std::string cash;
         std::string corporate_actions;
         std::string turnover;
+        /// Empty when the data hold no future.
+        std::string futures;
     };
 
     /// Every series has one value per day, from `start_index` to the end.
     /// Each day:
     ///
-    ///     value = cash + sum of shares x last known close
+    ///     value = cash + sum over equities of shares x last known close
     ///     value - previous value = position_pnl + dividends + interest - costs - borrow_cost
     ///
-    /// On the first day the previous value is the initial capital.
+    /// On the first day the previous value is the initial capital. A futures
+    /// position counts nothing in the value: its daily change of quantity x
+    /// multiplier x settlement, the variation margin, is in `position_pnl`
+    /// and has already been paid into cash.
     struct BacktestResult
     {
         std::vector<Date> dates;
@@ -124,9 +142,20 @@ namespace quantBacktest
         std::vector<Real> turnover;
         /// Number of positions valued at a close older than the day's.
         std::vector<Index> stale_positions;
-        /// Shares held at the end of each day: one row per day, row-major.
+        /// Shares (contracts for a future) held at the end of each day: one
+        /// row per day, row-major.
         std::vector<Real> shares;
         Index assets = 0;
+        /// Currency per point of each asset: 1 for an equity.
+        std::vector<Real> multipliers;
+        /// Initial and maintenance margins required by the futures held at
+        /// the end of each day, in currency; zero without futures.
+        std::vector<Real> initial_margin;
+        std::vector<Real> maintenance_margin;
+        /// Days whose close left the value below the maintenance margin. The
+        /// futures are then reduced at the next execution, back to the
+        /// initial margin (journal status `Liquidated`).
+        std::vector<Date> margin_calls;
 
         std::vector<OrderRecord> journal;
         QualityReport quality;

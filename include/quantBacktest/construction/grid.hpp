@@ -41,7 +41,7 @@ namespace quantBacktest
     /// too low, a singular covariance) fails the whole grid, with its index
     /// in the message.
     GridResult run_allocation_grid(const MarketData &market, std::span<const AllocationConfig> configurations, const BacktestConfig &backtest,
-                                   Index threads = 1, const RunControl &control = {});
+                                   Index threads = 1, const RunControl &control = {}, const FuturesBook *futures = nullptr);
 
 } // namespace quantBacktest
 

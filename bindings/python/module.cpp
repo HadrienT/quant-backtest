@@ -313,6 +313,12 @@ namespace
                 return "rejected_no_quote";
             case qb::OrderStatus::RejectedNoCostEstimate:
                 return "rejected_no_cost_estimate";
+            case qb::OrderStatus::RejectedExpired:
+                return "rejected_expired";
+            case qb::OrderStatus::Expired:
+                return "expired";
+            case qb::OrderStatus::Liquidated:
+                return "liquidated";
         }
         return "";
     }
@@ -333,6 +339,9 @@ namespace
         out["turnover"] = toArray(r.turnover);
         out["stale_positions"] = py::array_t<std::uint64_t>(static_cast<py::ssize_t>(days), r.stale_positions.data());
         out["shares"] = toArray(r.shares, days, r.assets);
+        out["initial_margin"] = toArray(r.initial_margin);
+        out["maintenance_margin"] = toArray(r.maintenance_margin);
+        out["margin_calls"] = fromDates(r.margin_calls);
 
         const std::size_t orders = r.journal.size();
         std::vector<qb::Date> decided(orders);
@@ -460,6 +469,104 @@ namespace
         return toArray(qb::period_rates_from_annualized(days, vector(annualRate, "annual_rate"), basis));
     }
 
+    py::dict keysOf(const py::object &given, const char *name, std::initializer_list<const char *> known, std::initializer_list<const char *> required);
+
+    // {"kind": ["equity" | "future", ...], "multiplier", "expiry",
+    // "final_settlement", "initial_margin", "maintenance_margin"}: one value
+    // per asset each, NaN or NaT where it does not apply.
+    std::vector<qb::InstrumentSpec> toInstruments(const py::object &given, std::size_t assets)
+    {
+        if (given.is_none())
+        {
+            return {};
+        }
+        const py::dict d = keysOf(given, "instruments", {"kind", "multiplier", "expiry", "final_settlement", "initial_margin", "maintenance_margin"}, {"kind"});
+        const std::vector<std::string> kinds = py::cast<std::vector<std::string>>(d["kind"]);
+        if (kinds.size() != assets)
+        {
+            throw qb::Error("'instruments' needs one entry per asset in each of its lists");
+        }
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const auto column = [&](const char *key, double otherwise)
+        {
+            if (!d.contains(key))
+            {
+                return std::vector<double>(assets, otherwise);
+            }
+            std::vector<double> values = py::cast<std::vector<double>>(d[key]);
+            if (values.size() != assets)
+            {
+                throw qb::Error(std::string("'instruments[\"") + key + "\"]' needs one value per asset");
+            }
+            return values;
+        };
+        const std::vector<double> multiplier = column("multiplier", 1.0);
+        const std::vector<double> finals = column("final_settlement", nan);
+        const std::vector<double> initial = column("initial_margin", nan);
+        const std::vector<double> maintenance = column("maintenance_margin", nan);
+        std::vector<std::uint8_t> hasExpiry(assets, 0);
+        std::vector<std::int64_t> expiry(assets, 0);
+        if (d.contains("expiry"))
+        {
+            const py::module_ np = py::module_::import("numpy");
+            const py::object array = np.attr("asarray")(d["expiry"], "datetime64[D]");
+            if (py::len(array) != assets)
+            {
+                throw qb::Error("'instruments[\"expiry\"]' needs one date per asset (NaT for an equity)");
+            }
+            const std::vector<bool> nat = py::cast<std::vector<bool>>(np.attr("isnat")(array));
+            const std::vector<std::int64_t> ints = py::cast<std::vector<std::int64_t>>(array.attr("astype")("int64"));
+            for (std::size_t i = 0; i < assets; ++i)
+            {
+                hasExpiry[i] = !nat[i];
+                expiry[i] = ints[i];
+            }
+        }
+        std::vector<qb::InstrumentSpec> specs(assets);
+        for (std::size_t i = 0; i < assets; ++i)
+        {
+            qb::InstrumentSpec &s = specs[i];
+            s.kind = choose<qb::InstrumentKind>(kinds[i], "instrument kind", {{"equity", qb::InstrumentKind::Equity}, {"future", qb::InstrumentKind::Future}});
+            s.multiplier = multiplier[i];
+            if (hasExpiry[i])
+            {
+                s.expiry = static_cast<qb::Date>(expiry[i]);
+            }
+            s.final_settlement = finals[i];
+            s.initial_margin = initial[i];
+            s.maintenance_margin = maintenance[i];
+        }
+        return specs;
+    }
+
+    // {"ES": [columns...], ...} and the roll, declared together.
+    std::optional<qb::FuturesBook> toFuturesBook(const py::object &roots, const py::object &rollDays)
+    {
+        if (roots.is_none())
+        {
+            if (!rollDays.is_none())
+            {
+                throw qb::Error("'roll_days_before_expiry' needs 'futures_roots'");
+            }
+            return std::nullopt;
+        }
+        if (rollDays.is_none())
+        {
+            throw qb::Error("'futures_roots' needs 'roll_days_before_expiry': the calendar days before an expiry when its contract stops being held");
+        }
+        if (!py::isinstance<py::dict>(roots))
+        {
+            throw qb::Error("'futures_roots' must be a dict: product name -> list of its columns");
+        }
+        qb::FuturesBook book;
+        book.roll_days = py::cast<std::size_t>(rollDays);
+        for (const auto &item : py::cast<py::dict>(roots))
+        {
+            book.roots.push_back({py::cast<std::string>(item.first), py::cast<std::vector<std::size_t>>(item.second)});
+        }
+        return book;
+    }
+
     using Members = std::optional<py::array_t<bool, py::array::c_style | py::array::forcecast>>;
 
     // Everything a strategy backtest shares with a grid of them: the market,
@@ -471,6 +578,7 @@ namespace
         std::vector<std::uint8_t> members;
         std::vector<qb::Dividend> dividends;
         std::vector<qb::Split> splits;
+        std::vector<qb::InstrumentSpec> specs;
         qb::MarketData market;
 
         std::optional<qb::ProportionalCost> proportional;
@@ -479,6 +587,7 @@ namespace
         std::vector<double> dollarVolume;
         std::unique_ptr<qb::SpreadCost> spread;
         std::unique_ptr<qb::SquareRootImpactCost> impact;
+        std::unique_ptr<qb::PerUnitCost> perUnit;
         std::unique_ptr<qb::CostStack> stack;
         qb::BacktestConfig backtest;
 
@@ -492,7 +601,8 @@ namespace
               double initialCapital, double proportionalCost,
               const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares,
               const py::object &spreadEstimator, std::size_t spreadWindow, std::size_t spreadMinPairs,
-              const py::object &impactCoefficient, std::size_t impactWindow)
+              const py::object &impactCoefficient, std::size_t impactWindow, const py::object &instruments,
+              const std::optional<Array> &initialMargin, const std::optional<Array> &maintenanceMargin, const py::object &costPerUnit)
             : days(toDates(dates, "dates")), dividends(toDividends(dividendEvents)), splits(toSplits(splitEvents))
         {
             if (close.ndim() != 2 || static_cast<std::size_t>(close.shape(0)) != days.size())
@@ -525,6 +635,10 @@ namespace
             }
             market.dividends = dividends;
             market.splits = splits;
+            specs = toInstruments(instruments, market.assets);
+            market.instruments = specs;
+            market.initial_margin = table(initialMargin, "initial_margin_table");
+            market.maintenance_margin = table(maintenanceMargin, "maintenance_margin_table");
 
             // Costs: a proportional rate, plus half an estimated spread and
             // a square-root impact if asked.
@@ -559,6 +673,20 @@ namespace
                                                                     py::cast<double>(impactCoefficient));
                 models.push_back(impact.get());
             }
+            if (!costPerUnit.is_none())
+            {
+                std::vector<double> amounts;
+                if (py::isinstance<py::float_>(costPerUnit) || py::isinstance<py::int_>(costPerUnit))
+                {
+                    amounts.assign(market.assets, py::cast<double>(costPerUnit));
+                }
+                else
+                {
+                    amounts = py::cast<std::vector<double>>(costPerUnit);
+                }
+                perUnit = std::make_unique<qb::PerUnitCost>(amounts);
+                models.push_back(perUnit.get());
+            }
             stack = std::make_unique<qb::CostStack>(models);
 
             backtest.initial_capital = initialCapital;
@@ -573,7 +701,7 @@ namespace
             backtest.whole_shares = wholeShares;
             // A zero rate and nothing else is "no cost": said as such in the
             // conventions, and refused by the engine at the signal's own close.
-            backtest.costs = proportionalCost == 0.0 && !spread && !impact ? nullptr : stack.get();
+            backtest.costs = proportionalCost == 0.0 && !spread && !impact && !perUnit ? nullptr : stack.get();
         }
     };
 
@@ -757,6 +885,8 @@ namespace
         return out;
     }
 
+    py::list columnNames(const std::vector<qb::StrategyColumn> &columns, const py::object &assets, std::size_t width);
+
     py::dict toConventions(const qb::Conventions &c, const std::string &strategy)
     {
         py::dict conventions;
@@ -767,6 +897,10 @@ namespace
         conventions["corporate_actions"] = c.corporate_actions;
         conventions["turnover"] = c.turnover;
         conventions["strategy"] = strategy;
+        if (!c.futures.empty())
+        {
+            conventions["futures"] = c.futures;
+        }
         return conventions;
     }
 
@@ -793,21 +927,24 @@ namespace
                                const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares,
                                const py::object &spreadEstimator, std::size_t spreadWindow, std::size_t spreadMinPairs,
                                const py::object &impactCoefficient, std::size_t impactWindow,
+                               const py::object &instruments, const std::optional<Array> &initialMarginTable, const std::optional<Array> &maintenanceMarginTable,
+                               const py::object &costPerUnit, const py::object &futuresRoots, const py::object &rollDays,
                                double periodsPerYear, std::size_t threads, const Callback &progress, const Callback &cancel)
     {
         const Setup setup(dates, close, open, high, low, volume, universe, cashRate, borrowRate, dividends, splits, initialCapital, proportionalCost,
                           timing, extraLagDays, startIndex, allowBorrowing, allowShort, wholeShares, spreadEstimator, spreadWindow, spreadMinPairs,
-                          impactCoefficient, impactWindow);
+                          impactCoefficient, impactWindow, instruments, initialMarginTable, maintenanceMarginTable, costPerUnit);
         std::vector<qb::AllocationConfig> configurations;
         for (const py::handle &entry : grid)
         {
             configurations.push_back(toAllocation(py::cast<py::dict>(entry), periodsPerYear));
         }
+        const std::optional<qb::FuturesBook> book = toFuturesBook(futuresRoots, rollDays);
         const Control control(progress, cancel);
         qb::GridResult result;
         {
             const py::gil_scoped_release release;
-            result = qb::run_allocation_grid(setup.market, configurations, setup.backtest, threads, control.get());
+            result = qb::run_allocation_grid(setup.market, configurations, setup.backtest, threads, control.get(), book ? &*book : nullptr);
         }
         py::dict out;
         out["dates"] = fromDates(result.dates);
@@ -828,21 +965,24 @@ namespace
                            const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares,
                            const py::object &spreadEstimator, std::size_t spreadWindow, std::size_t spreadMinPairs,
                            const py::object &impactCoefficient, std::size_t impactWindow,
+                           const py::object &instruments, const std::optional<Array> &initialMarginTable, const std::optional<Array> &maintenanceMarginTable,
+                           const py::object &costPerUnit, const py::object &futuresRoots, const py::object &rollDays,
                            double periodsPerYear, const Callback &progress, const Callback &cancel)
     {
         const Setup setup(dates, close, open, high, low, volume, universe, cashRate, borrowRate, dividends, splits, initialCapital, proportionalCost,
                           timing, extraLagDays, startIndex, allowBorrowing, allowShort, wholeShares, spreadEstimator, spreadWindow, spreadMinPairs,
-                          impactCoefficient, impactWindow);
+                          impactCoefficient, impactWindow, instruments, initialMarginTable, maintenanceMarginTable, costPerUnit);
         const qb::MarketData &market = setup.market;
         const qb::BacktestConfig &backtest = setup.backtest;
         const qb::AllocationConfig allocation = toAllocation(method, lookback, toPolicy(rebalance, rebalanceAnchor, triggers, minTrade, cooldown), covariance,
                                                              expanding, minWeight, maxWeight, periodsPerYear);
 
+        const std::optional<qb::FuturesBook> book = toFuturesBook(futuresRoots, rollDays);
         const Control control(progress, cancel);
         qb::ComparedRuns runs;
         {
             const py::gil_scoped_release release;
-            runs = qb::run_with_comparisons(market, allocation, backtest, control.get());
+            runs = qb::run_with_comparisons(market, allocation, backtest, control.get(), book ? &*book : nullptr);
         }
 
         const py::dict conventions = toConventions(runs.strategy.conventions, runs.description);
@@ -867,11 +1007,12 @@ namespace
         }
         py::dict allocations;
         allocations["dates"] = fromDates(allocationDates);
-        allocations["weights"] = toArray(weights, rebalancings, market.assets);
+        allocations["weights"] = toArray(weights, rebalancings, runs.columns.empty() ? market.assets : runs.columns.size());
         allocations["eligible"] = eligible;
         allocations["in_sample_sharpe"] = toArray(inSample);
         allocations["shrinkage"] = toArray(shrinkage);
         allocations["reasons"] = reasons;
+        allocations["columns"] = columnNames(runs.columns, py::none(), runs.columns.empty() ? market.assets : runs.columns.size());
 
         // Section 5.2 of the companion: what trading costs the strategy.
         const qb::CostSummary summary = qb::summarize_costs(runs.strategy, runs.gross ? *runs.gross : runs.strategy, market.cash_rate,
@@ -920,9 +1061,27 @@ namespace
         return py::cast<T>(array->attr("__getitem__")(py::slice(0, static_cast<py::ssize_t>(rows), 1)));
     }
 
-    py::object byAsset(const std::vector<double> &values, const py::object &assets)
+    // The name of each column the strategy decides on: the name given in
+    // `assets` (or the index) of an equity, the name of a futures product.
+    py::list columnNames(const std::vector<qb::StrategyColumn> &columns, const py::object &assets, std::size_t width)
     {
-        if (assets.is_none())
+        py::list out;
+        for (std::size_t j = 0; j < width; ++j)
+        {
+            if (!columns.empty() && columns[j].asset == qb::npos)
+            {
+                out.append(py::str(columns[j].root));
+                continue;
+            }
+            const std::size_t asset = columns.empty() ? j : columns[j].asset;
+            out.append(assets.is_none() ? py::object(py::int_(asset)) : py::object(assets[py::int_(asset)]));
+        }
+        return out;
+    }
+
+    py::object byAsset(const std::vector<double> &values, const py::list &names, bool named)
+    {
+        if (!named)
         {
             return py::none();
         }
@@ -931,7 +1090,7 @@ namespace
         {
             if (!std::isnan(values[i]))
             {
-                out[assets[py::int_(i)]] = values[i];
+                out[names[i]] = values[i];
             }
         }
         return out;
@@ -948,6 +1107,8 @@ namespace
                         const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares,
                         const py::object &spreadEstimator, std::size_t spreadWindow, std::size_t spreadMinPairs,
                         const py::object &impactCoefficient, std::size_t impactWindow,
+                        const py::object &instruments, const std::optional<Array> &initialMarginTable, const std::optional<Array> &maintenanceMarginTable,
+                        const py::object &costPerUnit, const py::object &futuresRoots, const py::object &rollDays,
                         double periodsPerYear, const Callback &progress, const Callback &cancel)
     {
         // Only the rows up to the decision day reach the engine: what comes
@@ -979,21 +1140,26 @@ namespace
 
         const Setup setup(cutDates, cutClose, cutOpen, cutHigh, cutLow, cutVolume, cutUniverse, cutCash, cutBorrow, dividends, splits, initialCapital,
                           proportionalCost, timing, extraLagDays, startIndex, allowBorrowing, allowShort, wholeShares, spreadEstimator, spreadWindow,
-                          spreadMinPairs, impactCoefficient, impactWindow);
+                          spreadMinPairs, impactCoefficient, impactWindow, instruments, head(initialMarginTable, rows), head(maintenanceMarginTable, rows),
+                          costPerUnit);
         const qb::AllocationConfig allocation = toAllocation(method, lookback, toPolicy(rebalance, rebalanceAnchor, triggers, minTrade, cooldown), covariance,
                                                              expanding, minWeight, maxWeight, periodsPerYear);
+        const std::optional<qb::FuturesBook> book = toFuturesBook(futuresRoots, rollDays);
         const Control control(progress, cancel);
         qb::DecisionAt d;
         {
             const py::gil_scoped_release release;
-            d = qb::decide_at(setup.market, allocation, setup.backtest, control.get());
+            d = qb::decide_at(setup.market, allocation, setup.backtest, control.get(), book ? &*book : nullptr);
         }
 
+        const py::list names = columnNames(d.columns, assets, d.held.size());
+        const bool named = !assets.is_none() || !d.columns.empty();
         py::dict out;
         out["as_of"] = py::module_::import("numpy").attr("datetime64")(qb::format_date(d.as_of), "D");
         out["rebalances"] = d.rebalances;
+        out["columns"] = names;
         out["held"] = toArray(d.held);
-        out["held_by_asset"] = byAsset(d.held, assets);
+        out["held_by_asset"] = byAsset(d.held, names, named);
         if (d.rebalances)
         {
             const qb::AllocationRecord &r = *d.record;
@@ -1002,11 +1168,11 @@ namespace
             {
                 if (std::isnan(r.weights[i]))
                 {
-                    untouched.append(assets.is_none() ? py::object(py::int_(i)) : py::object(assets[py::int_(i)]));
+                    untouched.append(names[i]);
                 }
             }
             out["weights"] = toArray(r.weights);
-            out["weights_by_asset"] = byAsset(r.weights, assets);
+            out["weights_by_asset"] = byAsset(r.weights, names, named);
             out["untouched"] = untouched;
             out["reasons"] = toReasons(r.reasons);
             out["eligible"] = r.eligible;
@@ -1427,6 +1593,8 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("allow_short") = false, py::arg("whole_shares") = false,
           py::arg("spread_estimator") = py::none(), py::arg("spread_window") = 21, py::arg("spread_min_pairs") = 10,
           py::arg("impact_coefficient") = py::none(), py::arg("impact_window") = 21,
+          py::arg("instruments") = py::none(), py::arg("initial_margin_table") = py::none(), py::arg("maintenance_margin_table") = py::none(),
+          py::arg("cost_per_unit") = py::none(), py::arg("futures_roots") = py::none(), py::arg("roll_days_before_expiry") = py::none(),
           py::arg("periods_per_year") = 252.0, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
           "Backtest of an allocation strategy on raw daily data, with its comparison points.\n\n"
           "dates: datetime64 array, strictly increasing. close, open, high, low, volume: raw\n"
@@ -1451,7 +1619,16 @@ PYBIND11_MODULE(quantbacktest, m)
           "spread_estimator: None, corwin_schultz or abdi_ranaldo (needs high and low).\n"
           "impact_coefficient: None, or Y of the square-root impact (needs volume).\n"
           "allow_short: negative weights (min_weight < 0), with borrow_rate, the fee of each\n"
-          "    period on the shares borrowed. whole_shares: orders rounded towards zero.\n\n"
+          "    period on the shares borrowed. whole_shares: orders rounded towards zero.\n"
+          "instruments: dict of lists, one entry per column (ADR-019): kind ('equity' or\n"
+          "    'future'), multiplier, expiry (NaT for an equity), final_settlement,\n"
+          "    initial_margin and maintenance_margin (fractions of the notional). For a future\n"
+          "    'close' is the daily settlement. initial_margin_table, maintenance_margin_table:\n"
+          "    currency per contract and per day, for the futures without a margin rate.\n"
+          "cost_per_unit: commission and fees per share or contract (a number, or one per asset).\n"
+          "futures_roots: {product: [columns]}, with roll_days_before_expiry (calendar days):\n"
+          "    the allocation decides over the equities and the products, the contracts are\n"
+          "    held and rolled for it; allocations['columns'] names what the weights are on.\n\n"
           "Returns a dict: strategy, equal_weight, buy_and_hold, and gross (the strategy\n"
           "without costs; None when it had none), each with dates, value, cash,\n"
           "position_pnl, dividends, interest, costs, traded_notional, turnover,\n"
@@ -1475,6 +1652,8 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("allow_short") = false, py::arg("whole_shares") = false,
           py::arg("spread_estimator") = py::none(), py::arg("spread_window") = 21, py::arg("spread_min_pairs") = 10,
           py::arg("impact_coefficient") = py::none(), py::arg("impact_window") = 21,
+          py::arg("instruments") = py::none(), py::arg("initial_margin_table") = py::none(), py::arg("maintenance_margin_table") = py::none(),
+          py::arg("cost_per_unit") = py::none(), py::arg("futures_roots") = py::none(), py::arg("roll_days_before_expiry") = py::none(),
           py::arg("periods_per_year") = 252.0, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
           "The decision of the strategy after the close of as_of, with the same code and the\n"
           "same state as run_allocation on that day: the strategy is replayed on the rows up\n"
@@ -1572,6 +1751,8 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("allow_short") = false, py::arg("whole_shares") = false,
           py::arg("spread_estimator") = py::none(), py::arg("spread_window") = 21, py::arg("spread_min_pairs") = 10,
           py::arg("impact_coefficient") = py::none(), py::arg("impact_window") = 21,
+          py::arg("instruments") = py::none(), py::arg("initial_margin_table") = py::none(), py::arg("maintenance_margin_table") = py::none(),
+          py::arg("cost_per_unit") = py::none(), py::arg("futures_roots") = py::none(), py::arg("roll_days_before_expiry") = py::none(),
           py::arg("periods_per_year") = 252.0, py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
           "One backtest per configuration, on the same data, costs and execution rules.\n\n"
           "grid: list of dicts, each with method, lookback, rebalance and, optional,\n"

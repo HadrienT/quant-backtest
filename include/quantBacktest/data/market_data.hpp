@@ -4,6 +4,8 @@
 #include "quantBacktest/core/types.hpp"
 
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -27,6 +29,45 @@ namespace quantBacktest
         Index asset = 0;
         Date date = 0;
         Real ratio = 1.0;
+    };
+
+    enum class InstrumentKind
+    {
+        /// A share, an ETF: bought for its price, valued at its close.
+        Equity,
+        /// A futures contract, one column per contract and expiry. Its
+        /// 'close' is the daily settlement price, the mark of the variation
+        /// margin. Buying one exchanges no cash: the daily change of
+        /// quantity x multiplier x settlement is paid or received in cash,
+        /// and the position ties up an initial margin, with a maintenance
+        /// margin below which the account is called (Hull, Options, Futures
+        /// and Other Derivatives, 11th edition, section 2.4; the multiplier
+        /// and the expiry are in the contract specifications of the CME).
+        Future,
+    };
+
+    /// What a column of the tables is. Every field after `kind` is for
+    /// futures only.
+    struct InstrumentSpec
+    {
+        InstrumentKind kind = InstrumentKind::Equity;
+        /// Currency per point of price: 50 for the E-mini S&P 500, 5 for the
+        /// Micro E-mini.
+        Real multiplier = 1.0;
+        /// The day of the final settlement. The contract cannot be traded on
+        /// or after it; a position still open that day is settled in cash at
+        /// `final_settlement`, before any execution of the day.
+        std::optional<Date> expiry;
+        /// The final settlement price (the special opening quotation for the
+        /// CME equity index futures). NaN when unknown: a position held at
+        /// expiry then stops the run.
+        Real final_settlement = std::numeric_limits<Real>::quiet_NaN();
+        /// Initial and maintenance margins as fractions of the notional
+        /// (quantity x multiplier x settlement): the basic declaration. NaN
+        /// means the margin of this column is in the margin tables of
+        /// `MarketData` instead; giving both is refused.
+        Real initial_margin = std::numeric_limits<Real>::quiet_NaN();
+        Real maintenance_margin = std::numeric_limits<Real>::quiet_NaN();
     };
 
     /// The arrays received from the caller. Nothing is owned and nothing is
@@ -67,7 +108,27 @@ namespace quantBacktest
 
         std::span<const Dividend> dividends;
         std::span<const Split> splits;
+
+        /// Optional, one per asset; empty means every column is an equity.
+        std::span<const InstrumentSpec> instruments;
+        /// Optional: the margins of each futures contract per day, in
+        /// currency per contract, as the clearing house published them
+        /// (historical data). Used for the columns whose spec declares no
+        /// margin rate; a missing value while a position is open stops the
+        /// run, it is never filled in.
+        MatrixView initial_margin;
+        MatrixView maintenance_margin;
+
+        bool is_future(Index asset) const noexcept { return !instruments.empty() && instruments[asset].kind == InstrumentKind::Future; }
+        Real multiplier(Index asset) const noexcept { return instruments.empty() ? 1.0 : instruments[asset].multiplier; }
+        bool has_futures() const noexcept;
     };
+
+    /// Throws `Error` if the instruments are inconsistent: a spec per asset,
+    /// a positive multiplier, an expiry and one margin source per future, a
+    /// maintenance margin at most the initial one, no dividend or split on a
+    /// future, margin tables of the right shape.
+    void validate_instruments(const MarketData &market);
 
     /// Corporate actions sorted by the day they take effect.
     ///

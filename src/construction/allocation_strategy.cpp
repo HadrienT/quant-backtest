@@ -5,6 +5,7 @@
 #include "quantBacktest/costs/cost_model.hpp"
 
 #include <cmath>
+#include <memory>
 #include <cstdio>
 #include <limits>
 
@@ -145,7 +146,7 @@ namespace quantBacktest
         {
             if (book.shares[i] != 0.0)
             {
-                held_[i] = book.value > 0.0 && !is_missing(book.prices[i]) ? book.shares[i] * book.prices[i] / book.value : kNaN;
+                held_[i] = book.value > 0.0 && !is_missing(book.prices[i]) ? book.exposure(i) / book.value : kNaN;
             }
         }
         if (t < config_.lookback)
@@ -628,37 +629,45 @@ namespace quantBacktest
         return true;
     }
 
-    DecisionAt decide_at(const MarketData &market, const AllocationConfig &allocation, const BacktestConfig &backtest, const RunControl &control)
+    void check_futures(const MarketData &market, const FuturesBook *futures)
     {
-        if (market.dates.empty())
+        const bool has = market.has_futures();
+        if (has && futures == nullptr)
         {
-            throw Error("no data: there is no day to decide on");
+            throw Error("the market holds futures: an allocation decides over products, so it needs the futures book that maps them to contracts");
         }
-        check_against(allocation, backtest);
-        DecisionAt out;
-        AllocationStrategy strategy(allocation);
-        out.description = strategy.describe();
-        out.run = run_backtest(market, strategy, backtest, control);
-        out.as_of = market.dates.back();
-        out.held = strategy.held();
-        const std::vector<AllocationRecord> &history = strategy.history();
-        if (!history.empty() && history.back().date == out.as_of)
+        if (!has && futures != nullptr)
         {
-            out.rebalances = true;
-            out.record = history.back();
+            throw Error("a futures book was given but the market holds no future");
         }
-        return out;
+    }
+
+    BacktestResult run_strategy(const MarketData &market, Strategy &strategy, const RootMarket *roots, const BacktestConfig &backtest,
+                                const RunControl &control)
+    {
+        if (roots == nullptr)
+        {
+            return run_backtest(market, strategy, backtest, control);
+        }
+        FuturesAdapter adapter(strategy, *roots);
+        return run_backtest(market, adapter, backtest, control);
     }
 
     ComparedRuns run_with_comparisons(const MarketData &market, const AllocationConfig &allocation, const BacktestConfig &backtest,
-                                      const RunControl &control)
+                                      const RunControl &control, const FuturesBook *futures)
     {
         check_against(allocation, backtest);
+        check_futures(market, futures);
+        const std::unique_ptr<RootMarket> roots = futures != nullptr ? std::make_unique<RootMarket>(market, *futures) : nullptr;
         ComparedRuns out;
+        if (roots)
+        {
+            out.columns = roots->columns();
+        }
         const double runs = backtest.costs != nullptr ? 4.0 : 3.0;
         AllocationStrategy strategy(allocation);
         out.description = strategy.describe();
-        out.strategy = run_backtest(market, strategy, backtest, share(control, 0.0, 1.0 / runs));
+        out.strategy = run_strategy(market, strategy, roots.get(), backtest, share(control, 0.0, 1.0 / runs));
         out.allocations = strategy.history();
 
         // The data were controlled by the first run.
@@ -670,11 +679,11 @@ namespace quantBacktest
         equal.min_weight = 0.0;
         equal.max_weight = 1.0;
         AllocationStrategy equalWeight(equal);
-        out.equal_weight = run_backtest(market, equalWeight, again, share(control, 1.0 / runs, 1.0 / runs));
+        out.equal_weight = run_strategy(market, equalWeight, roots.get(), again, share(control, 1.0 / runs, 1.0 / runs));
 
         AllocationStrategy first(allocation);
         FirstDecisionOnly hold(first);
-        out.buy_and_hold = run_backtest(market, hold, again, share(control, 2.0 / runs, 1.0 / runs));
+        out.buy_and_hold = run_strategy(market, hold, roots.get(), again, share(control, 2.0 / runs, 1.0 / runs));
 
         if (backtest.costs != nullptr)
         {
@@ -683,9 +692,38 @@ namespace quantBacktest
             const ProportionalCost free(0.0);
             again.costs = &free;
             AllocationStrategy gross(allocation);
-            out.gross = run_backtest(market, gross, again, share(control, 3.0 / runs, 1.0 / runs));
+            out.gross = run_strategy(market, gross, roots.get(), again, share(control, 3.0 / runs, 1.0 / runs));
         }
         control.report(1.0);
+        return out;
+    }
+
+    DecisionAt decide_at(const MarketData &market, const AllocationConfig &allocation, const BacktestConfig &backtest, const RunControl &control,
+                         const FuturesBook *futures)
+    {
+        if (market.dates.empty())
+        {
+            throw Error("no data: there is no day to decide on");
+        }
+        check_against(allocation, backtest);
+        check_futures(market, futures);
+        const std::unique_ptr<RootMarket> roots = futures != nullptr ? std::make_unique<RootMarket>(market, *futures) : nullptr;
+        DecisionAt out;
+        if (roots)
+        {
+            out.columns = roots->columns();
+        }
+        AllocationStrategy strategy(allocation);
+        out.description = strategy.describe();
+        out.run = run_strategy(market, strategy, roots.get(), backtest, control);
+        out.as_of = market.dates.back();
+        out.held = strategy.held();
+        const std::vector<AllocationRecord> &history = strategy.history();
+        if (!history.empty() && history.back().date == out.as_of)
+        {
+            out.rebalances = true;
+            out.record = history.back();
+        }
         return out;
     }
 

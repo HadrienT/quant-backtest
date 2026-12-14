@@ -1,6 +1,7 @@
 #ifndef QUANTBACKTEST_CONSTRUCTION_ALLOCATION_STRATEGY_HPP
 #define QUANTBACKTEST_CONSTRUCTION_ALLOCATION_STRATEGY_HPP
 
+#include "quantBacktest/construction/futures_roots.hpp"
 #include "quantBacktest/construction/rebalance_policy.hpp"
 #include "quantBacktest/core/run_control.hpp"
 #include "quantBacktest/core/types.hpp"
@@ -144,9 +145,21 @@ namespace quantBacktest
         std::vector<Real> held;
         std::string description;
         BacktestResult run;
+        /// As in `ComparedRuns`.
+        std::vector<StrategyColumn> columns;
     };
 
-    DecisionAt decide_at(const MarketData &market, const AllocationConfig &allocation, const BacktestConfig &backtest, const RunControl &control = {});
+    DecisionAt decide_at(const MarketData &market, const AllocationConfig &allocation, const BacktestConfig &backtest, const RunControl &control = {},
+                         const FuturesBook *futures = nullptr);
+
+    /// Runs one allocation strategy, through a `FuturesAdapter` when `roots`
+    /// is given.
+    BacktestResult run_strategy(const MarketData &market, Strategy &strategy, const RootMarket *roots, const BacktestConfig &backtest,
+                                const RunControl &control = {});
+
+    /// Throws unless the market and the futures book go together: a market
+    /// with futures needs a book, a market without needs none.
+    void check_futures(const MarketData &market, const FuturesBook *futures);
 
     /// A strategy and the comparison points it is always shown with (finding
     /// 13; companion, section 6.3), on the same assets, the same dates and
@@ -168,10 +181,17 @@ namespace quantBacktest
         /// side by side (section 5.2). Absent when the run had no cost.
         std::optional<BacktestResult> gross;
         std::string description;
+        /// What the columns of the allocation weights are, with futures:
+        /// the equities, then the products. Empty without futures, where
+        /// they are the assets of the market.
+        std::vector<StrategyColumn> columns;
     };
 
+    /// With futures in the market, `futures` says how the products map to
+    /// their contracts: the allocation then decides over products, and the
+    /// contracts are held and rolled by a `FuturesAdapter` (ADR-019).
     ComparedRuns run_with_comparisons(const MarketData &market, const AllocationConfig &allocation, const BacktestConfig &backtest,
-                                      const RunControl &control = {});
+                                      const RunControl &control = {}, const FuturesBook *futures = nullptr);
 
 } // namespace quantBacktest
 

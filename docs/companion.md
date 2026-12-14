@@ -1089,6 +1089,14 @@ every trial. See [`../blueprint/README.md`](../blueprint/README.md) §5 and the 
   vraie ; signe du P&L donné par le signe de $\sigma_t^2 - \sigma_i^2$.
 - **Tests statistiques** : taille empirique des tests (Kupiec, différence de
   Sharpe) conforme à leur niveau sur données simulées sous l'hypothèse nulle.
+- **Futures (B10)**: conservation with the variation margin paid into cash
+  each day (a futures position counts nothing else in the value); a futures
+  position tailed by the growth of cash to the next day replicates the
+  financed underlying exactly when the basis is the carry (Cornell and French
+  1983; Hull, 11th edition, section 3.4); never more initial margin than the
+  cash left; after a margin call, back to the initial margin; a strategy over
+  products holds only the active contract once its roll is executed, and its
+  decision at a date is the backtest on that day.
 
 ---
 

@@ -1,0 +1,607 @@
+// Futures in the accounting engine and strategies over futures products
+// (B10, ADR-019). Property tests: conservation, replication of a financed
+// stock position by tailed futures, margins, expiry, roll, no future.
+
+#include <gtest/gtest.h>
+
+#include "quantBacktest/construction/allocation_strategy.hpp"
+#include "quantBacktest/construction/futures_roots.hpp"
+#include "quantBacktest/core/error.hpp"
+#include "quantBacktest/costs/cost_model.hpp"
+
+#include "support/synthetic_market.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <numeric>
+#include <vector>
+
+namespace quantBacktest
+{
+
+    namespace
+    {
+
+        constexpr Real kNaN = std::numeric_limits<Real>::quiet_NaN();
+        constexpr Real kMultiplier = 50.0;
+
+        // A spot index (column 0, an equity without dividends) and quarterly
+        // futures on it priced at cost of carry, F[t] = S[t] D[t] with D[t]
+        // the growth of cash from t to the expiry: the basis is exactly the
+        // financing, which makes the replication exact.
+        struct FuturesMarket
+        {
+            testing::SyntheticMarket spot;
+            Index days = 0;
+            Index assets = 0;
+            std::vector<Real> close;
+            std::vector<Real> open;
+            std::vector<Real> cashRate;
+            std::vector<Index> expiryRow;
+            std::vector<InstrumentSpec> specs;
+            std::vector<Real> initialTable;
+            std::vector<Real> maintenanceTable;
+
+            Real growth(Index from, Index to) const
+            {
+                Real g = 1.0;
+                for (Index k = from + 1; k <= to; ++k)
+                {
+                    g *= 1.0 + cashRate[k];
+                }
+                return g;
+            }
+
+            Real spotAt(Index t) const { return spot.close[spot.at(t, 0)]; }
+            Index at(Index t, Index i) const { return t * assets + i; }
+
+            MarketData data() const
+            {
+                MarketData m;
+                m.dates = std::span<const Date>(spot.dates).first(days);
+                m.assets = assets;
+                m.close = {close.data(), days, assets};
+                m.open = {open.data(), days, assets};
+                m.cash_rate = std::span<const Real>(cashRate).first(days);
+                m.instruments = specs;
+                if (!initialTable.empty())
+                {
+                    m.initial_margin = {initialTable.data(), days, assets};
+                }
+                if (!maintenanceTable.empty())
+                {
+                    m.maintenance_margin = {maintenanceTable.data(), days, assets};
+                }
+                return m;
+            }
+
+            // The first `rows` days.
+            FuturesMarket through(Index rows) const
+            {
+                FuturesMarket cut = *this;
+                cut.days = rows;
+                cut.close.resize(rows * assets);
+                cut.open.resize(rows * assets);
+                cut.cashRate.resize(rows);
+                if (!cut.initialTable.empty())
+                {
+                    cut.initialTable.resize(rows * assets);
+                }
+                if (!cut.maintenanceTable.empty())
+                {
+                    cut.maintenanceTable.resize(rows * assets);
+                }
+                return cut;
+            }
+        };
+
+        // Contracts expiring on rows 60, 120, 180...: one per `every` rows.
+        FuturesMarket makeFutures(Index days, Index contracts, std::uint64_t seed, Index every = 60, Real initial = 0.08, Real maintenance = 0.06)
+        {
+            FuturesMarket f;
+            testing::MarketOptions options;
+            options.dividends = false;
+            options.annualRate = 0.04;
+            // Longer than the data, so that every expiry has a date.
+            f.spot = testing::makeMarket(std::max(days, contracts * every + 1), 1, seed, options);
+            f.days = days;
+            f.assets = 1 + contracts;
+            f.cashRate = f.spot.cashRate;
+            f.close.assign(days * f.assets, kNaN);
+            f.open.assign(days * f.assets, kNaN);
+            f.specs.resize(f.assets);
+            for (Index c = 0; c < contracts; ++c)
+            {
+                const Index row = (c + 1) * every;
+                f.expiryRow.push_back(row);
+                InstrumentSpec &s = f.specs[1 + c];
+                s.kind = InstrumentKind::Future;
+                s.multiplier = kMultiplier;
+                s.expiry = f.spot.dates[row];
+                s.final_settlement = f.spotAt(row);
+                s.initial_margin = initial;
+                s.maintenance_margin = maintenance;
+            }
+            for (Index t = 0; t < days; ++t)
+            {
+                f.close[f.at(t, 0)] = f.spotAt(t);
+                f.open[f.at(t, 0)] = f.spot.open[f.spot.at(t, 0)];
+                for (Index c = 0; c < contracts; ++c)
+                {
+                    if (t < f.expiryRow[c])
+                    {
+                        const Real carry = f.growth(t, f.expiryRow[c]);
+                        f.close[f.at(t, 1 + c)] = f.spotAt(t) * carry;
+                        f.open[f.at(t, 1 + c)] = f.spot.open[f.spot.at(t, 0)] * carry;
+                    }
+                }
+            }
+            return f;
+        }
+
+        BacktestConfig config(Real capital = 1e6)
+        {
+            BacktestConfig c;
+            c.initial_capital = capital;
+            return c;
+        }
+
+        // Calls a function each day to fill the decision.
+        template <typename F>
+        class Scripted final : public Strategy
+        {
+          public:
+            explicit Scripted(F f)
+                : f_(std::move(f)) {}
+
+            void decide(const MarketView &market, const BookView &book, Decision &decision) override { f_(market, book, decision); }
+
+          private:
+            F f_;
+        };
+
+        template <typename F>
+        Scripted<F> scripted(F f)
+        {
+            return Scripted<F>(std::move(f));
+        }
+
+        Index count(const BacktestResult &r, OrderStatus status)
+        {
+            return static_cast<Index>(std::count_if(r.journal.begin(), r.journal.end(), [&](const OrderRecord &o)
+                                                    { return o.status == status; }));
+        }
+
+    } // namespace
+
+    // ---- The accounting engine ----
+
+    // A futures position counts nothing in the value: its daily change of
+    // quantity x multiplier x settlement is paid into cash, and the
+    // conservation of the value holds every day.
+    TEST(Futures, VariationMarginIsPaidInCashEveryDay)
+    {
+        const FuturesMarket f = makeFutures(100, 2, 70);
+        const ProportionalCost cost(0.0001);
+        BacktestConfig c = config();
+        c.costs = &cost;
+        auto strategy = scripted(
+            [](const MarketView &m, const BookView &, Decision &d)
+            {
+                if (m.day() == 5)
+                {
+                    d.kind = DecisionKind::Orders;
+                    d.values[1] = 3.0;
+                }
+            });
+        const BacktestResult r = run_backtest(f.data(), strategy, c);
+        for (Index t = 1; t < r.dates.size(); ++t)
+        {
+            const Real change = r.value[t] - r.value[t - 1];
+            EXPECT_NEAR(change, r.position_pnl[t] + r.dividends[t] + r.interest[t] - r.costs[t] - r.borrow_cost[t], 1e-6);
+            // Value is cash: nothing else is held.
+            EXPECT_NEAR(r.value[t], r.cash[t], 1e-9);
+            if (t > 7 && t < 59)
+            {
+                const Real move = f.close[f.at(t, 1)] - f.close[f.at(t - 1, 1)];
+                EXPECT_NEAR(r.position_pnl[t], 3.0 * kMultiplier * move, 1e-6);
+                EXPECT_NEAR(r.initial_margin[t], 3.0 * kMultiplier * f.close[f.at(t, 1)] * 0.08, 1e-6);
+                EXPECT_EQ(r.shares[t * f.assets + 1], 3.0);
+            }
+        }
+        // The purchase exchanged no cash but its cost.
+        const OrderRecord &buy = r.journal.front();
+        EXPECT_NEAR(r.cash[6] - r.cash[5], r.interest[6] + r.position_pnl[6] - buy.cost, 1e-6);
+        EXPECT_NEAR(buy.cost, 0.0001 * 3.0 * kMultiplier * buy.price, 1e-9);
+        EXPECT_NEAR(r.traded_notional[6], 3.0 * kMultiplier * buy.price, 1e-6);
+        EXPECT_NE(r.conventions.futures.find("variation margin"), std::string::npos);
+    }
+
+    // Cornell and French (1983), Hull 11th edition section 3.4: a futures
+    // position tailed by the growth of cash to the next day replicates the
+    // financed underlying exactly when the rates are known and the basis is
+    // the carry. Here both books are equal to rounding, every day.
+    TEST(Futures, TailedFuturesReplicateTheFinancedUnderlying)
+    {
+        const FuturesMarket f = makeFutures(110, 1, 71, 100);
+        const Index expiry = f.expiryRow[0];
+        const FuturesMarket cut = f.through(expiry);
+        const MarketData data = cut.data();
+        const Real h = 3000.0;
+        const ProportionalCost free(0.0);
+        BacktestConfig c = config(1e6);
+        c.timing = ExecutionTiming::SameClose;
+        c.costs = &free;
+        c.allow_borrowing = true;
+        c.whole_contracts = false;
+
+        auto stock = scripted(
+            [&](const MarketView &m, const BookView &, Decision &d)
+            {
+                if (m.day() == 0)
+                {
+                    d.kind = DecisionKind::Orders;
+                    d.values[0] = h;
+                }
+            });
+        // Held over (t, t+1]: h / (m D[t+1]), D[t+1] the growth of cash from
+        // t+1 to the expiry (deterministic rates: known to the oracle).
+        auto futures = scripted(
+            [&](const MarketView &m, const BookView &book, Decision &d)
+            {
+                const Index t = m.day();
+                if (t + 1 >= expiry)
+                {
+                    return;
+                }
+                d.kind = DecisionKind::Orders;
+                d.values[1] = h / (kMultiplier * f.growth(t + 1, expiry)) - book.shares[1];
+            });
+        const BacktestResult a = run_backtest(data, stock, c);
+        const BacktestResult b = run_backtest(data, futures, c);
+        for (Index t = 0; t + 1 < expiry; ++t)
+        {
+            EXPECT_NEAR(a.value[t], b.value[t], 1e-6) << t;
+        }
+        EXPECT_GT(std::abs(a.value[expiry - 2] - 1e6), 1e3);
+    }
+
+    TEST(Futures, PositionsAreWholeContractsRoundedToTheNearest)
+    {
+        const FuturesMarket f = makeFutures(40, 1, 72);
+        const Real notional = f.close[f.at(11, 1)] * kMultiplier;
+        for (const Real wanted : {0.6, 0.4, 2.5001, -1.7})
+        {
+            auto strategy = scripted(
+                [&](const MarketView &m, const BookView &book, Decision &d)
+                {
+                    if (m.day() == 10)
+                    {
+                        d.kind = DecisionKind::TargetWeights;
+                        d.values[1] = wanted * notional / book.value;
+                    }
+                });
+            const BacktestResult r = run_backtest(f.data(), strategy, config());
+            // Sized at the price of the execution day, near the one above.
+            EXPECT_EQ(r.shares[15 * f.assets + 1], std::round(wanted)) << wanted;
+        }
+    }
+
+    TEST(Futures, APositionOpenAtExpiryIsSettledAtTheFinalPrice)
+    {
+        FuturesMarket f = makeFutures(100, 1, 73);
+        const Index expiry = f.expiryRow[0];
+        auto strategy = scripted(
+            [](const MarketView &m, const BookView &, Decision &d)
+            {
+                if (m.day() == 10)
+                {
+                    d.kind = DecisionKind::Orders;
+                    d.values[1] = 2.0;
+                }
+            });
+        const BacktestResult r = run_backtest(f.data(), strategy, config());
+        ASSERT_EQ(count(r, OrderStatus::Expired), 1u);
+        const OrderRecord &settled = r.journal.back();
+        EXPECT_EQ(settled.execution_date, f.spot.dates[expiry]);
+        EXPECT_EQ(settled.quantity, -2.0);
+        EXPECT_EQ(settled.price, f.specs[1].final_settlement);
+        EXPECT_EQ(r.shares[expiry * f.assets + 1], 0.0);
+        EXPECT_NEAR(r.position_pnl[expiry], 2.0 * kMultiplier * (f.specs[1].final_settlement - f.close[f.at(expiry - 1, 1)]), 1e-6);
+
+        // Unknown final settlement: the run stops, it is never guessed.
+        f.specs[1].final_settlement = kNaN;
+        auto again = scripted(
+            [](const MarketView &m, const BookView &, Decision &d)
+            {
+                if (m.day() == 10)
+                {
+                    d.kind = DecisionKind::Orders;
+                    d.values[1] = 2.0;
+                }
+            });
+        EXPECT_THROW(run_backtest(f.data(), again, config()), Error);
+
+        // An order executed on the expiry day is refused.
+        auto late = scripted(
+            [&](const MarketView &m, const BookView &, Decision &d)
+            {
+                if (m.day() == expiry - 1)
+                {
+                    d.kind = DecisionKind::Orders;
+                    d.values[1] = 1.0;
+                }
+            });
+        const BacktestResult refused = run_backtest(f.data(), late, config());
+        EXPECT_EQ(count(refused, OrderStatus::RejectedExpired), 1u);
+    }
+
+    // Without borrowing, a futures position opens only as far as the cash
+    // left covers its initial margin.
+    TEST(Futures, TheInitialMarginLimitsTheExposure)
+    {
+        const FuturesMarket f = makeFutures(60, 1, 74, 60, 0.10, 0.08);
+        auto strategy = scripted(
+            [](const MarketView &m, const BookView &, Decision &d)
+            {
+                if (m.day() == 3)
+                {
+                    d.kind = DecisionKind::TargetWeights;
+                    d.values[1] = 20.0; // twice what the margin allows
+                }
+            });
+        const BacktestResult r = run_backtest(f.data(), strategy, config(1e6));
+        const OrderRecord &buy = r.journal.front();
+        EXPECT_EQ(buy.status, OrderStatus::PartiallyFilled);
+        EXPECT_EQ(buy.quantity, std::trunc(buy.quantity));
+        EXPECT_LE(r.initial_margin[4], r.cash[4] + 1e-6);
+        // Within one contract of the limit.
+        EXPECT_GT(r.initial_margin[4] + 0.10 * kMultiplier * buy.price, r.cash[4]);
+        // Short futures are allowed without stock borrowing.
+        auto shortSide = scripted(
+            [](const MarketView &m, const BookView &, Decision &d)
+            {
+                if (m.day() == 3)
+                {
+                    d.kind = DecisionKind::TargetWeights;
+                    d.values[1] = -2.0;
+                }
+            });
+        const BacktestResult s = run_backtest(f.data(), shortSide, config(1e6));
+        EXPECT_LT(s.shares[10 * f.assets + 1], 0.0);
+        EXPECT_EQ(s.borrow_cost[10], 0.0);
+    }
+
+    // Below the maintenance margin at a close, the futures are reduced at the
+    // next execution, back to the initial margin.
+    TEST(Futures, AMarginCallLiquidatesBackToTheInitialMargin)
+    {
+        FuturesMarket f = makeFutures(60, 1, 75, 60, 0.10, 0.08);
+        // A flat spot, then a crash of 12 % on day 20.
+        for (Index t = 0; t < f.days; ++t)
+        {
+            const Real spot = t < 20 ? 100.0 : 88.0;
+            f.close[f.at(t, 0)] = f.open[f.at(t, 0)] = spot;
+            f.close[f.at(t, 1)] = f.open[f.at(t, 1)] = spot * f.growth(t, f.expiryRow[0]);
+        }
+        auto strategy = scripted(
+            [](const MarketView &m, const BookView &, Decision &d)
+            {
+                if (m.day() == 3)
+                {
+                    d.kind = DecisionKind::TargetWeights;
+                    d.values[1] = 6.0;
+                }
+            });
+        const BacktestResult r = run_backtest(f.data(), strategy, config(1e6));
+        ASSERT_EQ(r.margin_calls.size(), 1u);
+        EXPECT_EQ(r.margin_calls.front(), f.spot.dates[20]);
+        EXPECT_LT(r.value[20], r.maintenance_margin[20]);
+        const auto cut = std::find_if(r.journal.begin(), r.journal.end(), [](const OrderRecord &o)
+                                      { return o.status == OrderStatus::Liquidated; });
+        ASSERT_NE(cut, r.journal.end());
+        EXPECT_EQ(cut->decision_date, f.spot.dates[20]);
+        EXPECT_EQ(cut->execution_date, f.spot.dates[21]);
+        EXPECT_LT(cut->quantity, 0.0);
+        EXPECT_EQ(cut->quantity, std::trunc(cut->quantity));
+        EXPECT_LE(r.initial_margin[21], r.value[21] * 1.001);
+        EXPECT_GE(r.value[21], r.maintenance_margin[21]);
+    }
+
+    TEST(Futures, MarginsFromATableAreUsedAndNeverFilledIn)
+    {
+        FuturesMarket f = makeFutures(60, 1, 76);
+        f.specs[1].initial_margin = kNaN;
+        f.specs[1].maintenance_margin = kNaN;
+        f.initialTable.assign(f.days * f.assets, kNaN);
+        f.maintenanceTable.assign(f.days * f.assets, kNaN);
+        for (Index t = 0; t < f.days; ++t)
+        {
+            f.initialTable[f.at(t, 1)] = 12000.0;
+            f.maintenanceTable[f.at(t, 1)] = 11000.0;
+        }
+        const auto buyTwo = []
+        { return scripted(
+              [](const MarketView &m, const BookView &, Decision &d)
+              {
+                  if (m.day() == 3)
+                  {
+                      d.kind = DecisionKind::Orders;
+                      d.values[1] = 2.0;
+                  }
+              }); };
+        auto strategy = buyTwo();
+        const BacktestResult r = run_backtest(f.data(), strategy, config());
+        EXPECT_EQ(r.initial_margin[10], 24000.0);
+        EXPECT_EQ(r.maintenance_margin[10], 22000.0);
+
+        // A hole in the table while the position is open stops the run.
+        FuturesMarket hole = f;
+        hole.initialTable[hole.at(30, 1)] = kNaN;
+        auto again = buyTwo();
+        EXPECT_THROW(run_backtest(hole.data(), again, config()), Error);
+
+        // Two sources for one margin are refused.
+        FuturesMarket both = f;
+        both.specs[1].initial_margin = 0.1;
+        auto third = buyTwo();
+        EXPECT_THROW(run_backtest(both.data(), third, config()), Error);
+    }
+
+    TEST(Futures, InconsistentSpecsAreRefused)
+    {
+        const FuturesMarket good = makeFutures(40, 1, 77);
+        auto nothing = scripted([](const MarketView &, const BookView &, Decision &) {});
+        FuturesMarket f = good;
+        f.specs[1].expiry.reset();
+        EXPECT_THROW(run_backtest(f.data(), nothing, config()), Error);
+        f = good;
+        f.specs[1].multiplier = 0.0;
+        EXPECT_THROW(run_backtest(f.data(), nothing, config()), Error);
+        f = good;
+        f.specs[1].maintenance_margin = 0.2;
+        EXPECT_THROW(run_backtest(f.data(), nothing, config()), Error);
+        f = good;
+        f.specs[0].multiplier = 10.0;
+        EXPECT_THROW(run_backtest(f.data(), nothing, config()), Error);
+    }
+
+    // ---- Products, roll and allocation ----
+
+    TEST(FuturesRoots, ActiveContractAndChainedIndex)
+    {
+        const FuturesMarket f = makeFutures(200, 3, 78);
+        const MarketData data = f.data();
+        const FuturesBook book{{{"ES", {3, 1, 2}}}, 8};
+        const RootMarket roots(data, book);
+        ASSERT_EQ(roots.columns().size(), 2u);
+        EXPECT_EQ(roots.columns()[0].asset, 0u);
+        EXPECT_EQ(roots.columns()[1].root, "ES");
+        for (Index t = 0; t < f.days; ++t)
+        {
+            Index expected = npos;
+            for (Index c = 0; c < 3; ++c)
+            {
+                if (f.spot.dates[f.expiryRow[c]] - f.spot.dates[t] > 8)
+                {
+                    expected = 1 + c;
+                    break;
+                }
+            }
+            EXPECT_EQ(roots.active(0, t), expected) << t;
+        }
+        // The index return is the return of the contract active at the
+        // previous close plus the cash rate: here, at cost of carry, the
+        // return of the spot. The roll adds no jump.
+        for (Index t = 1; t < 170; ++t)
+        {
+            const Real index = roots.data().close(t, 1) / roots.data().close(t - 1, 1) - 1.0;
+            const Index c = roots.active(0, t - 1);
+            const Real contract = f.close[f.at(t, c)] / f.close[f.at(t - 1, c)] - 1.0;
+            EXPECT_NEAR(index, contract + f.cashRate[t], 1e-12);
+        }
+        // A row reads no later row.
+        const FuturesMarket cut = f.through(120);
+        const RootMarket early(cut.data(), book);
+        for (Index t = 0; t < 120; ++t)
+        {
+            EXPECT_EQ(early.data().close(t, 1), roots.data().close(t, 1));
+        }
+        // Every future belongs to a product.
+        EXPECT_THROW(RootMarket(data, FuturesBook{{{"ES", {1, 2}}}, 8}), Error);
+    }
+
+    // An allocation over the spot and the product: the exposure is always in
+    // the active contract once the roll is executed, the roll trades both
+    // legs, and no position reaches an expiry.
+    TEST(FuturesRoots, TheAllocationHoldsTheActiveContractAndRolls)
+    {
+        const FuturesMarket f = makeFutures(300, 5, 79);
+        const MarketData data = f.data();
+        const FuturesBook book{{{"ES", {1, 2, 3, 4, 5}}}, 8};
+        AllocationConfig allocation;
+        allocation.method = AllocationMethod::EqualWeight;
+        allocation.lookback = 20;
+        allocation.rebalancing.calendar.rule = CalendarRule::FirstDayOfMonth;
+        const ProportionalCost cost(0.0002);
+        BacktestConfig c = config();
+        c.costs = &cost;
+        const ComparedRuns runs = run_with_comparisons(data, allocation, c, {}, &book);
+        const RootMarket roots(data, book);
+        const BacktestResult &r = runs.strategy;
+        EXPECT_EQ(count(r, OrderStatus::Expired), 0u);
+        EXPECT_EQ(count(r, OrderStatus::RejectedExpired), 0u);
+        Index rolls = 0;
+        for (Index t = 22; t < f.days; ++t)
+        {
+            const Index active = roots.active(0, t - 1);
+            if (roots.active(0, t) == npos)
+            {
+                // The last contract is within its roll window: nothing to
+                // roll to, it is held.
+                break;
+            }
+            Real exposure = 0.0;
+            for (Index k = 1; k < f.assets; ++k)
+            {
+                const Real held = r.shares[t * f.assets + k];
+                exposure += held == 0.0 ? 0.0 : held * kMultiplier * f.close[f.at(t, k)];
+                // The day after the switch, the old contract may still be
+                // held: the roll is executed at that close.
+                if (held != 0.0)
+                {
+                    EXPECT_TRUE(k == active || k == roots.active(0, t)) << t;
+                }
+            }
+            if (active != roots.active(0, t))
+            {
+                ++rolls;
+            }
+            // About half the value in futures notional, the rest in the spot.
+            if (exposure != 0.0)
+            {
+                EXPECT_NEAR(exposure / r.value[t], 0.5, 0.06) << t;
+            }
+        }
+        EXPECT_GE(rolls, 3u);
+        ASSERT_EQ(runs.columns.size(), 2u);
+        ASSERT_EQ(runs.allocations.front().weights.size(), 2u);
+        // The buy and hold of a product rolls too.
+        EXPECT_EQ(count(runs.buy_and_hold, OrderStatus::Expired), 0u);
+        // A market with futures needs its book.
+        EXPECT_THROW(run_with_comparisons(data, allocation, c), Error);
+    }
+
+    // The decision at one date over futures is the backtest on that day.
+    TEST(FuturesRoots, DecideAtIsTheBacktestOnEveryDay)
+    {
+        const FuturesMarket f = makeFutures(160, 3, 80);
+        const FuturesBook book{{{"ES", {1, 2, 3}}}, 8};
+        AllocationConfig allocation;
+        allocation.method = AllocationMethod::MinimumVariance;
+        allocation.lookback = 30;
+        allocation.rebalancing = every_n_days(10);
+        allocation.rebalancing.drift = DriftBand{0.05, kNaN, DriftAction::ToTarget};
+        const ComparedRuns full = run_with_comparisons(f.data(), allocation, config(), {}, &book);
+        for (Index day = 31; day < f.days; day += 3)
+        {
+            const FuturesMarket cut = f.through(day + 1);
+            const DecisionAt d = decide_at(cut.data(), allocation, config(), {}, &book);
+            const auto found = std::find_if(full.allocations.begin(), full.allocations.end(),
+                                            [&](const AllocationRecord &r)
+                                            { return r.date == f.spot.dates[day]; });
+            ASSERT_EQ(d.rebalances, found != full.allocations.end()) << day;
+            if (d.rebalances)
+            {
+                EXPECT_EQ(std::memcmp(d.record->weights.data(), found->weights.data(), sizeof(Real) * 2), 0);
+            }
+            for (Index i = 0; i < f.assets; ++i)
+            {
+                EXPECT_EQ(d.run.shares[day * f.assets + i], full.strategy.shares[day * f.assets + i]);
+            }
+        }
+    }
+
+} // namespace quantBacktest

@@ -10,6 +10,11 @@
 namespace quantBacktest
 {
 
+    Real Fill::amount() const noexcept
+    {
+        return std::abs(quantity) * price * multiplier;
+    }
+
     void CostModel::validate(const MarketData &) const {}
 
     ProportionalCost::ProportionalCost(Real rate)
@@ -23,7 +28,7 @@ namespace quantBacktest
 
     Real ProportionalCost::cost(const MarketView &, const Fill &fill) const
     {
-        return rate_ * std::abs(fill.quantity) * fill.price;
+        return rate_ * fill.amount();
     }
 
     std::string ProportionalCost::describe() const
@@ -57,12 +62,42 @@ namespace quantBacktest
         {
             throw Error("a spread is negative");
         }
-        return 0.5 * spread * std::abs(fill.quantity) * fill.price;
+        return 0.5 * spread * fill.amount();
     }
 
     std::string SpreadCost::describe() const
     {
         return "half the bid-ask spread on the amount traded (" + source_ + ")";
+    }
+
+    PerUnitCost::PerUnitCost(std::vector<Real> per_unit)
+        : per_unit_(std::move(per_unit))
+    {
+        for (const Real x : per_unit_)
+        {
+            if (!(std::isfinite(x) && x >= 0.0))
+            {
+                throw Error("a cost per share or per contract must be a non-negative number");
+            }
+        }
+    }
+
+    void PerUnitCost::validate(const MarketData &market) const
+    {
+        if (per_unit_.size() != market.assets)
+        {
+            throw Error("the cost per share or per contract needs one amount per asset");
+        }
+    }
+
+    Real PerUnitCost::cost(const MarketView &, const Fill &fill) const
+    {
+        return per_unit_[fill.asset] * std::abs(fill.quantity);
+    }
+
+    std::string PerUnitCost::describe() const
+    {
+        return "a fixed amount per share or contract traded (commission and fees)";
     }
 
     CostStack::CostStack(std::vector<const CostModel *> models)
