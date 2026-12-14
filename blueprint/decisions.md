@@ -305,3 +305,145 @@ sort de son intervalle d'intégration (issue `quant-modeling#168`). Au-delà de
 huit écarts-types du strike, `hedging/` n'appelle pas le pricer et prend la
 valeur intrinsèque, qui est la valeur exacte à la précision machine. À retirer
 quand le défaut est corrigé et le commit épinglé monté.
+
+---
+
+*The decisions below belong to phase 2 ([`README.md`](README.md) §5). They are written in English,
+like all new content. A decision marked **proposed** becomes **accepted** when the work package that
+carries it is merged.*
+
+---
+
+## ADR-012 — A strategy is a script that the engine parses, checks and runs
+
+**Status.** Proposed (B11).
+
+**Decision.** A strategy described in natural language becomes a **script** in a small declarative
+language defined here. The engine parses it into a typed tree, checks it, refuses it with located
+errors, and runs it through an interpreter that implements `Strategy`. The language has no loop, no
+user function and no way to read data after the decision date. Every operator declares its lookback,
+so the warm-up of a script is known before it runs. The engine also returns a **read-back**, a
+plain-language description generated from the tree, so that the user can check what will run.
+
+**Why.**
+- The point-in-time guarantee holds **by construction**. The interpreter reads only through
+  `MarketView`, which throws on a later row, and no operator can reach past it. A script cannot
+  bypass point-in-time any more than a built-in strategy can.
+- The same script runs in backtest, in `decide` at one date (B9) and in `quant-trading`. Live and
+  backtest then share one code path (quant-trading ADR-004).
+- It is the approach `quant-modeling` took for payoffs, after Andreasen & Savine (2021): a
+  description in text, a tree, visitors that check and transform it, one evaluator. Its WP 16 is the
+  precedent, and the assistant that writes payoff scripts is the template for the one that will
+  write strategy scripts.
+
+**Set aside.**
+- *The LLM writes C++ that is compiled.* That means compiling code at run time on the server, with
+  no guarantee that it respects point-in-time, and code that no test has seen.
+- *Python callbacks.* The wheel refuses weights computed in Python (contract §5), for the same
+  reason.
+- *A fixed menu of templates with parameters (JSON).* It is safe, but it is too rigid for the
+  variety of what people describe. The canonical form of a script will still be a JSON tree, so
+  that it can be stored, compared and fingerprinted.
+
+**Cost accepted.** A parser, a type checker and an interpreter to write and maintain. Each new
+operator needs a "no future" test of its own.
+
+---
+
+## ADR-013 — A named signal is built as its paper builds it
+
+**Status.** Proposed (B12).
+
+**Decision.** An operator that bears the name of a known signal (momentum, time-series momentum,
+reversal, betting against beta, value, profitability, carry, volatility scaling) follows the
+construction of the paper that defined it. The paper and the page are cited in the code. Every
+deviation is a named parameter with no default, and it is printed in the read-back and in the
+conventions of the report. For example, the paper's skip month, or a universe narrower than
+CRSP's.
+
+**Why.** "Momentum" means a dozen different things in practice. A desk reports which one it ran.
+Principle 10 ("stay close to the sources") applied to signals. It is also what makes a replication
+test possible: on the data the paper used, or a public version of its factor, the signal must
+correlate with the published factor.
+
+**Set aside.** *Signals as generic building blocks only* (`return(252)`, `rank`, `zscore`), with
+names left to the user. Those blocks remain in the language, and a named signal is written with
+them. But a user who asks for "momentum" must get the momentum of the literature, not whatever the
+assistant improvised.
+
+---
+
+## ADR-014 — Every trial is counted, outside the engine, and the count cannot shrink
+
+**Status.** Proposed (B15, and the trial ledger in `quant-modeling`).
+
+**Decision.** A trial is a run of a script on a research question. Trials are recorded in a ledger
+owned by `quant-modeling`, append-only, grouped by research family. The engine computes no count:
+the deflated Sharpe ratio, the PBO and the multiple-testing procedures of B15 take as input the
+table of returns of **every** trial of the family. A report on a strategy chosen among $N$ trials
+shows $N$, and when it is absent the report says so and returns no corrected figure.
+
+**Why.** Overfitting is a fact about the search, not about the strategy (companion §9). Bailey et
+al. (2014) show that the minimum backtest length grows with the number of trials. Harvey, Liu & Zhu
+(2016) show that a t-statistic of 2 is no longer enough once hundreds of factors have been tried. A
+system in which a sentence becomes a backtest in seconds makes trials cheap. That is the very
+situation these papers warn about. The engine is a pure function (principle 1), so it cannot keep
+the count itself.
+
+**Set aside.** *The user declares the number of trials.* It is honest only if the user remembers
+every attempt. A ledger written by the system on every run does not depend on memory.
+
+---
+
+## ADR-015 — Linear equality constraints in the optimizer (supersedes the limit of ADR-010)
+
+**Status.** Proposed (B13).
+
+**Decision.** The primal active set of ADR-010 accepts general linear **equality** constraints next
+to the budget and the bounds: dollar neutrality ($\sum_i w_i = 0$), beta neutrality
+($\beta^\top w = 0$), and sector neutrality. General linear inequalities (a sector cap, a turnover
+limit) stay out until a work package needs them.
+
+**Why.** Long-short signal portfolios (B12, B13) are defined neutral by their papers. For example,
+betting against beta is beta-neutral by construction (Frazzini & Pedersen 2014, §3.2). Equalities
+keep the exactness ADR-010 chose the active set for, and they fit its KKT system without a new
+solver (Nocedal & Wright 2006, §16.5).
+
+**Set aside.** *Neutralizing after the fact* by subtracting the mean or the beta from the weights.
+The bounds no longer hold afterwards. That is finding 5 again.
+
+---
+
+## ADR-016 — The report is data; the drawing is done by the page
+
+**Status.** Proposed (B14).
+
+**Decision.** `strategy_report()` returns, in one call, every figure with its interval and its
+convention, and every chart **as series**: x, y, the unit and the convention. It returns no image.
+`quant-modeling` draws them.
+
+**Why.** Principle 9: a chart is a figure like the others, and it carries its convention. Returning
+data keeps the engine free of any plotting dependency, lets the page change its look without a new
+wheel, and lets tests check a chart, since its series is a number.
+
+**Set aside.** *Images rendered by the engine* (PNG or SVG). They are untestable, and the
+presentation would be tied to the release of the engine.
+
+---
+
+## ADR-017 — Listed option strategies live in `hedging/`
+
+**Status.** Proposed (B18).
+
+**Decision.** The book of listed options (contracts, multiplier, expiry, cash or physical
+settlement, the assignment rule that the strategy declares) and the option strategies (put-write,
+buy-write, delta-hedged options) are written in the `quantBacktest_hedging` target. It is already
+the only target that links `quantModeling`, which provides the implied volatilities and greeks that
+these strategies need.
+
+**Why.** Principle 6 stays as it is: only one target depends on the pricing library. An option
+strategy is a hedge backtest on market data instead of a simulated world. That is exactly the step
+that issue #15 leaves for later.
+
+**Set aside.** *A third target `options/`* that also links `quantModeling`. That would mean two
+targets to keep apart from the rest instead of one, for no gain.

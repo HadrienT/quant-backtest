@@ -98,3 +98,157 @@ Un lot est fait quand :
 4. `CLAUDE.md` (état du dépôt, commandes) et `docs/contract.md` (si l'interface
    Python a changé) sont à jour ;
 5. son issue est fermée avec le commit.
+
+---
+
+## 5. Phase 2: from a sentence to a verdict
+
+*Written in English, like all new content (see `CLAUDE.md`). Decided with the maintainer on
+2026-12-14.*
+
+### 5.1 The goal
+
+A researcher describes a strategy in a sentence: "buy the 10 % of S&P 500 stocks with the best
+12-month return, skipping the last month, rebalance monthly, target 10 % volatility". They get back
+every figure and every chart a desk needs to judge its **real** performance. That means costs,
+uncertainty, the number of trials made to find it, where the return comes from, and the capacity.
+Once validated, the same strategy, with the same code, can be paper traded by `quant-trading`.
+
+Phase 1 (B0 to B8) built the engine, the statistics and the page. Phase 2 adds four things:
+
+1. **a strategy language**, so that a sentence becomes a program the engine can check and run, and
+   never weights computed elsewhere (ADR-012);
+2. **a library of reference signals**: "momentum" means the construction of the paper that defined
+   it, with the deviations stated (ADR-013);
+3. **a complete report**: every chart is returned as data, with its convention (ADR-016);
+4. **honest selection**: every trial is counted, and the multiple-testing corrections use that count
+   (ADR-014).
+
+### 5.2 The flow, and who owns each step
+
+```mermaid
+graph LR
+    U([Sentence]) --> A["assistant<br/>quant-modeling"]
+    A -->|script| V["validate_strategy<br/>describe_strategy<br/>here"]
+    V -->|"read-back, in plain words"| U
+    V --> R["run_strategy<br/>strategy_report<br/>here"]
+    L[("trial ledger<br/>quant-modeling")] --> R
+    D[("point-in-time data<br/>data-ingest")] --> R
+    R --> P["report page<br/>quant-modeling"]
+    R -->|"backtest.run"| Q["audit<br/>quant-platform"]
+    P -->|promote| T["registry<br/>quant-trading"]
+    T -->|"decide at t, same script"| V
+```
+
+- **The LLM never computes anything.** It writes a script. The engine parses it and refuses it with
+  located errors, or runs it. Then it returns a **read-back**: a plain-language description
+  generated from the parsed script by the engine, not by the LLM. The user checks that the read-back
+  says what they meant.
+- **The script is the unit of everything**: one script means one fingerprint, the same in the trial
+  ledger, in the audit, in the report and in the live registry.
+
+### 5.3 The work packages
+
+| WP | Title | Issue | Spec | Summary |
+|---|---|---|---|---|
+| B9 | Decision at one date | #29 | issue | The decision of a strategy (built-in or scripted) at one date, bit-identical to the backtest at that date. Unblocks `quant-trading` |
+| B10 | Futures in the accounting engine | #30 | issue | Multiplier, variation margin, settlement mark, expiry and roll as a strategy decision |
+| B11 | Strategy language | #33 | [`wp/B11-strategy-language.md`](wp/B11-strategy-language.md) | Grammar, typed AST, validation with located errors, read-back, interpreter as a `Strategy`; point-in-time by construction |
+| B12 | Reference signals | #34 | [`wp/B12-reference-signals.md`](wp/B12-reference-signals.md) | Momentum (cross-sectional and time-series), reversal, low volatility, betting against beta, value, profitability and quality, carry, volatility scaling: each as its paper builds it |
+| B13 | Construction for signals | #35 | this section | Quantile long-short, rank weights, signal-proportional weights, dollar and beta neutrality (general linear equalities, which supersedes the limit of ADR-010), a declared rule for days without a solution (#24) |
+| B14 | The strategy report | #36 | [`wp/B14-strategy-report.md`](wp/B14-strategy-report.md) | One call that returns every metric with its interval and every chart as series: wealth, drawdowns, rolling statistics, monthly table, distribution, exposures, attribution, costs, crises, validation |
+| B15 | Multiple testing and forecast evaluation | #37 | [`wp/B15-multiple-testing.md`](wp/B15-multiple-testing.md) | White's reality check, Hansen's SPA, Romano-Wolf, model confidence set, FDR, Harvey-Liu-Zhu haircut, effective number of trials; Diebold-Mariano, Clark-West, Giacomini-White |
+| B16 | Costs and capacity | #38 | this section | Capacity curve (net Sharpe against capital, square-root impact), break-even capital, trading rules that cut costs (buy/hold spread), borrow cost from data |
+| B17 | Data biases | #9 | this section | Delisting returns once the data exists, fundamentals read at their filing date, liquidity filters as script operators |
+| B18 | Listed option strategies on historical chains | #15 | [`wp/B18-option-strategies.md`](wp/B18-option-strategies.md) | Option book accounting, put-write and buy-write against the Cboe benchmarks, delta-hedged options, costs as a share of the quoted spread |
+
+**B13**. Accepted when: a quantile long-short portfolio on a synthetic signal has weights that sum
+to zero and gross exposure equal to the declared one; a beta-neutral portfolio has an ex-ante beta
+of zero to solver precision; on a day where `maximum_sharpe` is undefined, the run follows the rule
+the script declares (`hold`, `cash` or `fail`) and the report counts those days. A grid no longer
+fails because one configuration has one undefined day (#24). References: Jegadeesh & Titman (1993)
+for quantile portfolios; Frazzini & Pedersen (2014, §3.2, p. 10) for rank weights; Nocedal & Wright
+(2006, §16.5) for the active set with equality constraints.
+
+**B16**. Accepted when: the capacity curve decreases with capital (property test); with zero impact
+it is flat; the break-even capital is the root of the net-of-cost excess return. References: Almgren
+et al. (2005) and Tóth et al. (2011) for the square-root law already in `costs/`; Frazzini, Israel &
+Moskowitz (2018) for the level of costs on real executions; Novy-Marx & Velikov (2016) for the
+buy/hold spread.
+
+**B17**. Accepted when: a delisted asset gets its delisting return from data, or the rule of Shumway
+(1997) declared in the conventions, never its last price silently; a fundamental is invisible
+before its `filed` date (the "no future" test of §16 on the fundamentals path).
+
+### 5.4 Dependency graph
+
+```mermaid
+graph TD
+    B9[B9 · Decision at one date]
+    B10[B10 · Futures]
+    B11[B11 · Strategy language]
+    B12[B12 · Reference signals]
+    B13[B13 · Construction]
+    B14[B14 · Report]
+    B15[B15 · Multiple testing]
+    B16[B16 · Costs and capacity]
+    B17[B17 · Data biases]
+    B18[B18 · Option strategies]
+    QMa[["quant-modeling<br/>assistant and read-back"]]
+    QMb[["quant-modeling<br/>trial ledger"]]
+    QMc[["quant-modeling<br/>report page"]]
+    QMd[["quant-modeling<br/>promotion"]]
+    QT[["quant-trading<br/>registry"]]
+    DIf[["data-ingest<br/>fundamentals"]]
+    DIo[["data-ingest<br/>option chains"]]
+    DIs[["data-ingest#44<br/>futures settlements"]]
+    DId[["data-ingest<br/>delistings"]]
+
+    B9 --> B11
+    B11 --> B12
+    B11 --> B13
+    B10 --> B12
+    DIs --> B10
+    DIf --> B12
+    B13 --> B12
+    B11 --> QMa
+    B14 --> QMc
+    B15 --> QMb
+    B15 --> B14
+    B16 --> B14
+    QMb --> QMc
+    B11 --> QMd
+    B9 --> QT
+    QMd --> QT
+    DId --> B17
+    DIo --> B18
+    B10 --> B18
+```
+
+How to read it:
+
+- **B9, B14, B15 and B16 can start now.** They need nothing that is not already here.
+- **B11 is the keystone** of the natural-language path. The assistant, the read-back, the
+  promotion and the live decision all go through the script.
+- **B12 needs data that partly exists**: prices, `sec_fundamentals` with its `filed` date, and the
+  French factors with `UMD`, are already in `data-ingest`. Carry and time-series momentum on futures
+  wait for the settlements.
+- **B18 waits for the option chains to be in Postgres.** The raw history exists on the server
+  (OptionsDX, a GitHub mirror, ThetaData from 2023-06), but it has not been ingested.
+
+### 5.5 Issues
+
+Umbrella: #39. Each work package has its issue here, and each dependency in another repository has
+its issue there.
+
+| Repository | Issue | For |
+|---|---|---|
+| quant-modeling | [#622](https://github.com/HadrienT/quant-modeling/issues/622) strategy assistant and read-back | B11 |
+| quant-modeling | [#623](https://github.com/HadrienT/quant-modeling/issues/623) trial ledger | B15, ADR-014 |
+| quant-modeling | [#624](https://github.com/HadrienT/quant-modeling/issues/624) report page | B14 |
+| quant-modeling | [#625](https://github.com/HadrienT/quant-modeling/issues/625) promotion to quant-trading | B11 |
+| data-ingest | [#44](https://github.com/HadrienT/data-ingest/issues/44) futures settlements | B10 |
+| data-ingest | [#51](https://github.com/HadrienT/data-ingest/issues/51) historical option chains in Postgres | B18 |
+| data-ingest | [#52](https://github.com/HadrienT/data-ingest/issues/52) fundamentals, delistings, public factors | B12, B17 |
+| quant-trading | [#15](https://github.com/HadrienT/quant-trading/issues/15) strategy registry by fingerprint | B9, B11 |
+| AgenticEnv | [#123](https://github.com/HadrienT/AgenticEnv/issues/123), [#118](https://github.com/HadrienT/AgenticEnv/issues/118) references still to ingest | B15, B18 |

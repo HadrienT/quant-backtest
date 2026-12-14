@@ -1058,6 +1058,11 @@ $N$ du Sharpe déflaté se compte dans les événements `backtest.run`. Ce dép�
 ne tient aucun journal ; il calcule le Sharpe déflaté pour le $N$ et la
 variance entre essais qu'on lui donne.
 
+**Phase 2** (B9 to B18, written in English): a strategy described in natural language, a script the
+engine checks and runs, reference signals, a complete report, and multiple-testing corrections over
+every trial. See [`../blueprint/README.md`](../blueprint/README.md) §5 and the specifications in
+[`../blueprint/wp/`](../blueprint/wp/).
+
 ---
 
 ## 16. Tests de propriété
