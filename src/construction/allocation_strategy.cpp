@@ -4,7 +4,6 @@
 #include "quantBacktest/construction/optimizer.hpp"
 #include "quantBacktest/costs/cost_model.hpp"
 
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -31,11 +30,7 @@ namespace quantBacktest
             return "";
         }
 
-        unsigned monthOf(Date date)
-        {
-            const std::chrono::year_month_day ymd{std::chrono::sys_days{std::chrono::days{date}}};
-            return static_cast<unsigned>(ymd.month());
-        }
+        constexpr Real kNaN = std::numeric_limits<Real>::quiet_NaN();
 
         // Forwards the first decision of a strategy, then nothing: buy and
         // hold of its first weights.
@@ -59,6 +54,20 @@ namespace quantBacktest
             bool done_ = false;
         };
 
+    } // namespace
+
+    void check_against(const AllocationConfig &allocation, const BacktestConfig &backtest)
+    {
+        const std::optional<VolatilityTarget> &target = allocation.rebalancing.volatility_target;
+        if (target && target->max_gross > 1.0 && !backtest.allow_borrowing)
+        {
+            throw Error("a volatility target with a gross exposure above 100 % borrows: the run must allow borrowing");
+        }
+    }
+
+    namespace
+    {
+
         RunControl share(const RunControl &control, double from, double width)
         {
             RunControl part;
@@ -80,10 +89,6 @@ namespace quantBacktest
         {
             throw Error("the estimation window must hold at least 2 returns");
         }
-        if (config.schedule == RebalanceSchedule::EveryNDays && config.rebalance_every == 0)
-        {
-            throw Error("the rebalancing period must be at least 1 day");
-        }
         if (!(config.min_weight >= -1.0) || !(config.max_weight <= 2.0) || !(config.min_weight <= config.max_weight))
         {
             throw Error("the bounds of a weight must satisfy -1 <= minimum <= maximum <= 2; a negative minimum is a short position, which the run must allow");
@@ -95,6 +100,14 @@ namespace quantBacktest
         if (!(config.periods_per_year > 0.0))
         {
             throw Error("the number of periods per year must be positive");
+        }
+        const RebalancePolicy &policy = config.rebalancing;
+        validate(policy, config.lookback);
+        const bool redistributes = (policy.volatility_cap && policy.volatility_cap->action == CapAction::Redistribute) ||
+                                   (policy.risk_contribution_cap && policy.risk_contribution_cap->action == CapAction::Redistribute);
+        if (config.min_weight < 0.0 && (redistributes || policy.risk_contribution_cap))
+        {
+            throw Error("the risk-contribution cap and the redistribution of a capped weight apply to long portfolios only: the minimum weight must be zero or more");
         }
     }
 
@@ -118,33 +131,57 @@ namespace quantBacktest
         {
             text += std::string(", ") + bounds;
         }
-        text += config_.schedule == RebalanceSchedule::FirstDayOfMonth
-                    ? ", rebalanced on the first day of each month"
-                    : ", rebalanced every " + std::to_string(config_.rebalance_every) + " days";
+        text += ", " + quantBacktest::describe(config_.rebalancing);
         text += "; held: the assets quoted on every day of the window and in the universe on the decision day";
         return text;
     }
 
-    bool AllocationStrategy::rebalances(const MarketView &market) const
+    void AllocationStrategy::decide(const MarketView &market, const BookView &book, Decision &decision)
     {
         const Index t = market.day();
+        const Index assets = market.assets();
+        held_.assign(assets, 0.0);
+        for (Index i = 0; i < assets; ++i)
+        {
+            if (book.shares[i] != 0.0)
+            {
+                held_[i] = book.value > 0.0 && !is_missing(book.prices[i]) ? book.shares[i] * book.prices[i] / book.value : kNaN;
+            }
+        }
         if (t < config_.lookback)
-        {
-            return false;
-        }
-        if (config_.schedule == RebalanceSchedule::EveryNDays)
-        {
-            return t % config_.rebalance_every == 0;
-        }
-        return monthOf(market.date(t)) != monthOf(market.date(t - 1));
-    }
-
-    void AllocationStrategy::decide(const MarketView &market, const BookView &, Decision &decision)
-    {
-        if (!rebalances(market))
         {
             return;
         }
+        const RebalancePolicy &policy = config_.rebalancing;
+        if (calendar_fires(policy.calendar, market.dates(), t))
+        {
+            estimate(market, decision, {{RebalanceCause::Calendar}});
+            return;
+        }
+        if (target_.empty())
+        {
+            if (policy.calendar.rule == CalendarRule::None)
+            {
+                estimate(market, decision, {{RebalanceCause::Initial}});
+            }
+            return;
+        }
+        // The triggers compare the book with the target: not while a decision
+        // waits for its execution, nor during the cooldown.
+        if (!policy.has_triggers() || book.pending > 0 || t - last_ <= policy.cooldown)
+        {
+            return;
+        }
+        checkTriggers(market, decision);
+    }
+
+    std::vector<Real> AllocationStrategy::covarianceOf(const MarketView &market, std::span<const Index> assets) const
+    {
+        return ex_ante_covariance(market, assets, *config_.rebalancing.volatility, config_.covariance == CovarianceEstimator::LedoitWolf);
+    }
+
+    void AllocationStrategy::estimate(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons)
+    {
         const Index t = market.day();
         const Index assets = market.assets();
         const Index window = config_.expanding ? t : config_.lookback;
@@ -225,7 +262,18 @@ namespace quantBacktest
             }
         }
 
-        // Sharpe ratio of these weights on the window itself.
+        base_.assign(assets, 0.0);
+        for (Index j = 0; j < n; ++j)
+        {
+            base_[eligible[j]] = weights[j];
+        }
+        if (config_.rebalancing.has_risk_rules())
+        {
+            const std::vector<Real> covariance = covarianceOf(market, eligible);
+            sizeFull(weights, covariance, eligible, reasons);
+        }
+
+        // Sharpe ratio of the weights targeted, on the window itself.
         Real mean = 0.0;
         std::vector<Real> portfolio(window, 0.0);
         for (Index k = 0; k < window; ++k)
@@ -242,25 +290,370 @@ namespace quantBacktest
             squares += (x - mean) * (x - mean);
         }
         const Real deviation = std::sqrt(squares / static_cast<Real>(window - 1));
+        const Real sharpe = deviation > 0.0 ? mean / deviation * std::sqrt(config_.periods_per_year) : kNaN;
 
-        AllocationRecord record;
-        record.date = market.date(t);
-        record.weights.assign(assets, 0.0);
-        record.eligible = n;
-        record.shrinkage = shrinkage;
-        record.in_sample_sharpe = deviation > 0.0 ? mean / deviation * std::sqrt(config_.periods_per_year) : std::numeric_limits<Real>::quiet_NaN();
+        std::vector<Real> target(assets, 0.0);
         for (Index j = 0; j < n; ++j)
         {
-            record.weights[eligible[j]] = weights[j];
+            target[eligible[j]] = weights[j];
         }
+        target_ = target;
+        emit(market, decision, std::move(target), false, std::move(reasons), sharpe, shrinkage, n);
+    }
+
+    void AllocationStrategy::sizeFull(std::span<Real> weights, std::span<const Real> covariance, std::span<const Index> assets,
+                                      std::vector<RebalanceReason> &reasons)
+    {
+        const RebalancePolicy &policy = config_.rebalancing;
+        const Index n = assets.size();
+        const Real ppy = config_.periods_per_year;
+        std::vector<std::uint8_t> receives(n, 1);
+        if (sigma_.empty())
+        {
+            sigma_.assign(held_.size(), kNaN);
+        }
+        if (policy.volatility_cap)
+        {
+            const VolatilityCap &cap = *policy.volatility_cap;
+            const std::vector<Real> sigma = volatilities(covariance, n, ppy);
+            Real freed = 0.0;
+            for (Index j = 0; j < n; ++j)
+            {
+                sigma_[assets[j]] = sigma[j];
+                if (sigma[j] > cap.maximum && weights[j] != 0.0)
+                {
+                    const Real scale = cap.maximum / sigma[j];
+                    freed += weights[j] * (1.0 - scale);
+                    weights[j] *= scale;
+                    receives[j] = 0;
+                    reasons.push_back({RebalanceCause::Volatility, assets[j], sigma[j], cap.maximum});
+                }
+            }
+            if (cap.action == CapAction::Redistribute && freed > 0.0)
+            {
+                redistribute(weights, freed, receives, config_.max_weight);
+            }
+        }
+        if (policy.risk_contribution_cap)
+        {
+            const RiskContributionCap &cap = *policy.risk_contribution_cap;
+            cap_risk_contributions(weights, covariance, cap.maximum, cap.action, config_.max_weight, receives, assets, &reasons);
+        }
+        if (policy.volatility_target)
+        {
+            scale_to_volatility(weights, covariance, *policy.volatility_target, ppy, &reasons);
+        }
+    }
+
+    void AllocationStrategy::checkTriggers(const MarketView &market, Decision &decision)
+    {
+        const RebalancePolicy &policy = config_.rebalancing;
+        const Index t = market.day();
+        const Index assets = market.assets();
+        const Real ppy = config_.periods_per_year;
+        std::vector<RebalanceReason> reasons;
+
+        // Drift of each weight held from its target.
+        std::vector<Real> width(assets, kNaN);
+        std::vector<Index> drifting;
+        if (policy.drift)
+        {
+            const DriftBand &band = *policy.drift;
+            for (Index i = 0; i < assets; ++i)
+            {
+                if (is_missing(held_[i]))
+                {
+                    continue;
+                }
+                Real w = std::numeric_limits<Real>::infinity();
+                if (!is_missing(band.absolute))
+                {
+                    w = band.absolute;
+                }
+                if (!is_missing(band.relative))
+                {
+                    w = std::min(w, band.relative * std::abs(target_[i]));
+                }
+                width[i] = w;
+                const Real gap = std::abs(held_[i] - target_[i]);
+                if (gap > w + 1e-12)
+                {
+                    drifting.push_back(i);
+                    reasons.push_back({RebalanceCause::Drift, i, gap, w});
+                }
+            }
+        }
+
+        // Risk of what is held, on the assets whose risk can be measured.
+        std::vector<Index> measured;
+        std::vector<Real> covariance;
+        std::vector<Real> sigma;
+        std::vector<Index> volatile_;
+        bool contributionFired = false;
+        bool targetFired = false;
+        if (policy.has_risk_rules())
+        {
+            const Index window = policy.volatility->window;
+            for (Index i = 0; i < assets; ++i)
+            {
+                bool quoted = !is_missing(held_[i]) && held_[i] != 0.0;
+                for (Index s = t - window; quoted && s <= t; ++s)
+                {
+                    quoted = !is_missing(market.close(s, i));
+                }
+                if (quoted)
+                {
+                    measured.push_back(i);
+                }
+            }
+            if (!measured.empty())
+            {
+                const Index m = measured.size();
+                covariance = covarianceOf(market, measured);
+                sigma = volatilities(covariance, m, ppy);
+                std::vector<Real> w(m);
+                for (Index j = 0; j < m; ++j)
+                {
+                    w[j] = held_[measured[j]];
+                }
+                if (policy.volatility_cap)
+                {
+                    const VolatilityCap &cap = *policy.volatility_cap;
+                    for (Index j = 0; j < m; ++j)
+                    {
+                        const Real before = sigma_[measured[j]];
+                        if (sigma[j] > cap.maximum * (1.0 + cap.band) && (is_missing(before) || sigma[j] > before * (1.0 + cap.band)))
+                        {
+                            volatile_.push_back(j);
+                            reasons.push_back({RebalanceCause::Volatility, measured[j], sigma[j], cap.maximum});
+                        }
+                    }
+                }
+                if (policy.risk_contribution_cap)
+                {
+                    const RiskContributionCap &cap = *policy.risk_contribution_cap;
+                    const std::vector<Real> shares = risk_contributions({covariance.data(), m, m}, w);
+                    for (Index j = 0; j < m; ++j)
+                    {
+                        if (shares[j] > cap.maximum * (1.0 + cap.band))
+                        {
+                            contributionFired = true;
+                            reasons.push_back({RebalanceCause::RiskContribution, measured[j], shares[j], cap.maximum});
+                        }
+                    }
+                }
+                if (policy.volatility_target)
+                {
+                    const VolatilityTarget &target = *policy.volatility_target;
+                    const Real volatility = std::sqrt(portfolio_variance({covariance.data(), m, m}, w) * ppy);
+                    Real gross = 0.0;
+                    for (const Real x : w)
+                    {
+                        gross += std::abs(x);
+                    }
+                    // Below the band, it fires only if the gross limit leaves
+                    // room to scale up: a portfolio already at its limit would
+                    // otherwise fire every day.
+                    const Real room = std::min(target.target / volatility, target.max_gross / gross);
+                    if (volatility > target.target * (1.0 + target.band) ||
+                        (volatility < target.target * (1.0 - target.band) && room > 1.0 / (1.0 - target.band)))
+                    {
+                        targetFired = true;
+                        reasons.push_back({RebalanceCause::PortfolioVolatility, npos, volatility, target.target});
+                    }
+                }
+            }
+        }
+        if (reasons.empty())
+        {
+            return;
+        }
+
+        if (!drifting.empty() && policy.drift->action == DriftAction::Reestimate)
+        {
+            estimate(market, decision, std::move(reasons));
+            return;
+        }
+        if (!drifting.empty() && policy.drift->action == DriftAction::ToTarget)
+        {
+            // The target of the last estimation, sized for today's risk.
+            std::vector<Real> proposal(assets, kNaN);
+            std::vector<Index> sized;
+            for (Index i = 0; i < assets; ++i)
+            {
+                if (base_[i] == 0.0)
+                {
+                    proposal[i] = 0.0;
+                    continue;
+                }
+                bool quoted = true;
+                const Index window = policy.has_risk_rules() ? policy.volatility->window : 0;
+                for (Index s = t - window; quoted && s <= t; ++s)
+                {
+                    quoted = !is_missing(market.close(s, i));
+                }
+                if (quoted)
+                {
+                    sized.push_back(i);
+                }
+            }
+            std::vector<Real> w(sized.size());
+            for (Index j = 0; j < sized.size(); ++j)
+            {
+                w[j] = base_[sized[j]];
+            }
+            if (policy.has_risk_rules() && !sized.empty())
+            {
+                sizeFull(w, covarianceOf(market, sized), sized, reasons);
+            }
+            for (Index j = 0; j < sized.size(); ++j)
+            {
+                proposal[sized[j]] = w[j];
+            }
+            for (Index i = 0; i < assets; ++i)
+            {
+                if (!is_missing(proposal[i]))
+                {
+                    target_[i] = proposal[i];
+                }
+            }
+            emit(market, decision, std::move(proposal), false, std::move(reasons), kNaN, kNaN, sized.size());
+            return;
+        }
+
+        // A partial rebalancing, from what is held.
+        std::vector<Real> proposal = held_;
+        for (const Index i : drifting)
+        {
+            proposal[i] = target_[i] + std::copysign(width[i], held_[i] - target_[i]);
+        }
+        const bool risk = !volatile_.empty() || contributionFired || targetFired;
+        if (!measured.empty())
+        {
+            const Index m = measured.size();
+            std::vector<Real> w(m);
+            for (Index j = 0; j < m; ++j)
+            {
+                w[j] = proposal[measured[j]];
+            }
+            std::vector<std::uint8_t> receives(m, 1);
+            if (!volatile_.empty())
+            {
+                const VolatilityCap &cap = *policy.volatility_cap;
+                Real freed = 0.0;
+                for (const Index j : volatile_)
+                {
+                    const Real before = sigma_[measured[j]];
+                    const Real was = is_missing(before) ? 1.0 : std::min(1.0, cap.maximum / before);
+                    const Real now = std::min(1.0, cap.maximum / sigma[j]);
+                    const Real resized = w[j] * now / was;
+                    freed += w[j] - resized;
+                    w[j] = resized;
+                    receives[j] = 0;
+                    sigma_[measured[j]] = sigma[j];
+                }
+                if (cap.action == CapAction::Redistribute && freed > 0.0)
+                {
+                    redistribute(w, freed, receives, config_.max_weight);
+                }
+            }
+            if (policy.risk_contribution_cap)
+            {
+                const RiskContributionCap &cap = *policy.risk_contribution_cap;
+                cap_risk_contributions(w, covariance, cap.maximum, cap.action, config_.max_weight, receives, measured, nullptr);
+            }
+            if (targetFired)
+            {
+                scale_to_volatility(w, covariance, *policy.volatility_target, ppy, nullptr);
+            }
+            for (Index j = 0; j < m; ++j)
+            {
+                proposal[measured[j]] = w[j];
+            }
+        }
+        if (risk)
+        {
+            for (Index i = 0; i < assets; ++i)
+            {
+                if (!is_missing(proposal[i]) && proposal[i] != held_[i])
+                {
+                    target_[i] = proposal[i];
+                }
+            }
+        }
+        emit(market, decision, std::move(proposal), true, std::move(reasons), kNaN, kNaN, measured.size());
+    }
+
+    bool AllocationStrategy::emit(const MarketView &market, Decision &decision, std::vector<Real> weights, bool partial,
+                                  std::vector<RebalanceReason> reasons, Real sharpe, Real shrinkage, Index eligible)
+    {
+        const Real minimum = config_.rebalancing.min_trade;
+        bool trades = false;
+        for (Index i = 0; i < weights.size(); ++i)
+        {
+            if (is_missing(weights[i]))
+            {
+                continue;
+            }
+            const Real now = held_[i];
+            // Partial: an asset no rule moved is not traded at all.
+            if (partial && weights[i] == now)
+            {
+                weights[i] = kNaN;
+                continue;
+            }
+            const bool exit = weights[i] == 0.0 && now != 0.0;
+            if (minimum > 0.0 && !is_missing(now) && !exit && std::abs(weights[i] - now) < minimum)
+            {
+                weights[i] = kNaN;
+                continue;
+            }
+            trades = true;
+        }
+        if (!trades)
+        {
+            return false;
+        }
+        AllocationRecord record;
+        record.date = market.date(market.day());
+        record.weights = std::move(weights);
+        record.eligible = eligible;
+        record.in_sample_sharpe = sharpe;
+        record.shrinkage = shrinkage;
+        record.reasons = std::move(reasons);
         decision.kind = DecisionKind::TargetWeights;
         decision.values = record.weights;
         history_.push_back(std::move(record));
+        last_ = market.day();
+        return true;
+    }
+
+    DecisionAt decide_at(const MarketData &market, const AllocationConfig &allocation, const BacktestConfig &backtest, const RunControl &control)
+    {
+        if (market.dates.empty())
+        {
+            throw Error("no data: there is no day to decide on");
+        }
+        check_against(allocation, backtest);
+        DecisionAt out;
+        AllocationStrategy strategy(allocation);
+        out.description = strategy.describe();
+        out.run = run_backtest(market, strategy, backtest, control);
+        out.as_of = market.dates.back();
+        out.held = strategy.held();
+        const std::vector<AllocationRecord> &history = strategy.history();
+        if (!history.empty() && history.back().date == out.as_of)
+        {
+            out.rebalances = true;
+            out.record = history.back();
+        }
+        return out;
     }
 
     ComparedRuns run_with_comparisons(const MarketData &market, const AllocationConfig &allocation, const BacktestConfig &backtest,
                                       const RunControl &control)
     {
+        check_against(allocation, backtest);
         ComparedRuns out;
         const double runs = backtest.costs != nullptr ? 4.0 : 3.0;
         AllocationStrategy strategy(allocation);

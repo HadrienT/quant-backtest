@@ -151,7 +151,7 @@ graph LR
 
 | WP | Title | Issue | Spec | Summary |
 |---|---|---|---|---|
-| B9 | Decision at one date | #29 | issue | The decision of a strategy (built-in or scripted) at one date, bit-identical to the backtest at that date. Unblocks `quant-trading` |
+| B9 | Decision at one date | #29 | delivered | The decision of a strategy (built-in or scripted) at one date, bit-identical to the backtest at that date. Unblocks `quant-trading` |
 | B10 | Futures in the accounting engine | #30 | issue | Multiplier, variation margin, settlement mark, expiry and roll as a strategy decision |
 | B11 | Strategy language | #33 | [`wp/B11-strategy-language.md`](wp/B11-strategy-language.md) | Grammar, typed AST, validation with located errors, read-back, interpreter as a `Strategy`; point-in-time by construction |
 | B12 | Reference signals | #34 | [`wp/B12-reference-signals.md`](wp/B12-reference-signals.md) | Momentum (cross-sectional and time-series), reversal, low volatility, betting against beta, value, profitability and quality, carry, volatility scaling: each as its paper builds it |

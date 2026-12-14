@@ -32,6 +32,7 @@ namespace quantBacktest
                      {
                          try
                          {
+                             check_against(configurations[m], each);
                              AllocationStrategy strategy(configurations[m]);
                              out.descriptions[m] = strategy.describe();
                              results[m] = run_backtest(market, strategy, each);

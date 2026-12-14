@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <cmath>
 #include <initializer_list>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -576,7 +577,134 @@ namespace
         }
     };
 
-    qb::AllocationConfig toAllocation(const std::string &method, std::size_t lookback, const py::object &rebalance, const std::string &covariance,
+    // A dict whose keys are checked: an unknown key is an error, not ignored.
+    py::dict keysOf(const py::object &given, const char *name, std::initializer_list<const char *> known, std::initializer_list<const char *> required)
+    {
+        if (!py::isinstance<py::dict>(given))
+        {
+            throw qb::Error(std::string("'") + name + "' must be a dict");
+        }
+        const py::dict entry = py::cast<py::dict>(given);
+        for (const auto &item : entry)
+        {
+            const std::string key = py::cast<std::string>(item.first);
+            if (std::find_if(known.begin(), known.end(), [&](const char *k)
+                             { return key == k; }) == known.end())
+            {
+                std::string list;
+                for (const char *k : known)
+                {
+                    list += list.empty() ? k : std::string(", ") + k;
+                }
+                throw qb::Error("unknown key '" + key + "' in '" + name + "': expected " + list);
+            }
+        }
+        for (const char *key : required)
+        {
+            if (!entry.contains(key))
+            {
+                throw qb::Error(std::string("'") + name + "' needs the key '" + key + "'");
+            }
+        }
+        return entry;
+    }
+
+    double numberOr(const py::dict &entry, const char *key, double otherwise)
+    {
+        return entry.contains(key) && !entry[key].is_none() ? py::cast<double>(entry[key]) : otherwise;
+    }
+
+    qb::CapAction capAction(const py::dict &entry, const char *name)
+    {
+        return choose<qb::CapAction>(py::cast<std::string>(entry["action"]), name,
+                                     {{"redistribute", qb::CapAction::Redistribute}, {"to_cash", qb::CapAction::ToCash}});
+    }
+
+    // One date given as datetime64, datetime.date or 'YYYY-MM-DD'.
+    qb::Date toDate(const py::object &given, const char *name)
+    {
+        const py::object array = py::module_::import("numpy").attr("asarray")(py::make_tuple(given), "datetime64[D]");
+        return toDates(array, name).front();
+    }
+
+    // The rebalancing policy of ADR-018, from the Python arguments.
+    qb::RebalancePolicy toPolicy(const py::object &rebalance, const py::object &anchor, const py::object &triggers, double minTrade, std::size_t cooldown)
+    {
+        qb::RebalancePolicy policy;
+        qb::CalendarSchedule &calendar = policy.calendar;
+        if (rebalance.is_none())
+        {
+            calendar.rule = qb::CalendarRule::None;
+        }
+        else if (py::isinstance<py::str>(rebalance))
+        {
+            calendar.rule = choose<qb::CalendarRule>(py::cast<std::string>(rebalance), "rebalance",
+                                                     {{"weekly", qb::CalendarRule::FirstDayOfWeek},
+                                                      {"monthly", qb::CalendarRule::FirstDayOfMonth},
+                                                      {"quarterly", qb::CalendarRule::FirstDayOfQuarter}});
+        }
+        else
+        {
+            calendar.rule = qb::CalendarRule::EveryNDays;
+            calendar.every = py::cast<std::size_t>(rebalance);
+        }
+        if (!anchor.is_none())
+        {
+            if (calendar.rule != qb::CalendarRule::EveryNDays)
+            {
+                throw qb::Error("'rebalance_anchor' only applies to a rebalancing every N days");
+            }
+            calendar.anchor = toDate(anchor, "rebalance_anchor");
+        }
+        policy.min_trade = minTrade;
+        policy.cooldown = cooldown;
+        if (triggers.is_none())
+        {
+            return policy;
+        }
+        const py::dict all = keysOf(triggers, "triggers", {"drift", "volatility_cap", "risk_contribution_cap", "volatility_target", "volatility"}, {});
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        if (all.contains("drift"))
+        {
+            // The action has no default: it is declared (ADR-018).
+            const py::dict d = keysOf(all["drift"], "drift", {"absolute", "relative", "action"}, {"action"});
+            policy.drift = qb::DriftBand{numberOr(d, "absolute", nan), numberOr(d, "relative", nan),
+                                         choose<qb::DriftAction>(py::cast<std::string>(d["action"]), "drift action",
+                                                                 {{"to_target", qb::DriftAction::ToTarget},
+                                                                  {"to_band_edge", qb::DriftAction::ToBandEdge},
+                                                                  {"reestimate", qb::DriftAction::Reestimate}})};
+        }
+        if (all.contains("volatility_cap"))
+        {
+            const py::dict d = keysOf(all["volatility_cap"], "volatility_cap", {"maximum", "band", "action"}, {"maximum", "band", "action"});
+            policy.volatility_cap = qb::VolatilityCap{py::cast<double>(d["maximum"]), py::cast<double>(d["band"]), capAction(d, "volatility_cap action")};
+        }
+        if (all.contains("risk_contribution_cap"))
+        {
+            const py::dict d = keysOf(all["risk_contribution_cap"], "risk_contribution_cap", {"maximum", "band", "action"}, {"maximum", "band", "action"});
+            policy.risk_contribution_cap =
+                qb::RiskContributionCap{py::cast<double>(d["maximum"]), py::cast<double>(d["band"]), capAction(d, "risk_contribution_cap action")};
+        }
+        if (all.contains("volatility_target"))
+        {
+            const py::dict d = keysOf(all["volatility_target"], "volatility_target", {"target", "band", "max_gross"}, {"target", "band"});
+            policy.volatility_target = qb::VolatilityTarget{py::cast<double>(d["target"]), py::cast<double>(d["band"]), numberOr(d, "max_gross", 1.0)};
+        }
+        if (all.contains("volatility"))
+        {
+            const py::dict d = keysOf(all["volatility"], "volatility", {"estimator", "window", "decay"}, {"estimator", "window"});
+            const auto estimator = choose<qb::VolatilityEstimator>(py::cast<std::string>(d["estimator"]), "volatility estimator",
+                                                                   {{"window", qb::VolatilityEstimator::Window}, {"ewma", qb::VolatilityEstimator::Ewma}});
+            if (estimator == qb::VolatilityEstimator::Ewma && !d.contains("decay"))
+            {
+                throw qb::Error("an 'ewma' volatility needs its 'decay' (RiskMetrics uses 0.94 for daily returns)");
+            }
+            policy.volatility = qb::VolatilityModel{estimator, py::cast<std::size_t>(d["window"]), numberOr(d, "decay", 0.0)};
+        }
+        return policy;
+    }
+
+    qb::AllocationConfig toAllocation(const std::string &method, std::size_t lookback, const qb::RebalancePolicy &policy, const std::string &covariance,
                                       bool expanding, double minWeight, double maxWeight, double periodsPerYear)
     {
         qb::AllocationConfig allocation;
@@ -589,19 +717,7 @@ namespace
                                                                 {{"ledoit_wolf", qb::CovarianceEstimator::LedoitWolf}, {"sample", qb::CovarianceEstimator::Sample}});
         allocation.lookback = lookback;
         allocation.expanding = expanding;
-        if (py::isinstance<py::str>(rebalance))
-        {
-            if (py::cast<std::string>(rebalance) != "monthly")
-            {
-                throw qb::Error("'rebalance' must be a number of days or 'monthly'");
-            }
-            allocation.schedule = qb::RebalanceSchedule::FirstDayOfMonth;
-        }
-        else
-        {
-            allocation.schedule = qb::RebalanceSchedule::EveryNDays;
-            allocation.rebalance_every = py::cast<std::size_t>(rebalance);
-        }
+        allocation.rebalancing = policy;
         allocation.min_weight = minWeight;
         allocation.max_weight = maxWeight;
         allocation.periods_per_year = periodsPerYear;
@@ -609,30 +725,64 @@ namespace
     }
 
     // One entry of a grid: {"method", "lookback", "rebalance"} and, optional,
-    // "covariance", "expanding", "min_weight", "max_weight".
+    // the other parameters of run_allocation that describe the strategy.
     qb::AllocationConfig toAllocation(const py::dict &entry, double periodsPerYear)
     {
-        static const char *const known[] = {"method", "lookback", "rebalance", "covariance", "expanding", "min_weight", "max_weight"};
-        for (const auto &item : entry)
+        const py::dict e = keysOf(entry, "a configuration of the grid",
+                                  {"method", "lookback", "rebalance", "rebalance_anchor", "triggers", "min_trade", "cooldown", "covariance", "expanding",
+                                   "min_weight", "max_weight"},
+                                  {"method", "lookback", "rebalance"});
+        const py::object none = py::none();
+        const qb::RebalancePolicy policy = toPolicy(e["rebalance"], e.contains("rebalance_anchor") ? py::object(e["rebalance_anchor"]) : none,
+                                                    e.contains("triggers") ? py::object(e["triggers"]) : none, numberOr(e, "min_trade", 0.0),
+                                                    e.contains("cooldown") ? py::cast<std::size_t>(e["cooldown"]) : 0);
+        return toAllocation(py::cast<std::string>(e["method"]), py::cast<std::size_t>(e["lookback"]), policy,
+                            e.contains("covariance") ? py::cast<std::string>(e["covariance"]) : std::string("ledoit_wolf"),
+                            e.contains("expanding") && py::cast<bool>(e["expanding"]), numberOr(e, "min_weight", 0.0), numberOr(e, "max_weight", 1.0),
+                            periodsPerYear);
+    }
+
+    py::list toReasons(const std::vector<qb::RebalanceReason> &reasons)
+    {
+        py::list out;
+        for (const qb::RebalanceReason &r : reasons)
         {
-            const std::string key = py::cast<std::string>(item.first);
-            if (std::find(std::begin(known), std::end(known), key) == std::end(known))
-            {
-                throw qb::Error("unknown key '" + key + "' in a configuration of the grid");
-            }
+            py::dict item;
+            item["cause"] = qb::cause_name(r.cause);
+            item["asset"] = r.asset == qb::npos ? py::object(py::none()) : py::object(py::int_(r.asset));
+            item["observed"] = r.observed;
+            item["limit"] = r.limit;
+            out.append(item);
         }
-        for (const char *required : {"method", "lookback", "rebalance"})
+        return out;
+    }
+
+    py::dict toConventions(const qb::Conventions &c, const std::string &strategy)
+    {
+        py::dict conventions;
+        conventions["execution"] = c.execution;
+        conventions["valuation"] = c.valuation;
+        conventions["costs"] = c.costs;
+        conventions["cash"] = c.cash;
+        conventions["corporate_actions"] = c.corporate_actions;
+        conventions["turnover"] = c.turnover;
+        conventions["strategy"] = strategy;
+        return conventions;
+    }
+
+    py::list toQuality(const qb::QualityReport &report)
+    {
+        py::list quality;
+        for (const qb::QualityIssue &issue : report.issues)
         {
-            if (!entry.contains(required))
-            {
-                throw qb::Error(std::string("a configuration of the grid needs the key '") + required + "'");
-            }
+            py::dict item;
+            item["severity"] = issue.severity == qb::Severity::Error ? "error" : "warning";
+            item["asset"] = issue.asset == qb::npos ? py::object(py::none()) : py::object(py::int_(issue.asset));
+            item["count"] = issue.count;
+            item["message"] = issue.message;
+            quality.append(item);
         }
-        return toAllocation(py::cast<std::string>(entry["method"]), py::cast<std::size_t>(entry["lookback"]), entry["rebalance"],
-                            entry.contains("covariance") ? py::cast<std::string>(entry["covariance"]) : std::string("ledoit_wolf"),
-                            entry.contains("expanding") && py::cast<bool>(entry["expanding"]),
-                            entry.contains("min_weight") ? py::cast<double>(entry["min_weight"]) : 0.0,
-                            entry.contains("max_weight") ? py::cast<double>(entry["max_weight"]) : 1.0, periodsPerYear);
+        return quality;
     }
 
     // The parameters are in the order of the py::arg list at the bottom.
@@ -670,6 +820,7 @@ namespace
     // The parameters are in the order of the py::arg list at the bottom.
     py::dict runAllocation(const py::object &dates, const Array &close,
                            const std::string &method, std::size_t lookback, const py::object &rebalance, double initialCapital, double proportionalCost,
+                           const py::object &rebalanceAnchor, const py::object &triggers, double minTrade, std::size_t cooldown,
                            const std::optional<Array> &open, const std::optional<Array> &high, const std::optional<Array> &low, const std::optional<Array> &volume,
                            const Members &universe, const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate,
                            const py::object &dividends, const py::object &splits,
@@ -684,7 +835,8 @@ namespace
                           impactCoefficient, impactWindow);
         const qb::MarketData &market = setup.market;
         const qb::BacktestConfig &backtest = setup.backtest;
-        const qb::AllocationConfig allocation = toAllocation(method, lookback, rebalance, covariance, expanding, minWeight, maxWeight, periodsPerYear);
+        const qb::AllocationConfig allocation = toAllocation(method, lookback, toPolicy(rebalance, rebalanceAnchor, triggers, minTrade, cooldown), covariance,
+                                                             expanding, minWeight, maxWeight, periodsPerYear);
 
         const Control control(progress, cancel);
         qb::ComparedRuns runs;
@@ -693,26 +845,8 @@ namespace
             runs = qb::run_with_comparisons(market, allocation, backtest, control.get());
         }
 
-        py::dict conventions;
-        const qb::Conventions &c = runs.strategy.conventions;
-        conventions["execution"] = c.execution;
-        conventions["valuation"] = c.valuation;
-        conventions["costs"] = c.costs;
-        conventions["cash"] = c.cash;
-        conventions["corporate_actions"] = c.corporate_actions;
-        conventions["turnover"] = c.turnover;
-        conventions["strategy"] = runs.description;
-
-        py::list quality;
-        for (const qb::QualityIssue &issue : runs.strategy.quality.issues)
-        {
-            py::dict item;
-            item["severity"] = issue.severity == qb::Severity::Error ? "error" : "warning";
-            item["asset"] = issue.asset == qb::npos ? py::object(py::none()) : py::object(py::int_(issue.asset));
-            item["count"] = issue.count;
-            item["message"] = issue.message;
-            quality.append(item);
-        }
+        const py::dict conventions = toConventions(runs.strategy.conventions, runs.description);
+        const py::list quality = toQuality(runs.strategy.quality);
 
         const std::size_t rebalancings = runs.allocations.size();
         std::vector<qb::Date> allocationDates(rebalancings);
@@ -720,9 +854,11 @@ namespace
         std::vector<double> inSample(rebalancings);
         std::vector<double> shrinkage(rebalancings);
         py::array_t<std::uint64_t> eligible(static_cast<py::ssize_t>(rebalancings));
+        py::list reasons;
         for (std::size_t k = 0; k < rebalancings; ++k)
         {
             const qb::AllocationRecord &record = runs.allocations[k];
+            reasons.append(toReasons(record.reasons));
             allocationDates[k] = record.date;
             weights.insert(weights.end(), record.weights.begin(), record.weights.end());
             inSample[k] = record.in_sample_sharpe;
@@ -735,6 +871,7 @@ namespace
         allocations["eligible"] = eligible;
         allocations["in_sample_sharpe"] = toArray(inSample);
         allocations["shrinkage"] = toArray(shrinkage);
+        allocations["reasons"] = reasons;
 
         // Section 5.2 of the companion: what trading costs the strategy.
         const qb::CostSummary summary = qb::summarize_costs(runs.strategy, runs.gross ? *runs.gross : runs.strategy, market.cash_rate,
@@ -767,6 +904,133 @@ namespace
         out["allocations"] = allocations;
         out["conventions"] = conventions;
         out["quality"] = quality;
+        return out;
+    }
+
+    // ---- The decision at one date (B9) ----
+
+    // The first `rows` rows of an optional array.
+    template <class T>
+    std::optional<T> head(const std::optional<T> &array, std::size_t rows)
+    {
+        if (!array)
+        {
+            return array;
+        }
+        return py::cast<T>(array->attr("__getitem__")(py::slice(0, static_cast<py::ssize_t>(rows), 1)));
+    }
+
+    py::object byAsset(const std::vector<double> &values, const py::object &assets)
+    {
+        if (assets.is_none())
+        {
+            return py::none();
+        }
+        py::dict out;
+        for (std::size_t i = 0; i < values.size(); ++i)
+        {
+            if (!std::isnan(values[i]))
+            {
+                out[assets[py::int_(i)]] = values[i];
+            }
+        }
+        return out;
+    }
+
+    // The parameters are in the order of the py::arg list at the bottom.
+    py::dict decisionAt(const py::object &dates, const Array &close, const py::object &asOf,
+                        const std::string &method, std::size_t lookback, const py::object &rebalance, double initialCapital, double proportionalCost,
+                        const py::object &rebalanceAnchor, const py::object &triggers, double minTrade, std::size_t cooldown, const py::object &assets,
+                        const std::optional<Array> &open, const std::optional<Array> &high, const std::optional<Array> &low, const std::optional<Array> &volume,
+                        const Members &universe, const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate,
+                        const py::object &dividends, const py::object &splits,
+                        const std::string &covariance, bool expanding, double minWeight, double maxWeight,
+                        const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares,
+                        const py::object &spreadEstimator, std::size_t spreadWindow, std::size_t spreadMinPairs,
+                        const py::object &impactCoefficient, std::size_t impactWindow,
+                        double periodsPerYear, const Callback &progress, const Callback &cancel)
+    {
+        // Only the rows up to the decision day reach the engine: what comes
+        // after cannot be read, by the strategy or by a cost estimate.
+        const std::vector<qb::Date> all = toDates(dates, "dates");
+        const qb::Date day = toDate(asOf, "as_of");
+        const auto found = std::lower_bound(all.begin(), all.end(), day);
+        if (found == all.end() || *found != day)
+        {
+            throw qb::Error("as_of " + qb::format_date(day) +
+                            " is not a date of the data: a decision is taken after the close of a trading day, with the data up to it");
+        }
+        const std::size_t rows = static_cast<std::size_t>(found - all.begin()) + 1;
+        if (startIndex >= rows)
+        {
+            throw qb::Error("'start_index' is after as_of: the book does not exist yet on that day");
+        }
+        const std::size_t columns = close.ndim() == 2 ? static_cast<std::size_t>(close.shape(1)) : 0;
+        if (!assets.is_none() && py::len(assets) != columns)
+        {
+            throw qb::Error("'assets' must name every column of 'close', in order: " + std::to_string(py::len(assets)) + " names for " +
+                            std::to_string(columns) + " columns");
+        }
+        const py::object cutDates = dates.attr("__getitem__")(py::slice(0, static_cast<py::ssize_t>(rows), 1));
+        const Array cutClose = *head(std::optional<Array>(close), rows);
+        const std::optional<Array> cutOpen = head(open, rows), cutHigh = head(high, rows), cutLow = head(low, rows), cutVolume = head(volume, rows);
+        const Members cutUniverse = head(universe, rows);
+        const std::optional<Array> cutCash = head(cashRate, rows), cutBorrow = head(borrowRate, rows);
+
+        const Setup setup(cutDates, cutClose, cutOpen, cutHigh, cutLow, cutVolume, cutUniverse, cutCash, cutBorrow, dividends, splits, initialCapital,
+                          proportionalCost, timing, extraLagDays, startIndex, allowBorrowing, allowShort, wholeShares, spreadEstimator, spreadWindow,
+                          spreadMinPairs, impactCoefficient, impactWindow);
+        const qb::AllocationConfig allocation = toAllocation(method, lookback, toPolicy(rebalance, rebalanceAnchor, triggers, minTrade, cooldown), covariance,
+                                                             expanding, minWeight, maxWeight, periodsPerYear);
+        const Control control(progress, cancel);
+        qb::DecisionAt d;
+        {
+            const py::gil_scoped_release release;
+            d = qb::decide_at(setup.market, allocation, setup.backtest, control.get());
+        }
+
+        py::dict out;
+        out["as_of"] = py::module_::import("numpy").attr("datetime64")(qb::format_date(d.as_of), "D");
+        out["rebalances"] = d.rebalances;
+        out["held"] = toArray(d.held);
+        out["held_by_asset"] = byAsset(d.held, assets);
+        if (d.rebalances)
+        {
+            const qb::AllocationRecord &r = *d.record;
+            py::list untouched;
+            for (std::size_t i = 0; i < r.weights.size(); ++i)
+            {
+                if (std::isnan(r.weights[i]))
+                {
+                    untouched.append(assets.is_none() ? py::object(py::int_(i)) : py::object(assets[py::int_(i)]));
+                }
+            }
+            out["weights"] = toArray(r.weights);
+            out["weights_by_asset"] = byAsset(r.weights, assets);
+            out["untouched"] = untouched;
+            out["reasons"] = toReasons(r.reasons);
+            out["eligible"] = r.eligible;
+            out["in_sample_sharpe"] = r.in_sample_sharpe;
+            out["shrinkage"] = r.shrinkage;
+        }
+        else
+        {
+            for (const char *key : {"weights", "weights_by_asset", "untouched", "eligible", "in_sample_sharpe", "shrinkage"})
+            {
+                out[key] = py::none();
+            }
+            out["reasons"] = py::list();
+        }
+        py::dict conventions = toConventions(d.run.conventions, d.description);
+        conventions["decision"] = "taken after the close of " + qb::format_date(d.as_of) + " with the data up to that close, by replaying the strategy from " +
+                                  qb::format_date(all.front()) + ": the state of its calendar and of its triggers is that of the backtest on that day";
+        out["conventions"] = conventions;
+        out["quality"] = toQuality(d.run.quality);
+        const qb::BuildInfo &b = qb::build_info();
+        py::dict info;
+        info["version"] = std::string(b.version);
+        info["git_sha"] = std::string(b.git_sha);
+        out["build_info"] = info;
         return out;
     }
 
@@ -1154,6 +1418,7 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("dates"), py::arg("close"),
           py::kw_only(),
           py::arg("method"), py::arg("lookback"), py::arg("rebalance"), py::arg("initial_capital"), py::arg("proportional_cost"),
+          py::arg("rebalance_anchor") = py::none(), py::arg("triggers") = py::none(), py::arg("min_trade") = 0.0, py::arg("cooldown") = 0,
           py::arg("open") = py::none(), py::arg("high") = py::none(), py::arg("low") = py::none(), py::arg("volume") = py::none(),
           py::arg("universe") = py::none(), py::arg("cash_rate") = py::none(), py::arg("borrow_rate") = py::none(),
           py::arg("dividends") = py::none(), py::arg("splits") = py::none(),
@@ -1171,7 +1436,16 @@ PYBIND11_MODULE(quantbacktest, m)
           "method: equal_weight, minimum_variance, maximum_sharpe or risk_parity.\n"
           "lookback: daily returns used by the estimates (with expanding=True, the history\n"
           "    required before the first decision, the window then growing).\n"
-          "rebalance: days, or 'monthly'.\n"
+          "rebalance: a number of trading days, 'weekly', 'monthly' or 'quarterly' (the first\n"
+          "    trading day of each), or None: built once, then rebalanced by its triggers only.\n"
+          "rebalance_anchor: with a number of days, the date of the data they are counted from\n"
+          "    (default: the first date). triggers: dict of optional rules checked after every\n"
+          "    close (ADR-018): drift {absolute, relative, action: to_target | to_band_edge |\n"
+          "    reestimate}; volatility_cap {maximum, band, action: redistribute | to_cash};\n"
+          "    risk_contribution_cap {maximum, band, action}; volatility_target {target, band,\n"
+          "    max_gross=1}; volatility {estimator: window | ewma, window, decay}, required by\n"
+          "    the three risk rules. min_trade: a weight that would change by less is not\n"
+          "    traded, except a full exit. cooldown: days without trigger after a rebalancing.\n"
           "proportional_cost: fraction of the amount traded (0.0005 = 5 basis points).\n"
           "timing: next_close, next_open or same_close.\n"
           "spread_estimator: None, corwin_schultz or abdi_ranaldo (needs high and low).\n"
@@ -1182,8 +1456,38 @@ PYBIND11_MODULE(quantbacktest, m)
           "without costs; None when it had none), each with dates, value, cash,\n"
           "position_pnl, dividends, interest, costs, traded_notional, turnover,\n"
           "stale_positions, shares, journal), allocations (dates, weights, eligible,\n"
-          "in_sample_sharpe, shrinkage), cost_summary (annualized_turnover, annual_cost_bps,\n"
+          "in_sample_sharpe, shrinkage, reasons; NaN weight = asset left untouched),\n"
+          "cost_summary (annualized_turnover, annual_cost_bps,\n"
           "break_even_cost, participation), conventions, quality.");
+
+    m.def("decision_at", &decisionAt,
+          py::arg("dates"), py::arg("close"),
+          py::kw_only(),
+          py::arg("as_of"),
+          py::arg("method"), py::arg("lookback"), py::arg("rebalance"), py::arg("initial_capital"), py::arg("proportional_cost"),
+          py::arg("rebalance_anchor") = py::none(), py::arg("triggers") = py::none(), py::arg("min_trade") = 0.0, py::arg("cooldown") = 0,
+          py::arg("assets") = py::none(),
+          py::arg("open") = py::none(), py::arg("high") = py::none(), py::arg("low") = py::none(), py::arg("volume") = py::none(),
+          py::arg("universe") = py::none(), py::arg("cash_rate") = py::none(), py::arg("borrow_rate") = py::none(),
+          py::arg("dividends") = py::none(), py::arg("splits") = py::none(),
+          py::arg("covariance") = "ledoit_wolf", py::arg("expanding") = false, py::arg("min_weight") = 0.0, py::arg("max_weight") = 1.0,
+          py::arg("timing") = "next_close", py::arg("extra_lag_days") = 0, py::arg("start_index") = 0, py::arg("allow_borrowing") = false,
+          py::arg("allow_short") = false, py::arg("whole_shares") = false,
+          py::arg("spread_estimator") = py::none(), py::arg("spread_window") = 21, py::arg("spread_min_pairs") = 10,
+          py::arg("impact_coefficient") = py::none(), py::arg("impact_window") = 21,
+          py::arg("periods_per_year") = 252.0, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
+          "The decision of the strategy after the close of as_of, with the same code and the\n"
+          "same state as run_allocation on that day: the strategy is replayed on the rows up\n"
+          "to as_of, the later rows are cut before they reach the engine.\n\n"
+          "as_of: a date of the data (datetime64, datetime.date or 'YYYY-MM-DD').\n"
+          "assets: optional names of the columns, to get the weights by name.\n"
+          "The other arguments are those of run_allocation.\n\n"
+          "Returns a dict: as_of, rebalances (False: nothing to do), weights (fraction of the\n"
+          "value after costs per asset; NaN = untouched; None when it does not rebalance),\n"
+          "weights_by_asset and held_by_asset (with assets), untouched, reasons (cause, asset,\n"
+          "observed, limit), held (weights held in the replay after that close), eligible,\n"
+          "in_sample_sharpe, shrinkage, conventions (with decision), quality, build_info.\n"
+          "The positions in shares are those of run_allocation: result['strategy']['shares'].");
 
 #ifdef QB_HAS_HEDGING
     m.def("fit_minimum_variance_delta", &fitMinimumVarianceDelta,
@@ -1271,7 +1575,8 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("periods_per_year") = 252.0, py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
           "One backtest per configuration, on the same data, costs and execution rules.\n\n"
           "grid: list of dicts, each with method, lookback, rebalance and, optional,\n"
-          "    covariance, expanding, min_weight, max_weight. Every configuration tried\n"
+          "    rebalance_anchor, triggers, min_trade, cooldown, covariance, expanding,\n"
+          "    min_weight, max_weight. Every configuration tried\n"
           "    belongs in it: the number of columns is the number of trials.\n"
           "The other arguments are those of run_allocation.\n\n"
           "Returns a dict: dates, returns (one row per date, one column per configuration:\n"

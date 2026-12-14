@@ -405,7 +405,7 @@ namespace quantBacktest
             AllocationConfig c;
             c.method = method;
             c.lookback = 60;
-            c.rebalance_every = 20;
+            c.rebalancing.calendar.every = 20;
             return c;
         }
 
@@ -642,7 +642,7 @@ namespace quantBacktest
     {
         const testing::SyntheticMarket m = testing::makeMarket(200, 4, 36);
         AllocationConfig config = allocation(AllocationMethod::EqualWeight);
-        config.schedule = RebalanceSchedule::FirstDayOfMonth;
+        config.rebalancing.calendar.rule = CalendarRule::FirstDayOfMonth;
         AllocationStrategy strategy(config);
         run_backtest(m.data(), strategy, backtest());
         ASSERT_GE(strategy.history().size(), 5u);

@@ -18,6 +18,8 @@ Modules present: `core/`, `data/`, `quality/`, `costs/`, `engine/`, `metrics/`, 
 - `build_info()`, `fingerprint()`, `total_returns()`, `period_rates()`;
 - `run_allocation()`, the backtest of a strategy with its comparison points, its gross run and its
   cost breakdown;
+- `decision_at()`, the decision of that strategy after the close of one date, bit-identical to the
+  backtest on that day (B9);
 - `run_allocation_grid()`, one backtest per configuration, which returns the table expected by
   validation;
 - `performance_report()`, `factor_regression()`, `sharpe_difference()`, and two default rules,
@@ -30,11 +32,13 @@ Modules present: `core/`, `data/`, `quality/`, `costs/`, `engine/`, `metrics/`, 
 Their shape is in §5 of [`docs/contract.md`](docs/contract.md). A strategy is C++: the wheel does not
 accept weights computed on the Python side, which would bypass point-in-time.
 
-**Phase 2 is designed, not started** ([`blueprint/README.md`](blueprint/README.md) §5, umbrella
-issue #39): a strategy described in a sentence becomes a script that the engine checks and runs
-(B11), built from reference signals (B12), with a complete report (B14) and multiple-testing
-corrections over every trial (B15). Work packages B9 to B18, decisions ADR-012 to ADR-017.
-`quant-trading` waits for B9 (#29) and B10 (#30).
+**Phase 2 is under way** ([`blueprint/README.md`](blueprint/README.md) §5, umbrella issue #39): a
+strategy described in a sentence becomes a script that the engine checks and runs (B11), built from
+reference signals (B12), with a complete report (B14) and multiple-testing corrections over every
+trial (B15). Work packages B9 to B18, decisions ADR-012 to ADR-018. **B9 is delivered**: the
+rebalancing policy of ADR-018 (a calendar anchored on dates, drift bands, volatility cap,
+risk-contribution cap, volatility target, minimum trade, cooldown, with the reasons of each
+rebalancing) and `decision_at`. `quant-trading` waits for B10 (#30).
 
 Available optimization constraints: per-asset bounds and budget, nothing else (ADR-010).
 

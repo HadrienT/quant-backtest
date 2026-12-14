@@ -447,3 +447,77 @@ that issue #15 leaves for later.
 
 **Set aside.** *A third target `options/`* that also links `quantModeling`. That would mean two
 targets to keep apart from the rest instead of one, for no gain.
+
+---
+
+## ADR-018 — Rebalancing is a declared policy: a dated calendar, triggers with bands, caps on every target
+
+**Status.** Accepted (B9, issue #29).
+
+**Decision.** When and how a portfolio is rebalanced is a `RebalancePolicy`, separate from the
+allocation method, made of:
+
+- **a calendar anchored on dates**, never on the row of the data: every N trading days counted from a
+  declared date of the data, or the first trading day of each week, month or quarter. No calendar is
+  allowed: the portfolio is then built once after the warm-up and moved by its triggers only. The
+  last trading day of a period is not offered: knowing that a day is the last one needs the next one;
+- **triggers checked after every close**, each with a tolerance band so that a value hovering around
+  a limit does not trade every day:
+  - *drift*: a weight further from its target than an absolute width or a share of the target. Its
+    action is declared, without default: back to the target, back to the edge of the band (the
+    no-transaction region of Davis-Panas-Zariphopoulou as analysed by Whalley and Wilmott 1997,
+    section 3.3), or a new estimation;
+  - *volatility cap*: an asset whose ex-ante volatility is above the cap has its weight multiplied by
+    cap / volatility, the inverse-volatility sizing of Moskowitz, Ooi and Pedersen (2012, section
+    4.1) used as a limit. As a trigger it fires once the volatility is above cap (1 + band) **and**
+    has risen by more than the band since the position was last sized;
+  - *risk-contribution cap*: no asset carries more than a share of the portfolio variance (Maillard,
+    Roncalli and Teïletche 2010). Long portfolios only; with n positions one carries at least 1/n,
+    so a cap below that stops the run;
+  - *volatility target*: the portfolio is scaled to an ex-ante volatility, within a gross limit
+    (Harvey et al. 2018; Moreira and Muir 2017). Above 100 % gross the run must allow borrowing.
+- **ex-ante risk** from a declared estimator: a window (sample or Ledoit-Wolf, as the allocation) or
+  the exponentially weighted RiskMetrics estimator (zero mean, decay 0.94 for daily data);
+- **what is traded**. A full target (calendar, first portfolio, drift to the target or new
+  estimation) goes through every cap in a fixed order: volatility cap, risk-contribution cap,
+  volatility target. A partial rebalancing moves only what its rule moves and leaves the other
+  assets untouched (NaN in the decision); the risk-contribution cap, a hard limit, is enforced on
+  the result. The weight taken away by a cap goes to the other assets in proportion, within their
+  upper bound, or to cash, as declared. A change smaller than `min_trade` is not traded, except a
+  full exit. In every case the engine trades only the difference between the new weight and what
+  is held: the new distribution is computed first, then only the net quantity is sold or bought.
+- **a cooldown** in trading days after a rebalancing, during which the triggers are not checked;
+  and the triggers are never checked while a decision waits for its execution (`BookView::pending`):
+  the book does not show it yet.
+
+Every rebalancing records its **reasons**: the cause, the asset, the value observed and the limit.
+
+The decision at one date (`decide_at`, `decision_at` in Python) **replays** the strategy from the
+first day of the data up to that date. The calendar position, the target and the volatility at which
+each position was sized depend on the path: replaying is the only way the decision is bit-identical
+to the backtest on that day.
+
+**Why.**
+- A calendar counted in rows (`t % N`) rebalances on dates that change with the first row of the
+  data: two runs on the same market, one of them starting a week later, did not trade on the same
+  days. A desk rebalances on dates.
+- A calendar alone ignores what happens between two dates. Desks combine a calendar with tolerance
+  bands (calendar-and-threshold) and with risk limits; bands without hysteresis churn.
+- The caps are the standard risk sizings of the literature cited, each used as a limit rather than
+  as a method, so that any allocation method can be combined with them.
+
+**Set aside.**
+- *A "volatility jump" trigger* (sudden rise of an asset's volatility with no level): no reference
+  defines it; the volatility cap with its band covers the case of a position that became too risky.
+- *Serialising the state of the strategy* so that `decision_at` starts from yesterday's state: faster,
+  but two code paths, and a stored state that can drift from the code. To revisit if replays become
+  too slow.
+- *Optimal no-trade regions* (Leland 2000; Gârleanu and Pedersen 2013): they need a cost model inside
+  the optimiser. The band-edge action is the simple form of the same idea.
+
+**Cost accepted.** `decision_at` costs a full backtest up to the date. A strategy with triggers is
+path dependent: its decisions cannot be computed for one date without its history.
+
+**References not yet in the knowledge base** (requested from AgenticEnv): RiskMetrics Technical
+Document (J.P. Morgan and Reuters, 1996); Leland (2000) on optimal portfolio rebalancing with
+transaction costs; Donohue and Yip (2003); Masters (2003); Sun et al. (2006).

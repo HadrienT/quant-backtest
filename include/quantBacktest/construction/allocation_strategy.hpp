@@ -1,6 +1,7 @@
 #ifndef QUANTBACKTEST_CONSTRUCTION_ALLOCATION_STRATEGY_HPP
 #define QUANTBACKTEST_CONSTRUCTION_ALLOCATION_STRATEGY_HPP
 
+#include "quantBacktest/construction/rebalance_policy.hpp"
 #include "quantBacktest/core/run_control.hpp"
 #include "quantBacktest/core/types.hpp"
 #include "quantBacktest/engine/backtest.hpp"
@@ -27,14 +28,6 @@ namespace quantBacktest
         LedoitWolf,
     };
 
-    enum class RebalanceSchedule
-    {
-        /// Every `rebalance_every` days of the calendar of the data.
-        EveryNDays,
-        /// On the first day of each month present in the data.
-        FirstDayOfMonth,
-    };
-
     struct AllocationConfig
     {
         AllocationMethod method = AllocationMethod::EqualWeight;
@@ -48,8 +41,10 @@ namespace quantBacktest
         /// required before the first decision. Both are walk-forward: a
         /// decision only reads what precedes it.
         bool expanding = false;
-        RebalanceSchedule schedule = RebalanceSchedule::EveryNDays;
-        Index rebalance_every = 21;
+        /// When and how the portfolio is rebalanced: a calendar, triggers, or
+        /// both (ADR-018). By default every 21 trading days from the first
+        /// date of the data.
+        RebalancePolicy rebalancing = every_n_days(21);
         /// Bounds of each weight, held inside the optimisation. Not available
         /// with risk parity. A negative minimum lets the optimiser sell short:
         /// the run must then allow it (`BacktestConfig::allow_short`).
@@ -64,7 +59,9 @@ namespace quantBacktest
     {
         Date date = 0;
         /// One weight per asset of the market; zero for assets that could not
-        /// be held that day.
+        /// be held that day. NaN for an asset left untouched: by a partial
+        /// rebalancing (a trigger that did not estimate again), or by the
+        /// minimum trade.
         std::vector<Real> weights;
         Index eligible = 0;
         /// Annualised Sharpe ratio of these weights **on the window they were
@@ -73,13 +70,18 @@ namespace quantBacktest
         /// what is realised afterwards (finding 12).
         Real in_sample_sharpe = 0.0;
         /// Shrinkage intensity of the covariance used (0 for the sample one).
+        /// Both are NaN for a rebalancing that did not estimate again.
         Real shrinkage = 0.0;
+        /// Why: the first entry is the cause (calendar, first portfolio or
+        /// the trigger that fired), then every rule that fired or bound.
+        std::vector<RebalanceReason> reasons;
     };
 
-    /// A strategy that, on each rebalancing day, re-estimates its inputs on
-    /// the trailing window and targets the weights of the chosen method. Every
-    /// rebalancing considers every asset again: one left out the first time
-    /// can come back (finding 9).
+    /// A strategy that, on each rebalancing day of its calendar, re-estimates
+    /// its inputs on the trailing window and targets the weights of the
+    /// chosen method, then checks its triggers on every other day against
+    /// what is held (ADR-018). Every estimation considers every asset again:
+    /// one left out the first time can come back (finding 9).
     ///
     /// It reads the market through the view of the decision day only. A
     /// problem without a solution (a cap too low for the number of assets
@@ -94,15 +96,57 @@ namespace quantBacktest
 
         const std::vector<AllocationRecord> &history() const noexcept { return history_; }
 
+        /// Weights held after the close of the last day the strategy was
+        /// asked to decide, valued at the last known prices; NaN for a
+        /// position that cannot be valued.
+        const std::vector<Real> &held() const noexcept { return held_; }
+
         /// The method and its parameters, in English.
         std::string describe() const;
 
       private:
-        bool rebalances(const MarketView &market) const;
+        void estimate(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
+        void checkTriggers(const MarketView &market, Decision &decision);
+        void sizeFull(std::span<Real> weights, std::span<const Real> covariance, std::span<const Index> assets, std::vector<RebalanceReason> &reasons);
+        bool emit(const MarketView &market, Decision &decision, std::vector<Real> weights, bool partial, std::vector<RebalanceReason> reasons, Real sharpe,
+                  Real shrinkage, Index eligible);
+        std::vector<Real> covarianceOf(const MarketView &market, std::span<const Index> assets) const;
 
         AllocationConfig config_;
         std::vector<AllocationRecord> history_;
+        std::vector<Real> held_;
+        /// Weights of the last estimation, before the caps.
+        std::vector<Real> base_;
+        /// What the triggers compare the book with: the last full target,
+        /// updated by the risk triggers.
+        std::vector<Real> target_;
+        /// Volatility of each asset when its weight was last sized.
+        std::vector<Real> sigma_;
+        Index last_ = 0;
     };
+
+    /// Throws when the allocation needs what the run does not allow: a
+    /// volatility target above 100 % gross without borrowing.
+    void check_against(const AllocationConfig &allocation, const BacktestConfig &backtest);
+
+    /// The decision of an allocation on the last day of `market`, taken by
+    /// replaying the strategy from the first day of the data: the same code,
+    /// the same state, the same numbers as the backtest on that day (the
+    /// calendar and the triggers depend on the path). `market` must not hold
+    /// any day after the decision day.
+    struct DecisionAt
+    {
+        Date as_of = 0;
+        bool rebalances = false;
+        /// What was decided, when it rebalances.
+        std::optional<AllocationRecord> record;
+        /// Weights held after the close of the decision day, in the replay.
+        std::vector<Real> held;
+        std::string description;
+        BacktestResult run;
+    };
+
+    DecisionAt decide_at(const MarketData &market, const AllocationConfig &allocation, const BacktestConfig &backtest, const RunControl &control = {});
 
     /// A strategy and the comparison points it is always shown with (finding
     /// 13; companion, section 6.3), on the same assets, the same dates and

@@ -342,3 +342,149 @@ def test_grid_is_the_table_the_validation_takes():
         qb.run_allocation_grid(
             dates, close, grid=[{"method": "equal_weight"}], **common
         )
+
+
+# ---- Rebalancing policy and the decision at one date (B9, ADR-018) ----
+
+
+def data_kwargs():
+    dates, close, open_, high, low, cash = market()
+    return dates, close, dict(open=open_, high=high, low=low, cash_rate=cash)
+
+
+POLICY = dict(
+    method="minimum_variance",
+    lookback=60,
+    rebalance=40,
+    rebalance_anchor="2020-05-01",
+    triggers={
+        "drift": {"absolute": 0.04, "action": "to_band_edge"},
+        "volatility_cap": {"maximum": 0.35, "band": 0.1, "action": "redistribute"},
+        "volatility_target": {"target": 0.12, "band": 0.25},
+        "volatility": {"estimator": "ewma", "window": 30, "decay": 0.94},
+    },
+    min_trade=0.005,
+    initial_capital=1e6,
+    proportional_cost=0.0005,
+    max_weight=0.3,
+)
+
+
+def test_triggers_rebalance_between_calendar_days_and_say_why():
+    dates, close, data = data_kwargs()
+    result = qb.run_allocation(dates, close, **POLICY, **data)
+    allocations = result["allocations"]
+    causes = [reasons[0]["cause"] for reasons in allocations["reasons"]]
+    assert causes[0] == "calendar"
+    assert set(causes) - {"calendar"}, "no trigger fired"
+    assert allocations["weights"].shape == (len(causes), close.shape[1])
+    # A partial rebalancing leaves the assets no rule moved untouched (NaN).
+    for k, cause in enumerate(causes):
+        if cause == "drift":
+            assert np.isnan(allocations["weights"][k]).any()
+    assert "Whalley and Wilmott" in result["conventions"]["strategy"]
+
+
+def same_reasons(a, b):
+    key = lambda r: (r["cause"], r["asset"])
+    numbers = lambda rs: np.array([[r["observed"], r["limit"]] for r in rs])
+    return [key(r) for r in a] == [key(r) for r in b] and np.array_equal(
+        numbers(a), numbers(b), equal_nan=True
+    )
+
+
+def test_decision_at_is_the_backtest_on_that_day():
+    dates, close, data = data_kwargs()
+    result = qb.run_allocation(dates, close, **POLICY, **data)
+    allocations = result["allocations"]
+    names = [f"A{i}" for i in range(close.shape[1])]
+    decided = {d: k for k, d in enumerate(allocations["dates"])}
+    for day in dates[60::7]:
+        d = qb.decision_at(dates, close, as_of=day, assets=names, **POLICY, **data)
+        assert d["as_of"] == day
+        assert d["rebalances"] == (day in decided)
+        if d["rebalances"]:
+            k = decided[day]
+            expected = allocations["weights"][k]
+            assert np.array_equal(d["weights"], expected, equal_nan=True)
+            assert same_reasons(d["reasons"], allocations["reasons"][k])
+            assert set(d["weights_by_asset"]) == {
+                n for n, w in zip(names, expected) if not np.isnan(w)
+            }
+            assert sorted(d["untouched"]) == sorted(
+                n for n, w in zip(names, expected) if np.isnan(w)
+            )
+        else:
+            assert d["weights"] is None and d["reasons"] == []
+        # The book held in the replay is the one of the backtest.
+        t = int(np.searchsorted(dates, day))
+        shares = result["strategy"]["shares"][t]
+        value = result["strategy"]["value"][t]
+        assert np.allclose(d["held"], shares * close[t] / value, rtol=0, atol=1e-12)
+        assert "replaying" in d["conventions"]["decision"]
+
+
+def test_decision_at_does_not_read_after_as_of():
+    dates, close, data = data_kwargs()
+    day = dates[150]
+    first = qb.decision_at(dates, close, as_of=day, **POLICY, **data)
+    changed = close.copy()
+    changed[151:] *= 1.8
+    second = qb.decision_at(dates, changed, as_of=day, **POLICY, **data)
+    assert np.array_equal(first["held"], second["held"])
+    assert first["rebalances"] == second["rebalances"]
+
+
+def test_decision_at_refuses_a_day_that_is_not_in_the_data():
+    dates, close, data = data_kwargs()
+    with pytest.raises(qb.Error, match="not a date of the data"):
+        qb.decision_at(dates, close, as_of="2020-01-04", **POLICY, **data)
+
+
+def test_calendar_rules_and_declared_actions():
+    dates, close, data = data_kwargs()
+    base = dict(POLICY, triggers=None, rebalance_anchor=None, min_trade=0.0)
+    for rule, expected in (("weekly", 0), ("monthly", 0), ("quarterly", 0)):
+        result = qb.run_allocation(dates, close, **dict(base, rebalance=rule), **data)
+        first = result["allocations"]["dates"]
+        assert len(first) > expected
+    weekly = qb.run_allocation(dates, close, **dict(base, rebalance="weekly"), **data)
+    days = weekly["allocations"]["dates"]
+    assert (
+        days.astype("datetime64[W]").astype(int)[1:]
+        != days.astype("datetime64[W]").astype(int)[:-1]
+    ).all()
+    # Triggers only: built once, then on drift.
+    only = qb.run_allocation(
+        dates,
+        close,
+        **dict(
+            base,
+            rebalance=None,
+            triggers={"drift": {"relative": 0.2, "action": "to_target"}},
+        ),
+        **data,
+    )
+    causes = [r[0]["cause"] for r in only["allocations"]["reasons"]]
+    assert causes[0] == "initial" and set(causes[1:]) == {"drift"}
+    # The drift action has no default, and an unknown key is refused.
+    with pytest.raises(qb.Error, match="action"):
+        qb.run_allocation(
+            dates, close, **dict(base, triggers={"drift": {"absolute": 0.05}}), **data
+        )
+    with pytest.raises(qb.Error, match="unknown key"):
+        qb.run_allocation(dates, close, **dict(base, triggers={"drfit": {}}), **data)
+    # A gross exposure above one needs borrowing.
+    with pytest.raises(qb.Error, match="borrowing"):
+        qb.run_allocation(
+            dates,
+            close,
+            **dict(
+                base,
+                triggers={
+                    "volatility_target": {"target": 0.3, "band": 0.2, "max_gross": 1.5},
+                    "volatility": {"estimator": "window", "window": 40},
+                },
+            ),
+            **data,
+        )
