@@ -1,0 +1,1346 @@
+#include "quantBacktest/script/operators.hpp"
+#include "quantBacktest/script/program.hpp"
+
+#include "quantBacktest/core/types.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <map>
+#include <set>
+
+namespace quantBacktest::script
+{
+
+    std::string type_name(Type type)
+    {
+        switch (type)
+        {
+            case Type::Number:
+                return "a plain number";
+            case Type::Fraction:
+                return "a fraction (10% or 5bp)";
+            case Type::Days:
+                return "a number of trading days (63d)";
+            case Type::Months:
+                return "a number of months (12m)";
+            case Type::String:
+                return "a string";
+            case Type::Keyword:
+                return "a keyword";
+            case Type::Group:
+                return "a group";
+            case Type::Series:
+                return "a series (one value per date)";
+            case Type::Cross:
+                return "a cross-section (one value per asset)";
+            case Type::Mask:
+                return "a mask (a condition on each asset)";
+            case Type::Selection:
+                return "a selection (top 10%)";
+            case Type::StringList:
+                return "a list of strings";
+            case Type::Estimator:
+                return "an estimator (realized(63d) or ewma(0.94, 126d))";
+            case Type::Calendar:
+                return "a calendar";
+            case Type::Drift:
+                return "a drift band";
+            case Type::Portfolio:
+                return "a portfolio";
+            case Type::Overlay:
+                return "an overlay";
+            case Type::Cost:
+                return "a cost";
+            case Type::Schedule:
+                return "a schedule";
+        }
+        return "a value";
+    }
+
+    std::string type_names(TypeSet types)
+    {
+        std::vector<std::string> names;
+        for (std::uint32_t bit = 1; bit != 0 && bit <= static_cast<std::uint32_t>(Type::Schedule); bit <<= 1)
+        {
+            if ((types & bit) != 0 && bit != static_cast<std::uint32_t>(Type::Keyword))
+            {
+                names.push_back(type_name(static_cast<Type>(bit)));
+            }
+        }
+        std::string out;
+        for (std::size_t k = 0; k < names.size(); ++k)
+        {
+            out += (k == 0 ? "" : (k + 1 == names.size() ? " or " : ", ")) + names[k];
+        }
+        return out;
+    }
+
+    const Node &Node::argument(std::string_view name) const
+    {
+        for (const auto &[key, value] : arguments)
+        {
+            if (key == name)
+            {
+                return value;
+            }
+        }
+        throw std::logic_error("no argument '" + std::string(name) + "' in " + text);
+    }
+
+    std::string describe(const Lookback &lookback)
+    {
+        if (lookback.months == 0 && lookback.days == 0)
+        {
+            return "none";
+        }
+        std::string out;
+        if (lookback.months > 0)
+        {
+            out = std::to_string(lookback.months) + (lookback.months == 1 ? " month" : " months");
+        }
+        if (lookback.days > 0)
+        {
+            out += (out.empty() ? "" : " and ") + std::to_string(lookback.days) + (lookback.days == 1 ? " trading day" : " trading days");
+        }
+        return out;
+    }
+
+    namespace
+    {
+
+        Lookback longest(Lookback a, Lookback b)
+        {
+            return {std::max(a.months, b.months), std::max(a.days, b.days)};
+        }
+
+        Lookback plus(Lookback a, Lookback b)
+        {
+            return {a.months + b.months, a.days + b.days};
+        }
+
+        // The lookback of a duration argument.
+        Lookback span(const Node &duration, std::int64_t lessDays = 0)
+        {
+            const auto n = static_cast<std::int64_t>(duration.number);
+            if (duration.type == Type::Months)
+            {
+                return {n, 0};
+            }
+            return {0, std::max<std::int64_t>(0, n - lessDays)};
+        }
+
+        Lookback own(const Node &node)
+        {
+            if (node.kind != Node::Kind::Call)
+            {
+                return {};
+            }
+            const std::string &op = node.text;
+            if (op == "total_return")
+            {
+                return {0, 1};
+            }
+            if (op == "return")
+            {
+                return span(node.argument("window"));
+            }
+            if (op == "momentum")
+            {
+                return span(node.argument("lookback"));
+            }
+            if (op == "volatility" || op == "ewma_volatility" || op == "beta" || op == "residual_volatility" || op == "realized" || op == "ewma" ||
+                op == "equal_weight" || op == "minimum_variance" || op == "maximum_sharpe" || op == "risk_parity" || op == "long_short" ||
+                op == "rank_weights" || op == "proportional")
+            {
+                return span(node.argument("window"));
+            }
+            if (op == "moving_average" || op == "min_dollar_volume")
+            {
+                return span(node.argument("window"), 1);
+            }
+            if (op == "lag")
+            {
+                return span(node.argument("by"));
+            }
+            return {};
+        }
+
+        Lookback walk(const Node &node, const Program &program)
+        {
+            if (node.kind == Node::Kind::Reference)
+            {
+                for (const std::vector<Declared> *table : {&program.signals, &program.scores})
+                {
+                    for (const Declared &d : *table)
+                    {
+                        if (d.name == node.text)
+                        {
+                            return walk(d.expression, program);
+                        }
+                    }
+                }
+                return {};
+            }
+            Lookback children;
+            for (const auto &[name, value] : node.arguments)
+            {
+                children = longest(children, walk(value, program));
+            }
+            for (const Node &item : node.items)
+            {
+                children = longest(children, walk(item, program));
+            }
+            // A time series of an expression reads that expression in the
+            // past: the lookbacks add up. Anything else reads its arguments
+            // on the day: the longest wins.
+            if (node.kind == Node::Kind::Call && (node.text == "moving_average" || node.text == "lag" || node.text == "beta"))
+            {
+                return plus(own(node), children);
+            }
+            return longest(own(node), children);
+        }
+
+        bool sameText(const std::vector<std::string> &values, const std::string &name)
+        {
+            return std::find(values.begin(), values.end(), name) != values.end();
+        }
+
+        // The decimal text of a number, scaled by a power of ten, read
+        // exactly: 0.05% is the closest double to 0.0005, as 5bp is.
+        std::optional<double> decimal(const std::string &text, int shift)
+        {
+            std::string mantissa = text;
+            long exponent = 0;
+            const std::size_t e = text.find('e');
+            if (e != std::string::npos)
+            {
+                mantissa = text.substr(0, e);
+                const std::string tail = text.substr(e + 1);
+                const char *begin = tail.data() + (tail[0] == '+' ? 1 : 0);
+                if (std::from_chars(begin, tail.data() + tail.size(), exponent).ec != std::errc())
+                {
+                    return std::nullopt;
+                }
+            }
+            const std::string scaled = mantissa + "e" + std::to_string(exponent + shift);
+            double value = 0.0;
+            const std::from_chars_result r = std::from_chars(scaled.data(), scaled.data() + scaled.size(), value);
+            if (r.ec != std::errc() || r.ptr != scaled.data() + scaled.size() || !std::isfinite(value))
+            {
+                return std::nullopt;
+            }
+            return value;
+        }
+
+        std::string orList(const std::vector<std::string> &values)
+        {
+            std::string out;
+            for (std::size_t k = 0; k < values.size(); ++k)
+            {
+                out += (k == 0 ? "" : (k + 1 == values.size() ? " or " : ", ")) + values[k];
+            }
+            return out;
+        }
+
+        std::string suggestion(const std::string &name, const std::vector<std::string> &candidates)
+        {
+            const std::vector<std::string> near = closest(name, candidates);
+            return near.empty() ? "" : " (did you mean " + orList(near) + "?)";
+        }
+
+        std::string numberText(double value)
+        {
+            char buffer[64];
+            const std::to_chars_result r = std::to_chars(buffer, buffer + sizeof(buffer), value);
+            return std::string(buffer, r.ptr);
+        }
+
+        // How a bound is written in a message, in the unit of the parameter.
+        std::string boundText(double value, TypeSet accepts)
+        {
+            if (accepts == static_cast<TypeSet>(Type::Fraction) || (accepts & ~static_cast<TypeSet>(Type::Keyword)) == static_cast<TypeSet>(Type::Fraction))
+            {
+                return numberText(value * 100.0) + "%";
+            }
+            if (accepts == static_cast<TypeSet>(Type::Days))
+            {
+                return numberText(value) + "d";
+            }
+            return numberText(value);
+        }
+
+        const char *const kReservedNames[] = {"universe", "none", "true", "false", "all"};
+
+        struct Symbol
+        {
+            Type type = Type::Cross;
+            Position at;
+            bool score = false;
+            bool used = false;
+            /// Its declaration failed: its uses report nothing more.
+            bool broken = false;
+        };
+
+        class Checker
+        {
+          public:
+            explicit Checker(const CheckOptions &options)
+                : options_(options) {}
+
+            CheckResult run(const Script &script)
+            {
+                Program program;
+                program.title = script.title;
+                bool hasSchedule = false;
+                bool hasPortfolio = false;
+                for (const Declaration &d : script.declarations)
+                {
+                    switch (d.kind)
+                    {
+                        case DeclarationKind::Universe:
+                            program.universe = d.name;
+                            program.universe_at = d.name_at;
+                            break;
+                        case DeclarationKind::Schedule:
+                            if (std::optional<Node> s = schedule(d))
+                            {
+                                program.schedule = std::move(*s);
+                                hasSchedule = true;
+                            }
+                            break;
+                        case DeclarationKind::Signal:
+                        case DeclarationKind::Score:
+                            declare(d, program);
+                            break;
+                        case DeclarationKind::Portfolio:
+                            if (std::optional<Node> p = call(*d.items[0], Context::Portfolio))
+                            {
+                                program.portfolio = std::move(*p);
+                                hasPortfolio = true;
+                            }
+                            break;
+                        case DeclarationKind::Overlay:
+                        case DeclarationKind::Costs:
+                        {
+                            const bool overlay = d.kind == DeclarationKind::Overlay;
+                            std::vector<Node> &into = overlay ? program.overlays : program.costs;
+                            for (const auto &item : d.items)
+                            {
+                                std::optional<Node> n = call(*item, overlay ? Context::Overlay : Context::Cost);
+                                if (!n)
+                                {
+                                    continue;
+                                }
+                                const bool twice = std::any_of(into.begin(), into.end(), [&](const Node &o)
+                                                               { return o.text == n->text; });
+                                if (twice)
+                                {
+                                    error(item->at, "'" + n->text + "' is given twice");
+                                    continue;
+                                }
+                                into.push_back(std::move(*n));
+                            }
+                            break;
+                        }
+                        case DeclarationKind::OnUndefined:
+                            if (d.name == "hold" || d.name == "cash")
+                            {
+                                error(d.name_at, "on_undefined " + d.name +
+                                                     " is not available yet: it comes with B13 (issue #35); until then a day without a portfolio stops the run (fail)");
+                            }
+                            else if (d.name != "fail")
+                            {
+                                error(d.name_at, "on_undefined takes fail, hold or cash" + suggestion(d.name, {"fail", "hold", "cash"}));
+                            }
+                            program.on_undefined = d.name;
+                            break;
+                    }
+                }
+                const auto byName = [](const Node &a, const Node &b)
+                { return a.text < b.text; };
+                std::sort(program.overlays.begin(), program.overlays.end(), byName);
+                std::sort(program.costs.begin(), program.costs.end(), byName);
+
+                for (const auto &[name, symbol] : symbols_)
+                {
+                    if (!symbol.used)
+                    {
+                        error(symbol.at, std::string("the ") + (symbol.score ? "score" : "signal") + " '" + name +
+                                             "' is not used: neither the portfolio, an overlay nor another declaration refers to it");
+                    }
+                }
+                if (hasSchedule && hasPortfolio)
+                {
+                    domain(program);
+                }
+                std::sort(errors_.begin(), errors_.end(), [](const Diagnostic &a, const Diagnostic &b)
+                          { return a.at.line != b.at.line ? a.at.line < b.at.line : a.at.column < b.at.column; });
+                CheckResult result;
+                if (errors_.empty() && hasSchedule && hasPortfolio && !program.universe.empty())
+                {
+                    Lookback warm = walk(program.portfolio, program);
+                    for (const Node &o : program.overlays)
+                    {
+                        warm = longest(warm, walk(o, program));
+                    }
+                    program.warm_up = warm;
+                    result.program = std::move(program);
+                }
+                result.errors = std::move(errors_);
+                return result;
+            }
+
+          private:
+            void error(Position at, std::string message) { errors_.push_back({at, std::move(message)}); }
+
+            // ---- Declarations ----
+
+            void declare(const Declaration &d, Program &program)
+            {
+                const bool score = d.kind == DeclarationKind::Score;
+                const char *what = score ? "score" : "signal";
+                for (const char *reserved : kReservedNames)
+                {
+                    if (d.name == reserved)
+                    {
+                        error(d.name_at, "'" + d.name + "' is a name of the language: choose another name for the " + what);
+                        return;
+                    }
+                }
+                if (symbols_.count(d.name) != 0)
+                {
+                    error(d.name_at, "'" + d.name + "' is already declared, line " + std::to_string(symbols_.at(d.name).at.line));
+                    return;
+                }
+                std::optional<Node> e = expression(*d.items[0]);
+                if (!e)
+                {
+                    // Declared all the same, so that its uses are not reported
+                    // as unknown names.
+                    symbols_[d.name] = {Type::Cross, d.name_at, score, true, true};
+                    return;
+                }
+                if (score && e->type != Type::Cross)
+                {
+                    error(e->at, "a score is a cross-section (one value per asset); this is " + type_name(e->type));
+                    symbols_[d.name] = {Type::Cross, d.name_at, score, true, true};
+                    return;
+                }
+                if (!score && e->type != Type::Cross && e->type != Type::Series && e->type != Type::Mask)
+                {
+                    error(e->at, "a signal is a cross-section, a series or a mask; this is " + type_name(e->type));
+                    symbols_[d.name] = {Type::Cross, d.name_at, score, true, true};
+                    return;
+                }
+                symbols_[d.name] = {e->type, d.name_at, score, false};
+                (score ? program.scores : program.signals).push_back({d.name, d.name_at, std::move(*e)});
+            }
+
+            std::optional<Node> schedule(const Declaration &d)
+            {
+                const OperatorSpec &spec = *find_operator("schedule", Context::Schedule);
+                std::map<std::string, Node> given;
+                std::map<std::string, Position> where;
+                bool ok = true;
+                for (const auto &item : d.items)
+                {
+                    const Parameter *p = spec.parameter(item->text);
+                    if (p == nullptr)
+                    {
+                        std::vector<std::string> names;
+                        for (const Parameter &q : spec.parameters)
+                        {
+                            names.push_back(q.name);
+                        }
+                        error(item->at, "unknown schedule item '" + item->text + "'" + suggestion(item->text, names) + ": the items are " + orList(names));
+                        ok = false;
+                        continue;
+                    }
+                    if (given.count(p->name) != 0)
+                    {
+                        error(item->at, "'" + p->name + "' is given twice");
+                        ok = false;
+                        continue;
+                    }
+                    std::optional<Node> value;
+                    if (p->name == "drift" && !(item->arguments.size() == 1 && item->arguments[0].name.empty() && item->arguments[0].value->kind == ExprKind::Identifier))
+                    {
+                        value = call(*item, Context::Drift);
+                    }
+                    else if (item->arguments.size() != 1 || !item->arguments[0].name.empty())
+                    {
+                        error(item->at, "'" + p->name + "' takes one value, such as " + p->name + " " + example(*p));
+                        ok = false;
+                        continue;
+                    }
+                    else
+                    {
+                        value = argument(*item->arguments[0].value, *p, spec);
+                    }
+                    if (!value)
+                    {
+                        ok = false;
+                        continue;
+                    }
+                    where[p->name] = item->at;
+                    given.emplace(p->name, std::move(*value));
+                }
+                if (!ok)
+                {
+                    return std::nullopt;
+                }
+                Node node;
+                node.kind = Node::Kind::Call;
+                node.type = Type::Schedule;
+                node.text = "schedule";
+                node.at = d.at;
+                for (const Parameter &p : spec.parameters)
+                {
+                    auto found = given.find(p.name);
+                    if (found != given.end())
+                    {
+                        node.arguments.emplace_back(p.name, std::move(found->second));
+                        continue;
+                    }
+                    if (!p.default_value)
+                    {
+                        error(d.at, "the schedule says when to rebalance: add rebalance monthly (or weekly, quarterly, every(21d), none)");
+                        return std::nullopt;
+                    }
+                    std::optional<Node> fallback = defaulted(p, spec, d.at);
+                    if (!fallback)
+                    {
+                        return std::nullopt;
+                    }
+                    node.arguments.emplace_back(p.name, std::move(*fallback));
+                }
+                std::sort(node.arguments.begin(), node.arguments.end(), [](const auto &a, const auto &b)
+                          { return a.first < b.first; });
+                const Node &anchor = node.argument("anchor");
+                if (!anchor.is_none())
+                {
+                    if (!parse_date(anchor.text))
+                    {
+                        error(anchor.at, "the anchor \"" + anchor.text + "\" is not a date: write it \"YYYY-MM-DD\"");
+                    }
+                    if (node.argument("rebalance").kind != Node::Kind::Call)
+                    {
+                        error(anchor.at, "an anchor applies to a calendar of every(n) days only");
+                    }
+                }
+                return node;
+            }
+
+            static std::string example(const Parameter &p)
+            {
+                if (p.default_value)
+                {
+                    return *p.default_value;
+                }
+                if (!p.choices.empty())
+                {
+                    return p.choices.front();
+                }
+                return "...";
+            }
+
+            // ---- Calls ----
+
+            std::vector<std::string> namesIn(Context context) const
+            {
+                std::vector<std::string> names;
+                for (const OperatorSpec &o : operators())
+                {
+                    if (o.context == context)
+                    {
+                        names.push_back(o.name);
+                    }
+                }
+                return names;
+            }
+
+            std::optional<Node> defaulted(const Parameter &p, const OperatorSpec &spec, Position at)
+            {
+                const std::unique_ptr<Expr> e = parse_expression(*p.default_value);
+                if (!e)
+                {
+                    error(at, "internal: the default of '" + p.name + "' of " + spec.name + " does not parse");
+                    return std::nullopt;
+                }
+                std::optional<Node> n = argument(*e, p, spec);
+                if (n)
+                {
+                    relocate(*n, at);
+                }
+                return n;
+            }
+
+            static void relocate(Node &node, Position at)
+            {
+                node.at = at;
+                for (auto &[name, value] : node.arguments)
+                {
+                    relocate(value, at);
+                }
+                for (Node &item : node.items)
+                {
+                    relocate(item, at);
+                }
+            }
+
+            // `within` given after the call (`rank(x) within sector`) is the
+            // argument `within` of the call.
+            std::optional<Node> call(const Expr &e, Context context, const Expr *within = nullptr)
+            {
+                const OperatorSpec *spec = find_operator(e.text, context);
+                if (spec == nullptr)
+                {
+                    for (const OperatorSpec &o : operators())
+                    {
+                        if (o.name == e.text)
+                        {
+                            error(e.at, "'" + e.text + "' is " + (o.context == Context::Expression ? std::string("an expression") : "a " + std::string(context_name(o.context))) +
+                                            ", it cannot stand here, where " + article(context) + " is expected");
+                            return std::nullopt;
+                        }
+                    }
+                    const std::vector<std::string> names = namesIn(context);
+                    error(e.at, "unknown " + std::string(context_name(context)) + " '" + e.text + "'" + suggestion(e.text, names) +
+                                    (context == Context::Expression ? "" : ": the choices are " + orList(names)));
+                    return std::nullopt;
+                }
+                std::map<std::string, const Expr *> given;
+                std::map<std::string, Position> names;
+                bool ok = true;
+                bool named = false;
+                std::size_t position = 0;
+                for (const Argument &a : e.arguments)
+                {
+                    const Parameter *p = nullptr;
+                    if (a.name.empty())
+                    {
+                        if (named)
+                        {
+                            error(a.value->at, "a positional argument comes before the named ones");
+                            ok = false;
+                            continue;
+                        }
+                        if (position >= spec->parameters.size())
+                        {
+                            error(a.value->at, spec->name + " takes " + std::to_string(spec->parameters.size()) + " argument" +
+                                                   (spec->parameters.size() == 1 ? "" : "s") + signature(*spec));
+                            ok = false;
+                            continue;
+                        }
+                        p = &spec->parameters[position++];
+                    }
+                    else
+                    {
+                        named = true;
+                        p = spec->parameter(a.name);
+                        if (p == nullptr)
+                        {
+                            std::vector<std::string> all;
+                            for (const Parameter &q : spec->parameters)
+                            {
+                                all.push_back(q.name);
+                            }
+                            error(a.name_at, spec->name + " has no argument '" + a.name + "'" + suggestion(a.name, all) + signature(*spec));
+                            ok = false;
+                            continue;
+                        }
+                    }
+                    if (given.count(p->name) != 0)
+                    {
+                        error(a.name.empty() ? a.value->at : a.name_at, "'" + p->name + "' of " + spec->name + " is given twice");
+                        ok = false;
+                        continue;
+                    }
+                    given[p->name] = a.value.get();
+                }
+                if (within != nullptr)
+                {
+                    if (spec->parameter("within") == nullptr)
+                    {
+                        error(within->at, spec->name + " is not taken within groups: 'within' applies to rank, zscore, winsorize, demean, top, bottom and quantile");
+                        ok = false;
+                    }
+                    else if (given.count("within") != 0)
+                    {
+                        error(within->at, "'within' of " + spec->name + " is given twice");
+                        ok = false;
+                    }
+                }
+                Node node;
+                node.kind = Node::Kind::Call;
+                node.text = spec->name;
+                node.at = e.at;
+                node.type = spec->result;
+                for (const Parameter &p : spec->parameters)
+                {
+                    std::optional<Node> value;
+                    if (p.name == "within" && within != nullptr)
+                    {
+                        value = Node{};
+                        value->kind = Node::Kind::Group;
+                        value->type = Type::Group;
+                        value->text = within->text;
+                        value->at = within->at;
+                    }
+                    else if (given.count(p.name) != 0)
+                    {
+                        value = argument(*given[p.name], p, *spec);
+                    }
+                    else if (p.default_value)
+                    {
+                        value = defaulted(p, *spec, e.at);
+                    }
+                    else
+                    {
+                        error(e.at, spec->name + " needs '" + p.name + "': " + p.description + signature(*spec));
+                        ok = false;
+                        continue;
+                    }
+                    if (!value)
+                    {
+                        ok = false;
+                        continue;
+                    }
+                    if (spec->result_follows_x && p.name == "x")
+                    {
+                        node.type = value->type;
+                    }
+                    node.arguments.emplace_back(p.name, std::move(*value));
+                }
+                if (!ok)
+                {
+                    return std::nullopt;
+                }
+                std::sort(node.arguments.begin(), node.arguments.end(), [](const auto &a, const auto &b)
+                          { return a.first < b.first; });
+                if (spec->runs_in != "B11")
+                {
+                    error(e.at, spec->name + " is not available yet: it comes with " + spec->runs_in + " (issue " + spec->issue + ")");
+                }
+                rules(node);
+                return node;
+            }
+
+            static std::string article(Context context)
+            {
+                switch (context)
+                {
+                    case Context::Expression:
+                        return "an expression";
+                    case Context::Overlay:
+                    case Context::Estimator:
+                        return std::string("an ") + context_name(context);
+                    default:
+                        return std::string("a ") + context_name(context);
+                }
+            }
+
+            static std::string signature(const OperatorSpec &spec)
+            {
+                std::string out = ": " + spec.name + "(";
+                for (std::size_t k = 0; k < spec.parameters.size(); ++k)
+                {
+                    const Parameter &p = spec.parameters[k];
+                    out += (k == 0 ? "" : ", ") + p.name + (p.default_value ? "=" + *p.default_value : "");
+                }
+                return out + ")";
+            }
+
+            // The checks of one operator that bind several of its arguments.
+            void rules(const Node &node)
+            {
+                const std::string &op = node.text;
+                if (op == "momentum")
+                {
+                    const Node &lookback = node.argument("lookback");
+                    const Node &skip = node.argument("skip");
+                    if (lookback.type == skip.type && skip.number >= lookback.number)
+                    {
+                        error(skip.at, "the skipped period must be shorter than the lookback");
+                    }
+                }
+                if (op == "quantile" && node.argument("k").number > node.argument("of").number)
+                {
+                    error(node.argument("k").at, "there are only " + numberText(node.argument("of").number) + " quantiles");
+                }
+                if ((op == "top" || op == "bottom") && node.arguments.size() > 0)
+                {
+                    sizeRule(node.argument("size"));
+                }
+                if (op == "drift" && node.argument("absolute").is_none() && node.argument("relative").is_none())
+                {
+                    error(node.at, "a drift band needs an absolute or a relative width: drift(absolute=5%) or drift(relative=25%)");
+                }
+                if (op == "minimum_variance" || op == "maximum_sharpe")
+                {
+                    const Node &low = node.argument("min_weight");
+                    const Node &high = node.argument("max_weight");
+                    if (low.number > high.number)
+                    {
+                        error(low.at, "the minimum weight is above the maximum");
+                    }
+                    if (low.number < 0.0 && !options_.allow_short)
+                    {
+                        error(low.at, "a negative minimum weight is a short position: the run must allow short selling (allow_short)");
+                    }
+                }
+                if (op == "target_volatility" && node.argument("max_gross").number > 1.0 && !options_.allow_borrowing)
+                {
+                    error(node.argument("max_gross").at, "a gross exposure above 100% borrows: the run must allow borrowing (allow_borrowing)");
+                }
+                if (op == "long_short")
+                {
+                    if (!node.argument("short").is_none())
+                    {
+                        error(node.argument("short").at, "a short leg is not available yet: it comes with B13 (issue #35); write short=none");
+                    }
+                    if (node.argument("weights").text != "equal")
+                    {
+                        error(node.argument("weights").at, "weights=" + node.argument("weights").text + " is not available yet: it comes with B13 (issue #35); write weights=equal");
+                    }
+                }
+            }
+
+            void sizeRule(const Node &size)
+            {
+                if (size.type == Type::Fraction && size.number > 1.0)
+                {
+                    error(size.at, "a share of the assets is at most 100%");
+                }
+                if (size.type == Type::Number && size.number != std::floor(size.number))
+                {
+                    error(size.at, "a number of assets is whole; for a share, write it with % (10%)");
+                }
+            }
+
+            // ---- Arguments and values ----
+
+            std::optional<Node> number(const Expr &e)
+            {
+                int shift = 0;
+                Type type = Type::Number;
+                switch (e.unit)
+                {
+                    case Unit::None:
+                        break;
+                    case Unit::Percent:
+                        shift = -2;
+                        type = Type::Fraction;
+                        break;
+                    case Unit::BasisPoints:
+                        shift = -4;
+                        type = Type::Fraction;
+                        break;
+                    case Unit::Days:
+                        type = Type::Days;
+                        break;
+                    case Unit::Months:
+                        type = Type::Months;
+                        break;
+                    case Unit::Years:
+                        type = Type::Months;
+                        break;
+                }
+                std::optional<double> value = decimal(e.text, shift);
+                if (!value)
+                {
+                    error(e.at, "the number " + e.text + " is out of range");
+                    return std::nullopt;
+                }
+                if (e.unit == Unit::Years)
+                {
+                    *value *= 12.0;
+                }
+                if ((type == Type::Days || type == Type::Months) && *value != std::floor(*value))
+                {
+                    error(e.at, "a duration is a whole number of days or months");
+                    return std::nullopt;
+                }
+                if ((type == Type::Days || type == Type::Months) && *value > 1e6)
+                {
+                    error(e.at, "the duration " + e.text + " is out of range");
+                    return std::nullopt;
+                }
+                Node node;
+                node.kind = Node::Kind::Number;
+                node.type = type;
+                node.number = *value;
+                node.at = e.at;
+                return node;
+            }
+
+            std::optional<Node> argument(const Expr &e, const Parameter &p, const OperatorSpec &owner)
+            {
+                std::optional<Node> node;
+                if (e.kind == ExprKind::Identifier)
+                {
+                    const auto symbol = symbols_.find(e.text);
+                    if (symbol != symbols_.end() && symbol->second.broken)
+                    {
+                        return std::nullopt;
+                    }
+                    if (symbol != symbols_.end() && (p.accepts & static_cast<TypeSet>(symbol->second.type)) != 0)
+                    {
+                        node = expression(e);
+                    }
+                    else if (accepts(p.accepts, Type::Keyword) && sameText(p.choices, e.text))
+                    {
+                        node = Node{};
+                        node->kind = Node::Kind::Keyword;
+                        node->type = Type::Keyword;
+                        node->text = e.text;
+                        node->at = e.at;
+                    }
+                    else if (accepts(p.accepts, Type::Group) && symbol == symbols_.end())
+                    {
+                        node = Node{};
+                        node->kind = Node::Kind::Group;
+                        node->type = Type::Group;
+                        node->text = e.text;
+                        node->at = e.at;
+                    }
+                    else if (symbol == symbols_.end())
+                    {
+                        std::vector<std::string> candidates = p.choices;
+                        for (const auto &[name, s] : symbols_)
+                        {
+                            candidates.push_back(name);
+                        }
+                        std::string message = "unknown name '" + e.text + "'" + suggestion(e.text, candidates);
+                        if (!p.choices.empty())
+                        {
+                            message += ": '" + p.name + "' of " + owner.name + " takes " + orList(p.choices) +
+                                       (p.accepts == static_cast<TypeSet>(Type::Keyword) ? "" : ", or " + type_names(p.accepts));
+                        }
+                        else
+                        {
+                            message += ": declare it with signal " + e.text + " = ... on a line before this one";
+                        }
+                        error(e.at, message);
+                        return std::nullopt;
+                    }
+                    else
+                    {
+                        node = expression(e);
+                    }
+                }
+                else if (e.kind == ExprKind::Call && accepts(p.accepts, Type::Estimator))
+                {
+                    node = call(e, Context::Estimator);
+                }
+                else if (e.kind == ExprKind::Call && accepts(p.accepts, Type::Calendar))
+                {
+                    node = call(e, Context::Calendar);
+                }
+                else if (e.kind == ExprKind::Call && accepts(p.accepts, Type::Drift))
+                {
+                    node = call(e, Context::Drift);
+                }
+                else
+                {
+                    node = expression(e);
+                }
+                if (!node)
+                {
+                    return std::nullopt;
+                }
+                if (!accepts(p.accepts, node->type))
+                {
+                    std::string message = "'" + p.name + "' of " + owner.name + " expects " + type_names(p.accepts);
+                    if (!p.choices.empty())
+                    {
+                        message += (p.accepts == static_cast<TypeSet>(Type::Keyword) ? "" : ", or ") + orList(p.choices);
+                    }
+                    message += "; this is " + type_name(node->type);
+                    if (node->type == Type::Number && accepts(p.accepts, Type::Fraction))
+                    {
+                        message += ": write a fraction with its unit, " + numberText(node->number * 100.0) + "% rather than " + numberText(node->number);
+                    }
+                    else if (node->type == Type::Months && accepts(p.accepts, Type::Days))
+                    {
+                        message += ": this window counts trading days, write it in d";
+                    }
+                    else if (node->type == Type::Number && (accepts(p.accepts, Type::Days) || accepts(p.accepts, Type::Months)))
+                    {
+                        message += ": a duration carries its unit, d (trading days) or m (months)";
+                    }
+                    error(e.at, message);
+                    return std::nullopt;
+                }
+                if (node->kind == Node::Kind::Number)
+                {
+                    const double v = node->number;
+                    const bool low = p.low_open ? v > p.low : v >= p.low;
+                    const bool high = p.high_open ? v < p.high : v <= p.high;
+                    if (!low || !high)
+                    {
+                        std::string range;
+                        if (std::isfinite(p.low))
+                        {
+                            range += (p.low_open ? "above " : "at least ") + boundText(p.low, p.accepts);
+                        }
+                        if (std::isfinite(p.high))
+                        {
+                            range += (range.empty() ? "" : " and ") + std::string(p.high_open ? "below " : "at most ") + boundText(p.high, p.accepts);
+                        }
+                        error(e.at, "'" + p.name + "' of " + owner.name + " must be " + range);
+                        return std::nullopt;
+                    }
+                    if (p.integer && v != std::floor(v))
+                    {
+                        error(e.at, "'" + p.name + "' of " + owner.name + " is a whole number");
+                        return std::nullopt;
+                    }
+                }
+                return node;
+            }
+
+            // ---- Expressions ----
+
+            static bool numeric(Type t) { return t == Type::Number || t == Type::Fraction || t == Type::Series || t == Type::Cross; }
+
+            static Type broadest(Type a, Type b)
+            {
+                if (a == Type::Cross || b == Type::Cross)
+                {
+                    return Type::Cross;
+                }
+                if (a == Type::Series || b == Type::Series)
+                {
+                    return Type::Series;
+                }
+                return Type::Number;
+            }
+
+            // Flattens the operands of a commutative operator and sorts them
+            // by their canonical text.
+            static Node commutative(const std::string &op, Type type, Position at, Node left, Node right)
+            {
+                Node node;
+                node.kind = Node::Kind::Operator;
+                node.text = op;
+                node.type = type;
+                node.at = at;
+                for (Node *side : {&left, &right})
+                {
+                    if (side->kind == Node::Kind::Operator && side->text == op)
+                    {
+                        for (Node &item : side->items)
+                        {
+                            node.items.push_back(std::move(item));
+                        }
+                    }
+                    else
+                    {
+                        node.items.push_back(std::move(*side));
+                    }
+                }
+                std::stable_sort(node.items.begin(), node.items.end(), [](const Node &a, const Node &b)
+                                 { return to_json(a) < to_json(b); });
+                return node;
+            }
+
+            std::optional<Node> expression(const Expr &e)
+            {
+                switch (e.kind)
+                {
+                    case ExprKind::Number:
+                        return number(e);
+                    case ExprKind::String:
+                    {
+                        Node node;
+                        node.kind = Node::Kind::String;
+                        node.type = Type::String;
+                        node.text = e.text;
+                        node.at = e.at;
+                        return node;
+                    }
+                    case ExprKind::Identifier:
+                    {
+                        const auto symbol = symbols_.find(e.text);
+                        if (symbol == symbols_.end())
+                        {
+                            std::vector<std::string> names;
+                            for (const auto &[name, s] : symbols_)
+                            {
+                                names.push_back(name);
+                            }
+                            std::string message = "unknown name '" + e.text + "'" + suggestion(e.text, names);
+                            if (find_operator(e.text, Context::Expression) != nullptr)
+                            {
+                                message += ": " + e.text + " is an operator, call it as " + e.text + "(...)";
+                            }
+                            else
+                            {
+                                message += ": declare it with signal " + e.text + " = ... on a line before this one";
+                            }
+                            error(e.at, message);
+                            return std::nullopt;
+                        }
+                        symbol->second.used = true;
+                        if (symbol->second.broken)
+                        {
+                            return std::nullopt;
+                        }
+                        Node node;
+                        node.kind = Node::Kind::Reference;
+                        node.type = symbol->second.type;
+                        node.text = e.text;
+                        node.at = e.at;
+                        return node;
+                    }
+                    case ExprKind::Call:
+                        return call(e, Context::Expression);
+                    case ExprKind::List:
+                    {
+                        Node node;
+                        node.kind = Node::Kind::List;
+                        node.type = Type::StringList;
+                        node.at = e.at;
+                        for (const Argument &a : e.arguments)
+                        {
+                            if (a.value->kind != ExprKind::String)
+                            {
+                                error(a.value->at, "a list holds strings, such as [\"mkt_rf\", \"smb\"]");
+                                return std::nullopt;
+                            }
+                            std::optional<Node> item = expression(*a.value);
+                            node.items.push_back(std::move(*item));
+                        }
+                        if (node.items.empty())
+                        {
+                            error(e.at, "the list is empty");
+                            return std::nullopt;
+                        }
+                        return node;
+                    }
+                    case ExprKind::Selection:
+                    {
+                        std::optional<Node> size = number(*e.left);
+                        if (!size)
+                        {
+                            return std::nullopt;
+                        }
+                        if (size->type != Type::Fraction && size->type != Type::Number)
+                        {
+                            error(e.left->at, e.text + " takes a share of the assets (10%) or a number of them (50)");
+                            return std::nullopt;
+                        }
+                        if (!(size->number > 0.0))
+                        {
+                            error(e.left->at, "the size of a selection must be above 0");
+                            return std::nullopt;
+                        }
+                        sizeRule(*size);
+                        Node node;
+                        node.kind = Node::Kind::Call;
+                        node.type = Type::Selection;
+                        node.text = e.text;
+                        node.at = e.at;
+                        node.arguments.emplace_back("size", std::move(*size));
+                        return node;
+                    }
+                    case ExprKind::Within:
+                        if (e.left->kind != ExprKind::Call)
+                        {
+                            error(e.at, "'within' follows a call, such as rank(mom) within sector");
+                            return std::nullopt;
+                        }
+                        {
+                            Expr group;
+                            group.text = e.text;
+                            group.at = e.at;
+                            return call(*e.left, Context::Expression, &group);
+                        }
+                    case ExprKind::Unary:
+                    {
+                        std::optional<Node> operand = expression(*e.left);
+                        if (!operand)
+                        {
+                            return std::nullopt;
+                        }
+                        Node node;
+                        node.kind = Node::Kind::Operator;
+                        node.at = e.at;
+                        if (e.text == "not")
+                        {
+                            if (operand->type != Type::Mask)
+                            {
+                                error(e.at, "'not' applies to a mask; this is " + type_name(operand->type));
+                                return std::nullopt;
+                            }
+                            node.text = "not";
+                            node.type = Type::Mask;
+                        }
+                        else
+                        {
+                            if (operand->kind == Node::Kind::Number && (operand->type == Type::Number || operand->type == Type::Fraction))
+                            {
+                                operand->number = -operand->number;
+                                operand->at = e.at;
+                                return operand;
+                            }
+                            if (operand->type != Type::Cross && operand->type != Type::Series)
+                            {
+                                error(e.at, "'-' applies to a number, a series or a cross-section; this is " + type_name(operand->type));
+                                return std::nullopt;
+                            }
+                            node.text = "neg";
+                            node.type = operand->type;
+                        }
+                        node.items.push_back(std::move(*operand));
+                        return node;
+                    }
+                    case ExprKind::Binary:
+                        return binary(e);
+                }
+                return std::nullopt;
+            }
+
+            std::optional<Node> binary(const Expr &e)
+            {
+                std::optional<Node> left = expression(*e.left);
+                std::optional<Node> right = expression(*e.right);
+                if (!left || !right)
+                {
+                    return std::nullopt;
+                }
+                const std::string &op = e.text;
+                if (op == "and" || op == "or")
+                {
+                    for (const Node *side : {&*left, &*right})
+                    {
+                        if (side->type != Type::Mask)
+                        {
+                            error(side->at, "'" + op + "' joins masks; this is " + type_name(side->type));
+                            return std::nullopt;
+                        }
+                    }
+                    return commutative(op, Type::Mask, e.at, std::move(*left), std::move(*right));
+                }
+                for (const Node *side : {&*left, &*right})
+                {
+                    if (!numeric(side->type))
+                    {
+                        error(side->at, "'" + op + "' applies to numbers, series and cross-sections; this is " + type_name(side->type));
+                        return std::nullopt;
+                    }
+                }
+                if (op == "<" || op == "<=" || op == ">" || op == ">=")
+                {
+                    if (left->type != Type::Cross && right->type != Type::Cross)
+                    {
+                        error(e.at, "a comparison gives a mask: it needs a cross-section on one side");
+                        return std::nullopt;
+                    }
+                    Node node;
+                    node.kind = Node::Kind::Operator;
+                    node.text = op;
+                    node.type = Type::Mask;
+                    node.at = e.at;
+                    node.items.push_back(std::move(*left));
+                    node.items.push_back(std::move(*right));
+                    return node;
+                }
+                const Type type = broadest(left->type, right->type);
+                if (op == "+" || op == "*")
+                {
+                    return commutative(op, type, e.at, std::move(*left), std::move(*right));
+                }
+                Node node;
+                node.kind = Node::Kind::Operator;
+                node.text = op;
+                node.type = type;
+                node.at = e.at;
+                node.items.push_back(std::move(*left));
+                node.items.push_back(std::move(*right));
+                return node;
+            }
+
+            // ---- Checks across declarations ----
+
+            void domain(const Program &program)
+            {
+                const Node &portfolio = program.portfolio;
+                const Node &rebalance = program.schedule.argument("rebalance");
+                const Node *estimator = nullptr;
+                bool risk = false;
+                for (const Node &o : program.overlays)
+                {
+                    if (o.text == "max_weight")
+                    {
+                        if (portfolio.text == "risk_parity")
+                        {
+                            error(o.at, "risk parity takes no bounds: a bounded portfolio does not have equal risk contributions");
+                        }
+                        else if ((portfolio.text == "minimum_variance" || portfolio.text == "maximum_sharpe") && portfolio.argument("max_weight").number != 1.0)
+                        {
+                            error(o.at, "the maximum weight is given twice: in the portfolio and in this overlay");
+                        }
+                        continue;
+                    }
+                    if (o.text != "target_volatility" && o.text != "volatility_cap" && o.text != "risk_contribution_cap")
+                    {
+                        continue;
+                    }
+                    risk = true;
+                    const Node &e = o.argument("estimator");
+                    if (estimator != nullptr && to_json(*estimator) != to_json(e))
+                    {
+                        error(e.at, "the risk overlays share one volatility estimator: give them the same");
+                    }
+                    estimator = &e;
+                    if (e.argument("window").number > portfolio.argument("window").number)
+                    {
+                        error(e.at, "the window of the estimator is longer than the estimation window of the portfolio (" +
+                                        numberText(portfolio.argument("window").number) + "d)");
+                    }
+                    if (o.text != "target_volatility" && (o.text == "risk_contribution_cap" || o.argument("action").text == "redistribute") &&
+                        (portfolio.text == "minimum_variance" || portfolio.text == "maximum_sharpe") && portfolio.argument("min_weight").number < 0.0)
+                    {
+                        error(o.at, "the risk-contribution cap and the redistribution of a capped weight apply to long portfolios only");
+                    }
+                }
+                const bool drift = !program.schedule.argument("drift").is_none();
+                if (rebalance.is_none() && !drift && !risk)
+                {
+                    error(rebalance.at, "a portfolio without a rebalancing calendar needs a trigger (drift or a risk overlay), or it is never rebalanced");
+                }
+            }
+
+            CheckOptions options_;
+            std::map<std::string, Symbol> symbols_;
+            std::vector<Diagnostic> errors_;
+        };
+
+    } // namespace
+
+    Lookback lookback_of(const Node &node, const Program &program)
+    {
+        return walk(node, program);
+    }
+
+    CheckResult check(const Script &script, const CheckOptions &options)
+    {
+        return Checker(options).run(script);
+    }
+
+    CheckResult compile(std::string_view text, const CheckOptions &options)
+    {
+        ParseResult parsed = parse(text);
+        if (!parsed.errors.empty())
+        {
+            CheckResult result;
+            result.errors = std::move(parsed.errors);
+            return result;
+        }
+        return check(parsed.script, options);
+    }
+
+} // namespace quantBacktest::script

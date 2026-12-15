@@ -141,6 +141,10 @@ namespace quantBacktest::script
     /// blueprint/wp/B11-strategy-language.md). Never throws on any input.
     ParseResult parse(std::string_view text);
 
+    /// Parses one expression, the whole text; null when it is not one. For
+    /// the defaults of the catalogue, which are written in the language.
+    std::unique_ptr<Expr> parse_expression(std::string_view text);
+
     /// The tree as an S-expression, positions left out: for tests.
     std::string dump(const Script &script);
     std::string dump(const Expr &expr);

@@ -1,0 +1,92 @@
+#ifndef QUANTBACKTEST_SCRIPT_OPERATORS_HPP
+#define QUANTBACKTEST_SCRIPT_OPERATORS_HPP
+
+#include "quantBacktest/script/program.hpp"
+
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace quantBacktest::script
+{
+
+    /// Where an operator can be called.
+    enum class Context
+    {
+        /// In a signal, a score or an argument that takes a series, a
+        /// cross-section or a mask.
+        Expression,
+        /// The `portfolio` line.
+        Portfolio,
+        /// An `overlay` line.
+        Overlay,
+        /// The `costs` line.
+        Cost,
+        /// The `estimator` argument of an overlay.
+        Estimator,
+        /// The `rebalance` item of the schedule.
+        Calendar,
+        /// The `drift` item of the schedule.
+        Drift,
+        /// The `schedule` line itself, whose items are its arguments.
+        Schedule,
+    };
+
+    const char *context_name(Context context) noexcept;
+
+    struct Parameter
+    {
+        std::string name;
+        TypeSet accepts = 0;
+        /// The keywords it accepts, when `accepts` holds `Keyword`.
+        std::vector<std::string> choices;
+        /// In the syntax of a script; absent for a required parameter.
+        std::optional<std::string> default_value;
+        /// Bounds of a number, fraction or duration.
+        double low = -std::numeric_limits<double>::infinity();
+        double high = std::numeric_limits<double>::infinity();
+        bool low_open = false;
+        bool high_open = false;
+        bool integer = false;
+        std::string description;
+    };
+
+    /// One operator of the language: its signature, what it returns, what it
+    /// means and where it comes from. The type checker, the read-back and the
+    /// grammar exported to the assistant all read this one registry.
+    struct OperatorSpec
+    {
+        std::string name;
+        Context context = Context::Expression;
+        std::string family;
+        std::vector<Parameter> parameters;
+        Type result = Type::Cross;
+        /// The result has the type of the argument `x` (lag, moving average).
+        bool result_follows_x = false;
+        std::string summary;
+        /// The paper the construction follows, when there is one.
+        std::string reference;
+        /// The work package that makes it run: "B11", or a later one whose
+        /// operators parse and type check now but are refused by the domain
+        /// checker.
+        std::string runs_in = "B11";
+        std::string issue;
+
+        const Parameter *parameter(std::string_view name) const;
+    };
+
+    /// Every operator, in the order of the catalogue.
+    const std::vector<OperatorSpec> &operators();
+
+    /// The operator of that name callable in that context, or null.
+    const OperatorSpec *find_operator(std::string_view name, Context context);
+
+    /// The names closest to `name` among `candidates`, for a "did you mean"
+    /// (at most two edits away).
+    std::vector<std::string> closest(std::string_view name, const std::vector<std::string> &candidates);
+
+} // namespace quantBacktest::script
+
+#endif

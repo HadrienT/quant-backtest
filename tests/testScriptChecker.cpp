@@ -1,0 +1,221 @@
+#include <gtest/gtest.h>
+
+#include "quantBacktest/script/operators.hpp"
+#include "quantBacktest/script/program.hpp"
+
+#include "support/script_fuzz.hpp"
+
+#include <string>
+
+namespace quantBacktest::script
+{
+
+    namespace
+    {
+
+        const std::string kHead = "strategy \"t\"\nuniverse all\nschedule rebalance monthly\n";
+
+        std::string errorsOf(const std::string &text, const CheckOptions &options = {})
+        {
+            const CheckResult r = compile(text, options);
+            std::string out;
+            for (const Diagnostic &d : r.errors)
+            {
+                out += format(d) + "\n";
+            }
+            return out;
+        }
+
+        Program programOf(const std::string &text)
+        {
+            const CheckResult r = compile(text);
+            EXPECT_TRUE(r.program.has_value()) << errorsOf(text);
+            return r.program ? *r.program : Program{};
+        }
+
+        // The canonical text of the first signal of `head + signal line +
+        // equal_weight over it`.
+        std::string signalJson(const std::string &expression)
+        {
+            const std::string text = kHead + "signal a = " + expression + "\nportfolio equal_weight(where=top(a, 10%))\n";
+            const Program p = programOf(text);
+            return p.signals.empty() ? "" : to_json(p.signals[0].expression);
+        }
+
+    } // namespace
+
+    TEST(ScriptChecker, AcceptsTheSeedScripts)
+    {
+        for (const std::string &text : testing::seed_scripts())
+        {
+            EXPECT_EQ(errorsOf(text), "") << text;
+        }
+    }
+
+    TEST(ScriptChecker, WritesTheDefaultsOut)
+    {
+        EXPECT_EQ(signalJson("momentum()"), "{\"args\":{\"lookback\":{\"months\":12},\"skip\":{\"months\":1}},\"call\":\"momentum\"}");
+        const Program p = programOf(kHead + "portfolio minimum_variance()\n");
+        EXPECT_EQ(to_json(p.portfolio), "{\"args\":{\"covariance\":{\"keyword\":\"ledoit_wolf\"},\"expanding\":{\"keyword\":\"false\"},"
+                                        "\"max_weight\":{\"fraction\":1},\"min_weight\":{\"fraction\":0},\"where\":{\"keyword\":\"none\"},"
+                                        "\"window\":{\"days\":252}},\"call\":\"minimum_variance\"}");
+        EXPECT_EQ(to_json(p.schedule), "{\"args\":{\"anchor\":{\"keyword\":\"none\"},\"cooldown\":{\"days\":0},\"drift\":{\"keyword\":\"none\"},"
+                                       "\"execute\":{\"keyword\":\"next_close\"},\"lag\":{\"days\":0},\"min_trade\":{\"fraction\":0},"
+                                       "\"rebalance\":{\"keyword\":\"monthly\"}},\"call\":\"schedule\"}");
+    }
+
+    TEST(ScriptChecker, GivesEquivalentWritingsOneCanonicalForm)
+    {
+        // Positional or named, in any order.
+        EXPECT_EQ(signalJson("momentum(12m, 1m)"), signalJson("momentum(skip=1m, lookback=12m)"));
+        // A year is twelve months; a fraction is its value, whatever its unit.
+        EXPECT_EQ(signalJson("momentum(1y)"), signalJson("momentum(12m)"));
+        EXPECT_EQ(signalJson("winsorize(price(), 0.05%)"), signalJson("winsorize(price(), p=5bp)"));
+        // `within` after the call or as an argument.
+        EXPECT_EQ(signalJson("rank(price()) within sector"), signalJson("rank(price(), within=sector)"));
+        // Commutative operands, nested or not.
+        EXPECT_EQ(signalJson("price() + volume() + 1"), signalJson("1 + (volume() + price())"));
+        EXPECT_EQ(signalJson("2 * price()"), signalJson("price() * 2"));
+        // Not commutative.
+        EXPECT_NE(signalJson("price() - volume()"), signalJson("volume() - price()"));
+        EXPECT_NE(signalJson("momentum(12m)"), signalJson("momentum(252d)"));
+    }
+
+    TEST(ScriptChecker, AsksForUnitsRatherThanGuessing)
+    {
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\noverlay target_volatility(0.1)\n"),
+                  "line 5, column 27: 'target' of target_volatility expects a fraction (10% or 5bp); this is a plain number: "
+                  "write a fraction with its unit, 10% rather than 0.1\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight(window=12m)\n"),
+                  "line 4, column 31: 'window' of equal_weight expects a number of trading days (63d); this is a number of months (12m): "
+                  "this window counts trading days, write it in d\n");
+        EXPECT_EQ(errorsOf(kHead + "signal a = momentum(12)\nportfolio equal_weight(where=top(a, 10%))\n"),
+                  "line 4, column 21: 'lookback' of momentum expects a number of trading days (63d) or a number of months (12m); "
+                  "this is a plain number: a duration carries its unit, d (trading days) or m (months)\n");
+    }
+
+    TEST(ScriptChecker, SuggestsTheNearestName)
+    {
+        EXPECT_EQ(errorsOf(kHead + "signal a = momentun()\nportfolio equal_weight(where=top(a, 10%))\n"),
+                  "line 4, column 12: unknown expression 'momentun' (did you mean momentum?)\n");
+        EXPECT_EQ(errorsOf(kHead + "signal a = momentum(lookbak=12m)\nportfolio equal_weight(where=top(a, 10%))\n"),
+                  "line 4, column 21: momentum has no argument 'lookbak' (did you mean lookback?): momentum(lookback=12m, skip=1m)\n");
+        EXPECT_EQ(errorsOf("strategy \"t\"\nuniverse all\nschedule rebalance montly\nportfolio equal_weight()\n"),
+                  "line 3, column 20: unknown name 'montly' (did you mean monthly?): 'rebalance' of schedule takes weekly, monthly, quarterly or none, "
+                  "or a calendar\n");
+    }
+
+    TEST(ScriptChecker, SaysWhereAnOperatorBelongs)
+    {
+        EXPECT_EQ(errorsOf(kHead + "signal a = equal_weight()\nportfolio equal_weight(where=top(a, 10%))\n"),
+                  "line 4, column 12: 'equal_weight' is a portfolio, it cannot stand here, where an expression is expected\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio rank(price())\n"),
+                  "line 4, column 11: 'rank' is an expression, it cannot stand here, where a portfolio is expected\n");
+    }
+
+    TEST(ScriptChecker, ChecksTypes)
+    {
+        EXPECT_EQ(errorsOf(kHead + "score s = price() > 5\nportfolio long_short(s, long=top 10%)\n"),
+                  "line 4, column 19: a score is a cross-section (one value per asset); this is a mask (a condition on each asset)\n");
+        EXPECT_EQ(errorsOf(kHead + "signal a = rank(factor(\"mkt_rf\"))\nportfolio equal_weight(where=top(a, 10%))\n"),
+                  "line 4, column 17: 'x' of rank expects a cross-section (one value per asset); this is a series (one value per date)\n");
+        EXPECT_EQ(errorsOf(kHead + "signal a = price() > 5 and 3\nportfolio equal_weight(where=a)\n"),
+                  "line 4, column 28: 'and' joins masks; this is a plain number\n");
+        EXPECT_EQ(errorsOf(kHead + "signal a = factor(\"mkt_rf\") > 0\nportfolio equal_weight(where=a)\n"),
+                  "line 4, column 29: a comparison gives a mask: it needs a cross-section on one side\n");
+    }
+
+    TEST(ScriptChecker, ChecksBoundsInTheUnitOfTheParameter)
+    {
+        EXPECT_EQ(errorsOf(kHead + "signal a = winsorize(price(), 60%)\nportfolio equal_weight(where=top(a, 10%))\n"),
+                  "line 4, column 31: 'p' of winsorize must be above 0% and below 50%\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\noverlay target_volatility(10%, estimator=ewma(1.5))\n"),
+                  "line 5, column 47: 'decay' of ewma must be above 0 and below 1\n");
+        EXPECT_EQ(errorsOf(kHead + "signal a = momentum(12m, 12m)\nportfolio equal_weight(where=top(a, 10%))\n"),
+                  "line 4, column 26: the skipped period must be shorter than the lookback\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio long_short(price(), long=top 150%)\n"), "line 4, column 40: a share of the assets is at most 100%\n");
+    }
+
+    TEST(ScriptChecker, ReportsUnusedAndUnknownDeclarations)
+    {
+        EXPECT_EQ(errorsOf(kHead + "signal a = momentum()\nsignal b = volatility()\nportfolio equal_weight(where=top(a, 10%))\n"),
+                  "line 5, column 8: the signal 'b' is not used: neither the portfolio, an overlay nor another declaration refers to it\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight(where=liquid)\n"),
+                  "line 4, column 30: unknown name 'liquid': 'where' of equal_weight takes none, or a mask (a condition on each asset)\n");
+        EXPECT_EQ(errorsOf(kHead + "signal a = b\nsignal b = price()\nportfolio equal_weight(where=top(a, 10%))\n"),
+                  "line 4, column 12: unknown name 'b': declare it with signal b = ... on a line before this one\n"
+                  "line 5, column 8: the signal 'b' is not used: neither the portfolio, an overlay nor another declaration refers to it\n");
+        EXPECT_EQ(errorsOf(kHead + "signal universe = price()\nportfolio equal_weight()\n"),
+                  "line 4, column 8: 'universe' is a name of the language: choose another name for the signal\n");
+    }
+
+    TEST(ScriptChecker, RefusesWhatComesInALaterWorkPackage)
+    {
+        EXPECT_EQ(errorsOf(kHead + "portfolio rank_weights(price())\n"), "line 4, column 11: rank_weights is not available yet: it comes with B13 (issue #35)\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio long_short(price(), long=top 10%, short=bottom 10%)\n"),
+                  "line 4, column 51: a short leg is not available yet: it comes with B13 (issue #35); write short=none\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\noverlay buy_hold_band(20%, 40%)\n"),
+                  "line 5, column 9: buy_hold_band is not available yet: it comes with B16 (issue #38)\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\non_undefined hold\n"),
+                  "line 5, column 14: on_undefined hold is not available yet: it comes with B13 (issue #35); until then a day without a portfolio "
+                  "stops the run (fail)\n");
+    }
+
+    TEST(ScriptChecker, ChecksWhatTheRunAllows)
+    {
+        const std::string text = kHead + "portfolio minimum_variance(min_weight=-10%)\noverlay target_volatility(10%, max_gross=150%)\n";
+        EXPECT_EQ(errorsOf(text), "line 4, column 39: a negative minimum weight is a short position: the run must allow short selling (allow_short)\n"
+                                  "line 5, column 42: a gross exposure above 100% borrows: the run must allow borrowing (allow_borrowing)\n");
+        CheckOptions allowed;
+        allowed.allow_short = true;
+        allowed.allow_borrowing = true;
+        EXPECT_EQ(errorsOf(text, allowed), "");
+    }
+
+    TEST(ScriptChecker, ChecksTheRulesThatSpanDeclarations)
+    {
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight(window=63d)\noverlay target_volatility(10%, estimator=realized(126d))\n"),
+                  "line 5, column 42: the window of the estimator is longer than the estimation window of the portfolio (63d)\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\noverlay target_volatility(10%), volatility_cap(40%, estimator=ewma())\n"),
+                  "line 5, column 63: the risk overlays share one volatility estimator: give them the same\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio risk_parity()\noverlay max_weight(20%)\n"),
+                  "line 5, column 9: risk parity takes no bounds: a bounded portfolio does not have equal risk contributions\n");
+        EXPECT_EQ(errorsOf("strategy \"t\"\nuniverse all\nschedule rebalance none\nportfolio equal_weight()\n"),
+                  "line 3, column 20: a portfolio without a rebalancing calendar needs a trigger (drift or a risk overlay), or it is never rebalanced\n");
+        EXPECT_EQ(errorsOf("strategy \"t\"\nuniverse all\nschedule rebalance monthly, anchor \"2020-02-30\"\nportfolio equal_weight()\n"),
+                  "line 3, column 36: the anchor \"2020-02-30\" is not a date: write it \"YYYY-MM-DD\"\n"
+                  "line 3, column 36: an anchor applies to a calendar of every(n) days only\n");
+        EXPECT_EQ(errorsOf("strategy \"t\"\nuniverse all\nschedule execute next_open\nportfolio equal_weight()\n"),
+                  "line 3, column 1: the schedule says when to rebalance: add rebalance monthly (or weekly, quarterly, every(21d), none)\n");
+    }
+
+    TEST(ScriptChecker, ComputesTheWarmUp)
+    {
+        // The signal reads 12 months back, the portfolio estimates over 252
+        // days: both are needed, neither after the other.
+        EXPECT_EQ(describe(programOf(testing::seed_scripts()[0]).warm_up), "12 months and 252 trading days");
+        // A time series of an expression adds up.
+        const Program p = programOf(kHead + "signal a = moving_average(lag(volatility(63d), by=1m), 21d)\nportfolio equal_weight(where=top(a, 10%), window=21d)\n");
+        EXPECT_EQ(describe(lookback_of(p.signals[0].expression, p)), "1 month and 83 trading days");
+        EXPECT_EQ(describe(p.warm_up), "1 month and 83 trading days");
+    }
+
+    TEST(ScriptChecker, EveryOperatorHasDefaultsThatCheck)
+    {
+        // Each default of the catalogue is written in the language and goes
+        // through the checker like any argument.
+        for (const OperatorSpec &o : operators())
+        {
+            for (const Parameter &p : o.parameters)
+            {
+                if (p.default_value)
+                {
+                    EXPECT_NE(parse_expression(*p.default_value), nullptr) << o.name << "." << p.name;
+                }
+                EXPECT_FALSE(p.description.empty()) << o.name << "." << p.name;
+            }
+            EXPECT_FALSE(o.summary.empty()) << o.name;
+        }
+    }
+
+} // namespace quantBacktest::script

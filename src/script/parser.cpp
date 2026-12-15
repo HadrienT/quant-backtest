@@ -139,6 +139,19 @@ namespace quantBacktest::script
                 return result;
             }
 
+            std::unique_ptr<Expr> lone()
+            {
+                try
+                {
+                    std::unique_ptr<Expr> e = expression();
+                    return current().kind == TokenKind::End ? std::move(e) : nullptr;
+                }
+                catch (const SyntaxError &)
+                {
+                    return nullptr;
+                }
+            }
+
           private:
             const Token &current() const { return tokens_[index_]; }
 
@@ -690,6 +703,11 @@ namespace quantBacktest::script
             return result;
         }
         return Parser(tokenize(text)).run();
+    }
+
+    std::unique_ptr<Expr> parse_expression(std::string_view text)
+    {
+        return Parser(tokenize(text)).lone();
     }
 
     std::string dump(const Expr &expr)
