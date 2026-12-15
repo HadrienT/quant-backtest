@@ -132,8 +132,8 @@ which is an ADR of its own: they leave B12 for a work package of their own.
 | 5 | `carry`, `ts_momentum` on futures products; ADR-013 accepted (delivered) | PR 4, the curve of a product |
 
 `pairs_distance` and `stat_arb_residual` need an ADR on state in the language: they are a work
-package of their own, after B13. The replication against `UMD` reads Postgres: it is a test of
-`quant-modeling`, on the wheel.
+package of their own, after B13 (issue #61). The replication against `UMD` reads Postgres: it is a
+test of `quant-modeling`, on the wheel (`quant-modeling#674`).
 
 **Language version 2.** In version 1, `momentum` had defaults (`lookback=12m`, `skip=1m`), against
 ADR-013. Version 2 removes them; the generic block closest to it is `lag(return(11m), 1m)` (the same months, counted from the skipped date). The version is in the
