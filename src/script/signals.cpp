@@ -39,6 +39,33 @@ namespace quantBacktest::script
             return n;
         }
 
+        Node text(Node::Kind kind, Type type, Position at, std::string value)
+        {
+            Node n;
+            n.kind = kind;
+            n.type = type;
+            n.at = at;
+            n.text = std::move(value);
+            return n;
+        }
+
+        Node number(double value, Position at)
+        {
+            Node n;
+            n.kind = Node::Kind::Number;
+            n.type = Type::Number;
+            n.at = at;
+            n.number = value;
+            return n;
+        }
+
+        // fundamental(name, as_of=filed).
+        Node fundamental(const char *name, Position at)
+        {
+            return call("fundamental", Type::Cross, at,
+                        {{"as_of", text(Node::Kind::Keyword, Type::Keyword, at, "filed")}, {"name", text(Node::Kind::String, Type::String, at, name)}});
+        }
+
         Node negative(Node x)
         {
             const Position at = x.at;
@@ -72,6 +99,23 @@ namespace quantBacktest::script
             // of the daily excess returns on the factors.
             return std::make_shared<const Node>(
                 negative(call("residual_volatility", Type::Cross, at, {{"factors", c.argument("factors")}, {"window", c.argument("window")}})));
+        }
+        if (op == "value")
+        {
+            // Fama and French (1993): book equity over market equity, the
+            // firms of negative book equity left out; the market equity
+            // lagged as Novy-Marx (2013), section 4.1, writes it.
+            Node book = fundamental("book_equity", at);
+            Node market = call("market_equity", Type::Cross, at,
+                               {{"lag", c.argument("price_lag")}, {"shares", text(Node::Kind::String, Type::String, at, "shares_outstanding")}});
+            Node ratio = operation("/", Type::Cross, at, {book, std::move(market)});
+            Node positive = operation(">", Type::Mask, at, {std::move(book), number(0.0, at)});
+            return std::make_shared<const Node>(call("where", Type::Cross, at, {{"mask", std::move(positive)}, {"x", std::move(ratio)}}));
+        }
+        if (op == "profitability")
+        {
+            // Novy-Marx (2013): gross profits over total assets.
+            return std::make_shared<const Node>(operation("/", Type::Cross, at, {fundamental("gross_profit", at), fundamental("total_assets", at)}));
         }
         return nullptr;
     }

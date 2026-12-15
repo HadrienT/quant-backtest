@@ -139,7 +139,7 @@ namespace quantBacktest::script
         // Every name a program reads in the data, with where it is read.
         void requireNames(const Node &node, const Prepared &data, const std::string &op, const std::string &parameter)
         {
-            if (node.kind == Node::Kind::String && op == "fundamental" && data.fundamentals.count(node.text) == 0)
+            if (node.kind == Node::Kind::String && (op == "fundamental" || op == "market_equity") && data.fundamentals.count(node.text) == 0)
             {
                 throw Error(located(node.at, "the data hold no fundamentals \"" + node.text + "\" (given: " + namesOf(data.fundamentals) + ")"));
             }
@@ -277,6 +277,10 @@ namespace quantBacktest::script
                 if (op == "momentum")
                 {
                     return back(day, node.argument("lookback"));
+                }
+                if (op == "market_equity")
+                {
+                    return back(day, node.argument("lag"));
                 }
                 if (op == "volatility" || op == "ewma_volatility" || op == "residual_volatility")
                 {
@@ -797,6 +801,10 @@ namespace quantBacktest::script
                     }
                     return out;
                 }
+                if (op == "market_equity")
+                {
+                    return marketEquity(n, s);
+                }
                 if (op == "factor")
                 {
                     (void)market_.date(s); // through the view: never after the day
@@ -814,6 +822,43 @@ namespace quantBacktest::script
                     return m;
                 }
                 throw Error(located(n.at, op + " cannot be evaluated"));
+            }
+
+            // The shares outstanding of the latest filing on or before the date
+            // `lag` before day s, times the splits from the filing date to that
+            // date, times its close. A split on the filing date counts: the
+            // count of a cover page is taken some days before the filing. A
+            // filing made before the first date of the data gives nothing, the
+            // splits since then being unknown.
+            Value marketEquity(const Node &n, Index s)
+            {
+                Value out = cross();
+                const std::int64_t at = back(s, n.argument("lag"));
+                if (at < 0)
+                {
+                    return out;
+                }
+                const auto day = static_cast<Index>(at);
+                const Filings &f = data_.fundamentals.at(n.argument("shares").text);
+                const Date date = market_.date(day);
+                const Date first = market_.date(0);
+                for (Index i = 0; i < assets_; ++i)
+                {
+                    const std::vector<Date> &filed = f.filed[i];
+                    const auto it = std::upper_bound(filed.begin(), filed.end(), date);
+                    if (it == filed.begin() || *(it - 1) < first)
+                    {
+                        continue;
+                    }
+                    const Date when = *(it - 1);
+                    Real shares = f.value[i][static_cast<Index>(it - filed.begin()) - 1];
+                    for (Index k = day + 1; k-- > 0 && market_.date(k) >= when;)
+                    {
+                        shares *= market_.split_ratio(k, i);
+                    }
+                    out.values[i] = shares * market_.close(day, i);
+                }
+                return out;
             }
 
             // Least squares of the daily excess total returns of each asset on

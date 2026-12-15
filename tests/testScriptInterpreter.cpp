@@ -66,6 +66,8 @@ namespace quantBacktest::script
             std::vector<Index> fundamentalAsset;
             std::vector<Date> fundamentalFiled;
             std::vector<Real> fundamentalValue;
+            // Another figure filed with the same filings.
+            std::vector<Real> fundamentalValue2;
             std::vector<std::int64_t> sector;
             std::vector<std::uint8_t> half;
 
@@ -73,7 +75,10 @@ namespace quantBacktest::script
             {
                 ScriptData d;
                 d.factors = {{"mkt_rf", factor}, {"smb", factor2}};
-                d.fundamentals = {{"book_equity", fundamentalAsset, fundamentalFiled, fundamentalValue}};
+                d.fundamentals = {{"book_equity", fundamentalAsset, fundamentalFiled, fundamentalValue},
+                                  {"shares_outstanding", fundamentalAsset, fundamentalFiled, fundamentalValue2},
+                                  {"gross_profit", fundamentalAsset, fundamentalFiled, fundamentalValue},
+                                  {"total_assets", fundamentalAsset, fundamentalFiled, fundamentalValue2}};
                 d.groups = {{"sector", sector}};
                 d.universes = {{"half", half}};
                 return d;
@@ -98,6 +103,7 @@ namespace quantBacktest::script
                     t.fundamentalAsset.push_back(i);
                     t.fundamentalFiled.push_back(m.dates[q * 63 + static_cast<Index>(lag(rng)) % 63]);
                     t.fundamentalValue.push_back(1e3 * (1.0 + normal(rng)));
+                    t.fundamentalValue2.push_back(5e2 * (1.0 + 10.0 * normal(rng)));
                 }
                 t.sector.push_back(static_cast<std::int64_t>(i % 3));
             }
@@ -142,6 +148,7 @@ namespace quantBacktest::script
                 if (t.fundamentalFiled[k] > m.dates[day])
                 {
                     t.fundamentalValue[k] *= u(rng);
+                    t.fundamentalValue2[k] *= u(rng);
                 }
             }
             for (Index i = 0; i < m.assets; ++i)
@@ -149,6 +156,7 @@ namespace quantBacktest::script
                 t.fundamentalAsset.push_back(i);
                 t.fundamentalFiled.push_back(m.dates.back() + 1000);
                 t.fundamentalValue.push_back(u(rng));
+                t.fundamentalValue2.push_back(u(rng));
             }
         }
 
@@ -174,6 +182,9 @@ namespace quantBacktest::script
                 {"momentum", {"momentum(3m, 5d)", Type::Cross}},
                 {"reversal", {"reversal(1m)", Type::Cross}},
                 {"low_volatility", {"low_volatility(21d)", Type::Cross}},
+                {"market_equity", {"market_equity(lag=1m)", Type::Cross}},
+                {"value", {"value(5d)", Type::Cross}},
+                {"profitability", {"profitability()", Type::Cross}},
                 {"low_idiosyncratic_volatility", {"low_idiosyncratic_volatility([\"mkt_rf\", \"smb\"], 30d)", Type::Cross}},
                 {"volatility", {"volatility(21d)", Type::Cross}},
                 {"ewma_volatility", {"ewma_volatility(10d, 40d)", Type::Cross}},
@@ -296,6 +307,7 @@ namespace quantBacktest::script
         t.fundamentalAsset = {0, 0, 1};
         t.fundamentalFiled = {m.dates[5], m.dates[10], m.dates[20]};
         t.fundamentalValue = {1.0, 2.0, 3.0};
+        t.fundamentalValue2 = {1.0, 1.0, 1.0};
         const Program p = compiled(scriptFor({"fundamental(\"book_equity\")", Type::Cross}));
         const auto at = [&](Index day)
         { return valuesAt(p, m, t, day, Type::Cross); };
@@ -308,6 +320,67 @@ namespace quantBacktest::script
         // Two values filed the same day for the same asset: refused.
         t.fundamentalFiled = {m.dates[5], m.dates[5], m.dates[20]};
         EXPECT_THROW(at(25), Error);
+    }
+
+    // One asset whose shares outstanding are filed on day 10 (and once before
+    // the data), the others with none.
+    Tables sharesFiledOnDay10(const testing::SyntheticMarket &m)
+    {
+        Tables t = makeTables(m, 3);
+        t.fundamentalAsset = {0, 0, 1};
+        t.fundamentalFiled = {m.dates[10], m.dates[25], m.dates[0] - 3};
+        t.fundamentalValue = {-50.0, 4e3, 9e3};
+        t.fundamentalValue2 = {1e3, 1.25e3, 2e3};
+        return t;
+    }
+
+    TEST(ScriptInterpreter, TheMarketEquityIsInvariantToSplits)
+    {
+        // Splitting a share changes the close and the count, not what the
+        // company is worth: on the day of the filing (the count of a cover
+        // page predates it), between filings, and across a lag.
+        const testing::SyntheticMarket m = testing::makeMarket(60, 2, 5);
+        const Tables t = sharesFiledOnDay10(m);
+        for (const char *expression : {"market_equity()", "market_equity(lag=5d)", "market_equity(lag=1m)"})
+        {
+            const Program p = compiled(scriptFor({expression, Type::Cross}));
+            testing::SyntheticMarket split = m;
+            split.addSplit(0, 10, 2.0);
+            split.addSplit(0, 18, 4.0);
+            split.addSplit(0, 40, 0.5);
+            // The filing of day 25 counts the shares after the two splits.
+            Tables splitTables = t;
+            splitTables.fundamentalValue2[1] *= 8.0;
+            for (Index day = 0; day < m.days; ++day)
+            {
+                EXPECT_TRUE(identical(valuesAt(p, m, t, day, Type::Cross), valuesAt(p, split, splitTables, day, Type::Cross))) << expression << " on day " << day;
+            }
+        }
+        // Without split: shares times close, from the filing on; nothing
+        // before it, and nothing from a filing older than the data.
+        const Program p = compiled(scriptFor({"market_equity()", Type::Cross}));
+        EXPECT_TRUE(std::isnan(valuesAt(p, m, t, 9, Type::Cross)[0]));
+        EXPECT_EQ(valuesAt(p, m, t, 10, Type::Cross)[0], 1e3 * m.close[m.at(10, 0)]);
+        EXPECT_EQ(valuesAt(p, m, t, 30, Type::Cross)[0], 1.25e3 * m.close[m.at(30, 0)]);
+        EXPECT_TRUE(std::isnan(valuesAt(p, m, t, 30, Type::Cross)[1]));
+    }
+
+    TEST(ScriptInterpreter, ValueAndProfitabilityFollowTheirPapers)
+    {
+        const testing::SyntheticMarket m = testing::makeMarket(60, 2, 5);
+        const Tables t = sharesFiledOnDay10(m);
+        // Book over market equity measured `price_lag` earlier; a negative
+        // book equity is left out (Fama and French 1993).
+        const Program value = compiled(scriptFor({"value(5d)", Type::Cross}));
+        EXPECT_TRUE(std::isnan(valuesAt(value, m, t, 20, Type::Cross)[0]));
+        EXPECT_EQ(valuesAt(value, m, t, 30, Type::Cross)[0], 4e3 / (1.25e3 * m.close[m.at(25, 0)]));
+        EXPECT_EQ(valuesAt(value, m, t, 31, Type::Cross)[0], 4e3 / (1.25e3 * m.close[m.at(26, 0)]));
+        // The shares of the filing known on the day of the price.
+        EXPECT_EQ(valuesAt(value, m, t, 27, Type::Cross)[0], 4e3 / (1e3 * m.close[m.at(22, 0)]));
+        // Gross profits over total assets, as of the latest filing.
+        const Program profitability = compiled(scriptFor({"profitability()", Type::Cross}));
+        EXPECT_EQ(valuesAt(profitability, m, t, 26, Type::Cross)[0], 4e3 / 1.25e3);
+        EXPECT_EQ(valuesAt(profitability, m, t, 26, Type::Cross)[1], 9e3 / 2e3);
     }
 
     TEST(ScriptInterpreter, MonthsFollowTheCalendarOfTheData)
@@ -476,6 +549,18 @@ namespace quantBacktest::script
         catch (const Error &e)
         {
             EXPECT_STREQ(e.what(), "line 4, column 19: the data hold no factor \"hml\" (given: none)");
+        }
+        // A named signal reads the tables its paper needs, named where it is
+        // called.
+        const Program value = compiled(scriptFor({"value(6m)", Type::Cross}));
+        try
+        {
+            script::plan(value, {}, data.assets, data.dates, 252.0);
+            FAIL();
+        }
+        catch (const Error &e)
+        {
+            EXPECT_STREQ(e.what(), "line 4, column 12: the data hold no fundamentals \"book_equity\" (given: none)");
         }
         const Program longWarmUp = compiled(scriptFor({"momentum(12m, 1m)", Type::Cross}));
         EXPECT_THROW(script::plan(longWarmUp, {}, data.assets, data.dates, 252.0), Error);

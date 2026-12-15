@@ -181,3 +181,41 @@ def test_fundamentals_factors_and_groups_are_read_point_in_time():
             factors=tables["factors"],
             groups=tables["groups"],
         )
+
+
+NAMED_VALUE = """strategy "Value, Novy-Marx lag"
+universe all
+schedule rebalance monthly
+signal bm = value(price_lag=6m)
+portfolio long_short(bm, long=top 3, window=21d)
+"""
+
+
+def test_a_named_signal_reads_the_tables_its_paper_needs():
+    dates, close, *_ = market()
+    assets = close.shape[1]
+    rng = np.random.default_rng(2)
+    filed = dates[::63]
+    which = np.repeat(np.arange(assets), len(filed))
+    when = np.tile(filed, assets)
+    book = rng.uniform(-20.0, 150.0, len(which))
+    shares = rng.uniform(1.0, 3.0, len(which))
+    fundamentals = {
+        "book_equity": (which, when, book),
+        "shares_outstanding": (which, when, shares),
+    }
+    result = qb.run_strategy(
+        NAMED_VALUE, dates, close, initial_capital=1e6, fundamentals=fundamentals
+    )
+    assert "Fama and French (1993)" in result["read_back"]
+    assert "6 months before the day" in result["read_back"]
+    # The market equity is measured six months before: the warm-up says it.
+    assert result["warm_up"]["months"] == 6
+    del fundamentals["shares_outstanding"]
+    with pytest.raises(
+        qb.Error,
+        match='line 4, column 13: the data hold no fundamentals "shares_outstanding"',
+    ):
+        qb.run_strategy(
+            NAMED_VALUE, dates, close, initial_capital=1e6, fundamentals=fundamentals
+        )

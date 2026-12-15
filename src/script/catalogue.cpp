@@ -111,14 +111,21 @@ quantity   = NUMBER , [ "%" | "bp" | "d" | "m" | "y" ] ;
              "signal b = beta(to=factor(\"mkt_rf\"), window=252d)\n"
              "portfolio long_short(b, long=bottom 50)\n",
              "55015b893e274e23172419ca2b61a8fd4aae0d797e16e3409d5bec7e3c755455"},
-            {"Each month, buy the top decile of book-to-market within each sector: book equity from the latest filing over the market value.",
+            {"Each month, buy the top decile of book-to-market within each sector: book equity from the latest filing over today's market value.",
              "strategy \"Value within sectors\"\n"
              "universe all\n"
              "schedule rebalance monthly\n"
-             "signal bm = fundamental(\"book_equity\") / (price() * fundamental(\"shares_outstanding\"))\n"
+             "signal bm = value(price_lag=0d)\n"
              "score s = rank(bm) within sector\n"
              "portfolio long_short(s, long=top 10%)\n",
-             "e278761e6557f09ffef2def878df311b5eca37060dc837b640051d3dae975fab"},
+             "8d2f47d882e62ef333f8831ccd19f3dfea28af8094ba141a3dcb02479b9db46d"},
+            {"Each month, buy in equal weights the 30% most profitable stocks, profitability being gross profits over total assets.",
+             "strategy \"Gross profitability\"\n"
+             "universe all\n"
+             "schedule rebalance monthly\n"
+             "signal gp = profitability()\n"
+             "portfolio long_short(gp, long=top 30%)\n",
+             "77f515a5d4b2c3aa27c090fe7f3547899c7e592039a0be6230fecc24776054bf"},
             {"Each month, buy the 20% of stocks with the lowest idiosyncratic volatility to the three Fama-French factors, measured on the daily "
              "returns of the last 21 trading days.",
              "strategy \"Low idiosyncratic volatility\"\n"

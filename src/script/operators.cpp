@@ -225,6 +225,12 @@ namespace quantBacktest::script
                 O("fundamental", Context::Expression, "data", Type::Cross, "an accounting figure, as of the latest filing made on or before the decision date")
                     .with(params({P("name", Type::String, "the name of the figure in the 'fundamentals' tables"),
                                   P("as_of", 0, "the date a figure becomes known: its filing date").choices({"filed"}).otherwise("filed")})),
+                O("market_equity", Context::Expression, "data", Type::Cross,
+                  "the market value of the common equity on the date `lag` before the day: the shares outstanding of the latest filing made on or "
+                  "before that date, multiplied by the splits since the filing, times the close of that date")
+                    .with(params({std::move(P("lag", Type::Days | Type::Months, "how long before the day the market equity is measured").otherwise("0d").atLeast(0.0).whole()),
+                                  std::move(P("shares", Type::String, "the name of the shares outstanding in the 'fundamentals' tables").otherwise("\"shares_outstanding\""))}))
+                    .delivered("B12"),
                 O("factor", Context::Expression, "data", Type::Series, "the daily return of a factor, from the 'factors' tables")
                     .with(params({P("name", Type::String, "the name of the factor")})),
                 O("membership", Context::Expression, "data", Type::Mask, "membership of a universe of the 'universes' tables on the day")
@@ -293,6 +299,22 @@ namespace quantBacktest::script
                                                 .whole()
                                                 .paper("Ang, Hodrick, Xing and Zhang: the daily returns of the previous month (21d)"))}))
                     .reference("Ang, Hodrick, Xing and Zhang (2006), Journal of Finance 61(1), section II")
+                    .delivered("B12"),
+                O("value", Context::Expression, "signal", Type::Cross,
+                  "book-to-market: the book equity of the latest filing over the market equity `price_lag` before the day, where the book equity is "
+                  "positive; the cheapest have the highest values. Reads the fundamentals \"book_equity\" and \"shares_outstanding\"")
+                    .with(params({std::move(P("price_lag", Type::Days | Type::Months, "how long before the day the market equity is measured")
+                                                .atLeast(0.0)
+                                                .whole()
+                                                .paper("Novy-Marx (2013), section 4.1: market equity lagged six months (6m), as Fama and French; Asness "
+                                                       "and Frazzini (2013): the current price (0d)"))}))
+                    .reference("Fama and French (1993), Journal of Financial Economics 33(1); the lag as written by Novy-Marx (2013), Journal of "
+                               "Financial Economics 108(1), section 4.1")
+                    .delivered("B12"),
+                O("profitability", Context::Expression, "signal", Type::Cross,
+                  "gross profitability: the gross profits of the latest annual report over its total assets; the most profitable have the highest "
+                  "values. Reads the fundamentals \"gross_profit\" and \"total_assets\"")
+                    .reference("Novy-Marx (2013), Journal of Financial Economics 108(1)")
                     .delivered("B12"),
 
                 // ---- Cross-section ----

@@ -149,6 +149,10 @@ namespace quantBacktest::script
             {
                 return span(node.argument("lookback"));
             }
+            if (op == "market_equity")
+            {
+                return span(node.argument("lag"));
+            }
             if (op == "volatility" || op == "ewma_volatility" || op == "beta" || op == "residual_volatility" || op == "realized" || op == "ewma" ||
                 op == "equal_weight" || op == "minimum_variance" || op == "maximum_sharpe" || op == "risk_parity" || op == "long_short" ||
                 op == "rank_weights" || op == "proportional")
