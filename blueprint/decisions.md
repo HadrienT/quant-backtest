@@ -316,7 +316,7 @@ carries it is merged.*
 
 ## ADR-012 — A strategy is a script that the engine parses, checks and runs
 
-**Status.** Proposed (B11).
+**Status.** Accepted (B11, issue #33).
 
 **Decision.** A strategy described in natural language becomes a **script** in a small declarative
 language defined here. The engine parses it into a typed tree, checks it, refuses it with located
@@ -347,6 +347,27 @@ plain-language description generated from the tree, so that the user can check w
 
 **Cost accepted.** A parser, a type checker and an interpreter to write and maintain. Each new
 operator needs a "no future" test of its own.
+
+**As delivered.**
+- **The LLM stays outside the deterministic boundary.** Whatever writes the script, a person or an
+  assistant, the engine only sees the text. The script is stored and never regenerated; its
+  identity is the **fingerprint**, the SHA-256 of the canonical form (JSON with sorted keys,
+  commutative operands sorted, defaults written out) without the title. Two scripts that say the
+  same thing in another layout or order have the same fingerprint.
+- **Two guards for an assistant.** `strategy_grammar()` exports the EBNF and every operator with its
+  parameters, read from the registry the type checker uses, so the grammar given to an assistant
+  cannot drift from the one that checks. `strategy_corpus()` is an evaluation set of sentences with
+  the fingerprint their translation must have; an assistant is measured on it before it is trusted.
+- **Operators of later work packages parse but are refused** (`runs_in` of the registry), with the
+  issue that will run them: the language is complete for B12, B13 and B16, the engine runs only
+  what it can.
+- **The interpreter lowers a script to the built-in allocation**, with one new hook, an
+  `AssetSelection` evaluated at each rebalancing. A script whose method is a built-in one gives the
+  same run bit for bit; the decision at a date goes through the same path as B9.
+- **Contract.** §5 of `docs/contract.md` gains `validate_strategy`, `describe_strategy`,
+  `strategy_grammar`, `strategy_corpus`, `run_strategy` and `decide_strategy`. The data beyond
+  prices (named universes, factors, groups, fundamentals with their filing date) are simple arrays
+  and dictionaries (principle 7); a fundamental is read only from its filing date on.
 
 ---
 
