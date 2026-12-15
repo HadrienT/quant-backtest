@@ -77,6 +77,9 @@ add_library(quantBacktest
   src/report/strategy_report.cpp
   src/script/lexer.cpp
   src/script/parser.cpp
+  src/script/operators.cpp
+  src/script/checker.cpp
+  src/script/canonical.cpp
 )
 
 set_target_properties(quantBacktest PROPERTIES

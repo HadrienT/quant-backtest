@@ -5,7 +5,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace quantBacktest
 {
@@ -21,6 +23,10 @@ namespace quantBacktest
 
     /// "YYYY-MM-DD", for messages.
     std::string format_date(Date date);
+
+    /// The date written "YYYY-MM-DD", or nothing when it is not a date of the
+    /// calendar.
+    std::optional<Date> parse_date(std::string_view text);
 
     /// A missing value is a NaN: "no quote that day". It is never replaced by
     /// an interpolation.

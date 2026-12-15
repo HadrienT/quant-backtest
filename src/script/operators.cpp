@@ -1,0 +1,444 @@
+#include "quantBacktest/script/operators.hpp"
+
+#include <algorithm>
+
+namespace quantBacktest::script
+{
+
+    const char *context_name(Context context) noexcept
+    {
+        switch (context)
+        {
+            case Context::Expression:
+                return "expression";
+            case Context::Portfolio:
+                return "portfolio";
+            case Context::Overlay:
+                return "overlay";
+            case Context::Cost:
+                return "cost";
+            case Context::Estimator:
+                return "estimator";
+            case Context::Calendar:
+                return "calendar";
+            case Context::Drift:
+                return "drift";
+            case Context::Schedule:
+                return "schedule";
+        }
+        return "";
+    }
+
+    const Parameter *OperatorSpec::parameter(std::string_view wanted) const
+    {
+        for (const Parameter &p : parameters)
+        {
+            if (p.name == wanted)
+            {
+                return &p;
+            }
+        }
+        return nullptr;
+    }
+
+    namespace
+    {
+
+        constexpr double kInf = std::numeric_limits<double>::infinity();
+
+        // A parameter, built by chained calls.
+        struct P
+        {
+            Parameter p;
+
+            P(std::string name, TypeSet accepts, std::string description)
+            {
+                p.name = std::move(name);
+                p.accepts = accepts;
+                p.description = std::move(description);
+            }
+            P(std::string name, Type accepts, std::string description)
+                : P(std::move(name), static_cast<TypeSet>(accepts), std::move(description)) {}
+
+            P &&otherwise(std::string value) &&
+            {
+                p.default_value = std::move(value);
+                return std::move(*this);
+            }
+            P &&choices(std::vector<std::string> values) &&
+            {
+                p.accepts |= static_cast<TypeSet>(Type::Keyword);
+                p.choices = std::move(values);
+                return std::move(*this);
+            }
+            P &&above(double low) &&
+            {
+                p.low = low;
+                p.low_open = true;
+                return std::move(*this);
+            }
+            P &&atLeast(double low) &&
+            {
+                p.low = low;
+                return std::move(*this);
+            }
+            P &&below(double high) &&
+            {
+                p.high = high;
+                p.high_open = true;
+                return std::move(*this);
+            }
+            P &&atMost(double high) &&
+            {
+                p.high = high;
+                return std::move(*this);
+            }
+            P &&whole() &&
+            {
+                p.integer = true;
+                return std::move(*this);
+            }
+            operator Parameter() && { return std::move(p); }
+        };
+
+        struct O
+        {
+            OperatorSpec o;
+
+            O(std::string name, Context context, std::string family, Type result, std::string summary)
+            {
+                o.name = std::move(name);
+                o.context = context;
+                o.family = std::move(family);
+                o.result = result;
+                o.summary = std::move(summary);
+            }
+            O &&with(std::vector<Parameter> parameters) &&
+            {
+                o.parameters = std::move(parameters);
+                return std::move(*this);
+            }
+            O &&reference(std::string text) &&
+            {
+                o.reference = std::move(text);
+                return std::move(*this);
+            }
+            O &&later(std::string package, std::string issue) &&
+            {
+                o.runs_in = std::move(package);
+                o.issue = std::move(issue);
+                return std::move(*this);
+            }
+            O &&followsX() &&
+            {
+                o.result_follows_x = true;
+                return std::move(*this);
+            }
+            operator OperatorSpec() && { return std::move(o); }
+        };
+
+        std::vector<Parameter> params(std::initializer_list<P> list)
+        {
+            std::vector<Parameter> out;
+            for (const P &p : list)
+            {
+                out.push_back(p.p);
+            }
+            return out;
+        }
+
+        // Parameters shared by several operators.
+        P within()
+        {
+            return std::move(P("within", Type::Group, "the groups inside which the cross-section is taken: universe, or a table of 'groups'").otherwise("universe"));
+        }
+
+        P where()
+        {
+            return std::move(P("where", Type::Mask, "the assets that may be held, besides the universe; none for all").otherwise("none").choices({"none"}));
+        }
+
+        P window(const char *otherwise, const char *description)
+        {
+            return std::move(P("window", Type::Days, description).otherwise(otherwise).atLeast(1).whole());
+        }
+
+        P estimation()
+        {
+            return window("252d", "the daily returns the estimates use, ending on the decision day; an asset must be quoted on every one of them to be held");
+        }
+
+        P covariance()
+        {
+            return std::move(P("covariance", 0, "the covariance estimator").choices({"ledoit_wolf", "sample"}).otherwise("ledoit_wolf"));
+        }
+
+        P expanding()
+        {
+            return std::move(P("expanding", 0, "true: the window grows from the first day of the data, its length being the history required first").choices({"false", "true"}).otherwise("false"));
+        }
+
+        P bound(const char *name, const char *otherwise, const char *description)
+        {
+            return std::move(P(name, Type::Fraction, description).otherwise(otherwise).atLeast(-1.0).atMost(2.0));
+        }
+
+        P estimator()
+        {
+            return std::move(P("estimator", Type::Estimator, "how the ex-ante volatility is estimated").otherwise("realized(63d)"));
+        }
+
+        P band(const char *otherwise, const char *description)
+        {
+            return std::move(P("band", Type::Fraction, description).otherwise(otherwise).atLeast(0.0));
+        }
+
+        P capAction()
+        {
+            return std::move(P("action", 0, "where the weight taken away goes: to the other assets in proportion, or to cash").choices({"redistribute", "to_cash"}).otherwise("redistribute"));
+        }
+
+        P duration(const char *name, const char *description)
+        {
+            return std::move(P(name, Type::Days | Type::Months, description).above(0.0).whole());
+        }
+
+        std::vector<OperatorSpec> build()
+        {
+            const TypeSet scalar = Type::Number | Type::Fraction;
+            std::vector<OperatorSpec> all{
+                // ---- Data ----
+                O("price", Context::Expression, "data", Type::Cross, "the close of the day, as quoted (not adjusted)"),
+                O("total_return", Context::Expression, "data", Type::Cross, "the total return of the day: close to close, with the dividend detached and the split"),
+                O("volume", Context::Expression, "data", Type::Cross, "the number of shares traded on the day"),
+                O("dollar_volume", Context::Expression, "data", Type::Cross, "the amount traded on the day: close times volume"),
+                O("fundamental", Context::Expression, "data", Type::Cross, "an accounting figure, as of the latest filing made on or before the decision date")
+                    .with(params({P("name", Type::String, "the name of the figure in the 'fundamentals' tables"),
+                                  P("as_of", 0, "the date a figure becomes known: its filing date").choices({"filed"}).otherwise("filed")})),
+                O("factor", Context::Expression, "data", Type::Series, "the daily return of a factor, from the 'factors' tables")
+                    .with(params({P("name", Type::String, "the name of the factor")})),
+                O("membership", Context::Expression, "data", Type::Mask, "membership of a universe of the 'universes' tables on the day")
+                    .with(params({P("name", Type::String, "the name of the universe")})),
+
+                // ---- Time series ----
+                O("return", Context::Expression, "time series", Type::Cross, "the total return over the window that ends on the day")
+                    .with(params({duration("window", "how far back the return starts")})),
+                O("momentum", Context::Expression, "time series", Type::Cross, "the total return from `lookback` ago to `skip` ago")
+                    .with(params({std::move(duration("lookback", "when the return starts").otherwise("12m")),
+                                  std::move(P("skip", Type::Days | Type::Months, "when the return ends: the most recent period is skipped").otherwise("1m").atLeast(0.0).whole())}))
+                    .reference("Jegadeesh and Titman (1993), Journal of Finance 48(1)"),
+                O("volatility", Context::Expression, "time series", Type::Cross, "the annualised standard deviation of the daily total returns over the window")
+                    .with(params({std::move(P("window", Type::Days, "the daily returns used").otherwise("63d").atLeast(2).whole())})),
+                O("ewma_volatility", Context::Expression, "time series", Type::Cross,
+                  "the annualised exponentially weighted volatility of the daily total returns, zero mean, weights normalised over the window")
+                    .with(params({std::move(P("halflife", Type::Days, "the half-life of the weights").above(0.0).whole()),
+                                  std::move(P("window", Type::Days, "the daily returns used").otherwise("126d").atLeast(2).whole())}))
+                    .reference("J.P. Morgan and Reuters, RiskMetrics Technical Document (1996)"),
+                O("beta", Context::Expression, "time series", Type::Cross,
+                  "the slope of the daily excess total returns of the asset on the series, by least squares over the window")
+                    .with(params({P("to", Type::Series, "the daily returns regressed on, such as factor(\"mkt_rf\")"),
+                                  std::move(P("window", Type::Days, "the daily returns used").otherwise("252d").atLeast(3).whole())})),
+                O("residual_volatility", Context::Expression, "time series", Type::Cross,
+                  "the annualised standard deviation of the residuals of the daily excess total returns regressed on the factors")
+                    .with(params({P("factors", Type::StringList, "the names of the factors, such as [\"mkt_rf\", \"smb\", \"hml\"]"),
+                                  std::move(P("window", Type::Days, "the daily returns used").otherwise("252d").atLeast(3).whole())}))
+                    .reference("Ang, Hodrick, Xing and Zhang (2006), Journal of Finance 61(1)"),
+                O("moving_average", Context::Expression, "time series", Type::Cross, "the mean of the values of `x` over the window that ends on the day")
+                    .with(params({P("x", Type::Cross | Type::Series, "what is averaged"), duration("window", "the days averaged")}))
+                    .followsX(),
+                O("lag", Context::Expression, "time series", Type::Cross, "the value of `x` that long before the day")
+                    .with(params({P("x", Type::Cross | Type::Series | Type::Mask, "what is read in the past"), duration("by", "how far back")}))
+                    .followsX(),
+
+                // ---- Cross-section ----
+                O("rank", Context::Expression, "cross-section", Type::Cross, "the rank of each asset, from 0 (lowest) to 1 (highest), ties at their mean rank")
+                    .with(params({P("x", Type::Cross, "what is ranked"), within()})),
+                O("zscore", Context::Expression, "cross-section", Type::Cross, "minus the mean, over the standard deviation, of the cross-section")
+                    .with(params({P("x", Type::Cross, "what is standardised"), within()})),
+                O("winsorize", Context::Expression, "cross-section", Type::Cross, "the values beyond the p and 1 - p quantiles of the cross-section, brought back to them")
+                    .with(params({P("x", Type::Cross, "what is winsorised"), std::move(P("p", Type::Fraction, "the share cut on each side").otherwise("1%").above(0.0).below(0.5)), within()})),
+                O("demean", Context::Expression, "cross-section", Type::Cross, "minus the mean of the cross-section")
+                    .with(params({P("x", Type::Cross, "what is demeaned"), within()})),
+                O("neutralize", Context::Expression, "cross-section", Type::Cross,
+                  "the residual of `x` regressed, across the assets, on `by`: a group (minus the group mean) or a cross-section (with a constant)")
+                    .with(params({P("x", Type::Cross, "what is neutralised"), P("by", Type::Group | Type::Cross, "a group, or a cross-section such as beta")})),
+
+                // ---- Selection ----
+                O("top", Context::Expression, "selection", Type::Mask, "the assets with the highest values: a share of those defined (10%) or a number of them (50)")
+                    .with(params({P("x", Type::Cross, "the score"), std::move(P("size", scalar, "a fraction or a number of assets").above(0.0)), within()})),
+                O("bottom", Context::Expression, "selection", Type::Mask, "the assets with the lowest values: a share of those defined (10%) or a number of them (50)")
+                    .with(params({P("x", Type::Cross, "the score"), std::move(P("size", scalar, "a fraction or a number of assets").above(0.0)), within()})),
+                O("quantile", Context::Expression, "selection", Type::Mask, "the assets in the k-th of `of` quantiles of `x`, the first holding the lowest values")
+                    .with(params({P("x", Type::Cross, "the score"), std::move(P("k", Type::Number, "which quantile, from 1").atLeast(1).whole()),
+                                  std::move(P("of", Type::Number, "how many quantiles").atLeast(2).whole()), within()})),
+                O("where", Context::Expression, "selection", Type::Cross, "`x` where the mask holds, undefined elsewhere")
+                    .with(params({P("x", Type::Cross, "the values kept"), P("mask", Type::Mask, "where they are kept")})),
+                O("min_price", Context::Expression, "selection", Type::Mask, "the assets whose close is at least the minimum")
+                    .with(params({std::move(P("minimum", Type::Number, "the lowest close").atLeast(0.0))})),
+                O("min_dollar_volume", Context::Expression, "selection", Type::Mask, "the assets whose mean daily amount traded over the window is at least the minimum")
+                    .with(params({std::move(P("minimum", Type::Number, "the lowest mean amount, in currency").atLeast(0.0)), window("21d", "the days averaged")})),
+
+                // ---- Portfolios ----
+                O("equal_weight", Context::Portfolio, "portfolio", Type::Portfolio, "the same weight in every asset that can be held")
+                    .with(params({where(), estimation()})),
+                O("minimum_variance", Context::Portfolio, "portfolio", Type::Portfolio, "the portfolio of least variance within the bounds")
+                    .with(params({where(), estimation(), covariance(), expanding(), bound("min_weight", "0%", "the lowest weight of an asset; below zero, a short position"),
+                                  bound("max_weight", "100%", "the highest weight of an asset")})),
+                O("maximum_sharpe", Context::Portfolio, "portfolio", Type::Portfolio,
+                  "the portfolio of highest Sharpe ratio within the bounds, expected excess returns equal to their mean over the window")
+                    .with(params({where(), estimation(), covariance(), expanding(), bound("min_weight", "0%", "the lowest weight of an asset; below zero, a short position"),
+                                  bound("max_weight", "100%", "the highest weight of an asset")})),
+                O("risk_parity", Context::Portfolio, "portfolio", Type::Portfolio, "the long portfolio whose assets contribute equally to its variance")
+                    .with(params({where(), estimation(), covariance(), expanding()}))
+                    .reference("Maillard, Roncalli and Teiletche (2010), Journal of Portfolio Management 36(4)"),
+                O("long_short", Context::Portfolio, "portfolio", Type::Portfolio,
+                  "a long leg and a short leg chosen on the score; in B11, the long leg only, in equal weights")
+                    .with(params({P("score", Type::Cross, "the score the legs are chosen on"), P("long", Type::Selection, "the long leg, such as top 10%"),
+                                  std::move(P("short", Type::Selection, "the short leg, such as bottom 10%, or none").choices({"none"}).otherwise("none")),
+                                  std::move(P("weights", 0, "how the assets of a leg are weighted").choices({"equal", "rank", "proportional"}).otherwise("equal")),
+                                  where(), estimation()}))
+                    .reference("Jegadeesh and Titman (1993), Journal of Finance 48(1)"),
+                O("rank_weights", Context::Portfolio, "portfolio", Type::Portfolio, "weights proportional to the demeaned rank of the score, long and short")
+                    .with(params({P("score", Type::Cross, "the score"), where(), estimation()}))
+                    .reference("Frazzini and Pedersen (2014), Journal of Financial Economics 111(1)")
+                    .later("B13", "#35"),
+                O("proportional", Context::Portfolio, "portfolio", Type::Portfolio, "weights proportional to the score")
+                    .with(params({P("score", Type::Cross, "the score"), where(), estimation()}))
+                    .later("B13", "#35"),
+
+                // ---- Overlays ----
+                O("target_volatility", Context::Overlay, "overlay", Type::Overlay,
+                  "scales the portfolio so that its ex-ante volatility is the target, within a gross limit; rebalances when it leaves the band")
+                    .with(params({std::move(P("target", Type::Fraction, "the annualised volatility aimed at").above(0.0)), estimator(),
+                                  std::move(band("10%", "the relative distance from the target that triggers a rebalancing").below(1.0)),
+                                  std::move(P("max_gross", Type::Fraction, "the largest sum of absolute weights; above 100 %, the run borrows").otherwise("100%").above(0.0))}))
+                    .reference("Harvey et al. (2018), Journal of Portfolio Management 45(1); Moreira and Muir (2017), Journal of Finance 72(4)"),
+                O("volatility_cap", Context::Overlay, "overlay", Type::Overlay, "scales down the weight of an asset whose ex-ante volatility is above the maximum")
+                    .with(params({std::move(P("maximum", Type::Fraction, "the annualised volatility above which a weight is scaled").above(0.0)),
+                                  band("10%", "how far above the maximum, and how much higher than when it was sized, a volatility must go to trigger"), capAction(), estimator()}))
+                    .reference("Moskowitz, Ooi and Pedersen (2012), Journal of Financial Economics 104(2), section 4.1"),
+                O("risk_contribution_cap", Context::Overlay, "overlay", Type::Overlay, "caps the share of the portfolio variance carried by one asset")
+                    .with(params({std::move(P("maximum", Type::Fraction, "the largest share of the variance").above(0.0).atMost(1.0)),
+                                  band("10%", "how far above the maximum a share must go to trigger"), capAction(), estimator()}))
+                    .reference("Maillard, Roncalli and Teiletche (2010), Journal of Portfolio Management 36(4), section 2"),
+                O("max_weight", Context::Overlay, "overlay", Type::Overlay, "the highest weight of an asset, held inside the construction")
+                    .with(params({std::move(P("maximum", Type::Fraction, "the highest weight").above(0.0).atMost(2.0))})),
+                O("neutral", Context::Overlay, "overlay", Type::Overlay, "a portfolio with no net exposure to the market, to its beta, or to each sector")
+                    .with(params({P("to", 0, "what the portfolio is neutral to").choices({"dollar", "beta", "sector"})}))
+                    .later("B13", "#35"),
+                O("max_gross", Context::Overlay, "overlay", Type::Overlay, "the largest sum of absolute weights")
+                    .with(params({std::move(P("maximum", Type::Fraction, "the largest gross exposure").above(0.0))}))
+                    .later("B13", "#35"),
+                O("buy_hold_band", Context::Overlay, "overlay", Type::Overlay,
+                  "buys an asset when it enters the buy band and sells it only when it leaves the hold band, which cuts turnover")
+                    .with(params({std::move(P("buy", Type::Fraction, "the share of the ranking an asset must enter to be bought").above(0.0).atMost(1.0)),
+                                  std::move(P("hold", Type::Fraction, "the share of the ranking an asset must leave to be sold").above(0.0).atMost(1.0))}))
+                    .reference("Novy-Marx and Velikov (2016), Review of Financial Studies 29(1)")
+                    .later("B16", "#38"),
+
+                // ---- Estimators ----
+                O("realized", Context::Estimator, "estimator", Type::Estimator, "the sample covariance of the daily total returns over the window")
+                    .with(params({std::move(P("window", Type::Days, "the daily returns used").otherwise("63d").atLeast(2).whole())})),
+                O("ewma", Context::Estimator, "estimator", Type::Estimator, "the exponentially weighted covariance of the daily total returns, zero mean")
+                    .with(params({std::move(P("decay", Type::Number, "the weight of a day relative to the next").otherwise("0.94").above(0.0).below(1.0)),
+                                  std::move(P("window", Type::Days, "the daily returns used").otherwise("126d").atLeast(2).whole())}))
+                    .reference("J.P. Morgan and Reuters, RiskMetrics Technical Document (1996)"),
+
+                // ---- Costs ----
+                O("proportional", Context::Cost, "costs", Type::Cost, "a share of the amount traded")
+                    .with(params({std::move(P("rate", Type::Fraction, "the cost per unit traded").atLeast(0.0).below(1.0))})),
+                O("spread", Context::Cost, "costs", Type::Cost, "half the bid-ask spread estimated from daily prices")
+                    .with(params({std::move(P("estimator", 0, "the spread estimator").choices({"corwin_schultz", "abdi_ranaldo"})), window("21d", "the days of the estimate, before the execution"),
+                                  std::move(P("min_pairs", Type::Number, "the fewest valid pairs of days for an estimate").otherwise("10").atLeast(1).whole())}))
+                    .reference("Corwin and Schultz (2012), Journal of Finance 67(2); Abdi and Ranaldo (2017), Review of Financial Studies 30(12)"),
+                O("impact", Context::Cost, "costs", Type::Cost, "a square-root market impact: coefficient times volatility times the square root of the share of the daily volume traded")
+                    .with(params({std::move(P("model", 0, "the impact law").choices({"sqrt"}).otherwise("sqrt")), std::move(P("coefficient", Type::Number, "the coefficient of the law").atLeast(0.0)),
+                                  window("21d", "the days over which volatility and volume are estimated")}))
+                    .reference("Almgren et al. (2005), Risk 18(7); Toth et al. (2011), Physical Review X 1(2)"),
+
+                // ---- Schedule ----
+                O("every", Context::Calendar, "schedule", Type::Calendar, "every n trading days of the data")
+                    .with(params({std::move(P("days", Type::Days, "the number of trading days").atLeast(1).whole())})),
+                O("drift", Context::Drift, "schedule", Type::Drift, "rebalances when a weight leaves its tolerance band around its target")
+                    .with(params({std::move(P("absolute", Type::Fraction, "the band in weight, such as 5%").choices({"none"}).otherwise("none").above(0.0)),
+                                  std::move(P("relative", Type::Fraction, "the band as a share of the target, such as 25%").choices({"none"}).otherwise("none").above(0.0)),
+                                  std::move(P("action", 0, "what a breach does").choices({"to_target", "to_band_edge", "reestimate"}).otherwise("to_target"))}))
+                    .reference("Whalley and Wilmott (1997), Mathematical Finance 7(3), section 3.3"),
+                O("schedule", Context::Schedule, "schedule", Type::Schedule, "when the portfolio is rebalanced and how the decisions are executed")
+                    .with(params({std::move(P("rebalance", Type::Calendar, "the calendar: weekly, monthly, quarterly, every(21d), or none (triggers only)")
+                                                .choices({"weekly", "monthly", "quarterly", "none"})),
+                                  std::move(P("anchor", Type::String, "the first rebalancing date of every(...), as \"YYYY-MM-DD\"").choices({"none"}).otherwise("none")),
+                                  std::move(P("execute", 0, "when a decision taken after the close is executed").choices({"next_close", "next_open", "same_close"}).otherwise("next_close")),
+                                  std::move(P("lag", Type::Days, "days added to the execution, to check that the strategy does not depend on its instant").otherwise("0d").atLeast(0).whole()),
+                                  std::move(P("cooldown", Type::Days, "days after a rebalancing during which no trigger fires").otherwise("0d").atLeast(0).whole()),
+                                  std::move(P("min_trade", Type::Fraction, "the smallest change of weight that is traded").otherwise("0%").atLeast(0.0).below(1.0)),
+                                  std::move(P("drift", Type::Drift, "a tolerance band, such as drift(absolute=5%)").choices({"none"}).otherwise("none"))})),
+            };
+            return all;
+        }
+
+        std::size_t distance(std::string_view a, std::string_view b)
+        {
+            std::vector<std::size_t> row(b.size() + 1);
+            for (std::size_t j = 0; j <= b.size(); ++j)
+            {
+                row[j] = j;
+            }
+            for (std::size_t i = 1; i <= a.size(); ++i)
+            {
+                std::size_t diagonal = row[0];
+                row[0] = i;
+                for (std::size_t j = 1; j <= b.size(); ++j)
+                {
+                    const std::size_t up = row[j];
+                    row[j] = std::min({row[j] + 1, row[j - 1] + 1, diagonal + (a[i - 1] == b[j - 1] ? 0 : 1)});
+                    diagonal = up;
+                }
+            }
+            return row[b.size()];
+        }
+
+    } // namespace
+
+    const std::vector<OperatorSpec> &operators()
+    {
+        static const std::vector<OperatorSpec> all = build();
+        return all;
+    }
+
+    const OperatorSpec *find_operator(std::string_view name, Context context)
+    {
+        for (const OperatorSpec &o : operators())
+        {
+            if (o.name == name && o.context == context)
+            {
+                return &o;
+            }
+        }
+        return nullptr;
+    }
+
+    std::vector<std::string> closest(std::string_view name, const std::vector<std::string> &candidates)
+    {
+        std::vector<std::pair<std::size_t, std::string>> scored;
+        for (const std::string &c : candidates)
+        {
+            const std::size_t d = distance(name, c);
+            if (d <= 2 && d < std::max<std::size_t>(c.size(), 2))
+            {
+                scored.emplace_back(d, c);
+            }
+        }
+        std::sort(scored.begin(), scored.end());
+        std::vector<std::string> out;
+        for (const auto &[d, c] : scored)
+        {
+            if (out.size() < 3 && std::find(out.begin(), out.end(), c) == out.end())
+            {
+                out.push_back(c);
+            }
+        }
+        return out;
+    }
+
+} // namespace quantBacktest::script

@@ -237,7 +237,7 @@ namespace quantBacktest::testing
             "signal vol = volatility(window=63d)\n"
             "signal liquid = min_price(5) and min_dollar_volume(1000000, window=21d)\n"
             "score s = -zscore(winsorize(vol, p=1%), within=universe)\n"
-            "portfolio equal_weight(where=liquid and bottom(vol, 20%), window=63d)\n"
+            "portfolio long_short(s, long=top 20%, where=liquid, window=63d)\n"
             "costs spread(corwin_schultz, window=21d, min_pairs=10)\n",
         };
         return scripts;
