@@ -293,7 +293,9 @@ namespace quantBacktest
     void scale_to_realized(std::span<Real> weights, Real volatility, const RealizedScaling &scaling, std::vector<RebalanceReason> *reasons);
 
     /// Scales the weights so that the portfolio volatility is the target,
-    /// within the gross limit; appends a reason when the scale is not one.
+    /// within the gross limit. Appends a reason each time the volatility is
+    /// measured (above zero), with that volatility: whether the scale is one
+    /// is not a cause.
     void scale_to_volatility(std::span<Real> weights, std::span<const Real> covariance, const VolatilityTarget &target, Real periods_per_year,
                              std::vector<RebalanceReason> *reasons);
 
