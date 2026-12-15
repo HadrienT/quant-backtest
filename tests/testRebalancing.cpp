@@ -543,6 +543,31 @@ namespace quantBacktest
 
     // ---- Volatility target ----
 
+    TEST(RebalanceVolatilityTarget, SaysSoWhenTheGrossLimitBinds)
+    {
+        // A target no portfolio reaches: the gross limit binds at every
+        // rebalancing. Four equal weights sum to one exactly, so the scale is
+        // exactly one (with seven it is one ulp away: the reason used to
+        // depend on that). The record says the rule sized the
+        // portfolio each time, with the volatility it measured.
+        const testing::SyntheticMarket m = testing::makeMarket(400, 4, 61);
+        RebalancePolicy policy = every_n_days(21);
+        policy.volatility = window(60);
+        policy.volatility_target = VolatilityTarget{5.0, 0.2, 1.0};
+        AllocationStrategy strategy(equalWeight(policy));
+        run_backtest(m.data(), strategy, backtest());
+        ASSERT_GT(strategy.history().size(), 5u);
+        for (const AllocationRecord &r : strategy.history())
+        {
+            ASSERT_FALSE(r.reasons.empty());
+            EXPECT_EQ(r.reasons.back().cause, RebalanceCause::PortfolioVolatility);
+            EXPECT_GT(r.reasons.back().observed, 0.0);
+            EXPECT_LT(r.reasons.back().observed, 5.0);
+            EXPECT_EQ(r.reasons.back().limit, 5.0);
+            EXPECT_NEAR(total(r.weights), 1.0, 1e-12);
+        }
+    }
+
     TEST(RebalanceVolatilityTarget, TargetsTheVolatilityWithinTheGrossLimit)
     {
         const testing::SyntheticMarket m = testing::makeMarket(400, 5, 61);
@@ -577,6 +602,11 @@ namespace quantBacktest
             EXPECT_LE(gross, 1.0 + 1e-12);
             EXPECT_TRUE(std::abs(sigma - 0.08) < 1e-9 || (sigma < 0.08 && std::abs(gross - 1.0) < 1e-12)) << sigma;
             triggered += r.reasons.front().cause == RebalanceCause::PortfolioVolatility;
+            // Every target sized by the rule says so, with the volatility it
+            // measured before scaling, the gross limit binding or not.
+            ASSERT_FALSE(r.reasons.empty());
+            EXPECT_EQ(r.reasons.back().cause, RebalanceCause::PortfolioVolatility);
+            EXPECT_EQ(r.reasons.back().limit, 0.08);
         }
         EXPECT_GT(triggered, 0u);
         // Between rebalancings, with nothing pending, the volatility held

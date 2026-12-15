@@ -557,11 +557,11 @@ namespace quantBacktest
         {
             gross += std::abs(w);
         }
+        // The reason is appended whenever the volatility is measured: when the
+        // gross limit binds, the scale is one or one ulp away from it
+        // depending on the order of a sum, which must not decide what the
+        // record says.
         const Real scale = std::min(target.target / volatility, target.max_gross / gross);
-        if (scale == 1.0)
-        {
-            return;
-        }
         for (Real &w : weights)
         {
             w *= scale;
