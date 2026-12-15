@@ -151,6 +151,33 @@ namespace quantBacktest
         Real max_gross = 1.0;
     };
 
+    /// Scales each full target by the **realized** volatility of the
+    /// portfolio itself (B12), where `VolatilityTarget` uses the ex-ante one
+    /// of the weights of the day. The portfolio is the factor of the papers:
+    /// its unscaled weights, set at each full target and drifting with the
+    /// returns until the next one, without costs, whose daily return is
+    /// measured on the last `window` days. The exposure is
+    /// (target / volatility)^power, within `max_gross`:
+    ///
+    /// - power 2, the variance taken around its mean: Moreira and Muir,
+    ///   "Volatility-Managed Portfolios", Journal of Finance 72(4), 2017,
+    ///   whose constant c is chosen on the whole sample; here c is target²,
+    ///   so that the exposure is one when the volatility is the target;
+    /// - power 1, around zero: Barroso and Santa-Clara, "Momentum Has Its
+    ///   Moments", Journal of Financial Economics 116(1), 2015 (126 days and
+    ///   12 % a year in the paper).
+    ///
+    /// Nothing is held until the unscaled portfolio has `window` returns: the
+    /// first target sets it, the first one after `window` days is traded.
+    struct RealizedScaling
+    {
+        Real target = std::numeric_limits<Real>::quiet_NaN();
+        Index window = 0;
+        int power = 1;
+        bool demean = false;
+        Real max_gross = std::numeric_limits<Real>::quiet_NaN();
+    };
+
     /// When and how a portfolio is rebalanced (ADR-018). The calendar always
     /// fires; the triggers are checked after the close of every other day,
     /// on what was known that day, unless the last rebalancing is less than
@@ -173,6 +200,8 @@ namespace quantBacktest
         std::optional<VolatilityCap> volatility_cap;
         std::optional<RiskContributionCap> risk_contribution_cap;
         std::optional<VolatilityTarget> volatility_target;
+        /// Not with a volatility target: both set the exposure.
+        std::optional<RealizedScaling> realized_scaling;
         /// Required by the three risk rules above.
         std::optional<VolatilityModel> volatility;
         Index cooldown = 0;
@@ -251,6 +280,17 @@ namespace quantBacktest
     /// convergence.
     void cap_risk_contributions(std::span<Real> weights, std::span<const Real> covariance, Real maximum, CapAction action, Real upper,
                                 std::span<const std::uint8_t> receives, std::span<const Index> assets, std::vector<RebalanceReason> *reasons);
+
+    /// The annualised volatility of daily returns: the square root of
+    /// `periods_per_year` times the mean of their squared deviations, from
+    /// their mean or from zero.
+    Real realized_volatility(std::span<const Real> returns, bool demean, Real periods_per_year);
+
+    /// Scales the weights by (target / volatility)^power, the sum of their
+    /// absolute values staying at or below the gross limit (a volatility of
+    /// zero scales to that limit). Appends a reason each time, with the
+    /// volatility measured: whether the scale is one is not a cause.
+    void scale_to_realized(std::span<Real> weights, Real volatility, const RealizedScaling &scaling, std::vector<RebalanceReason> *reasons);
 
     /// Scales the weights so that the portfolio volatility is the target,
     /// within the gross limit; appends a reason when the scale is not one.

@@ -436,6 +436,20 @@ namespace quantBacktest::script
                            " a year, and rebalance when it moves further than " + w(o, "band") + " of the target from it; the sum of the absolute weights stays at or below " +
                            w(o, "max_gross") + ".";
                 }
+                if (o.text == "volatility_managed")
+                {
+                    return "Scale each target by the square of " + w(o, "target") +
+                           " over the realized volatility of the portfolio's own unscaled daily returns, around their mean, over the last " + w(o, "window") +
+                           " (Moreira and Muir 2017); the sum of the absolute weights stays at or below " + w(o, "max_gross") +
+                           ". Nothing is held before the unscaled portfolio has that many returns.";
+                }
+                if (o.text == "risk_managed")
+                {
+                    return "Scale each target by " + w(o, "target") + " a year over the realized volatility of the portfolio's own unscaled daily returns, "
+                                                                      "around zero, over the last " +
+                           w(o, "window") + " (Barroso and Santa-Clara 2015); the sum of the absolute weights stays at or below " + w(o, "max_gross") +
+                           ". Nothing is held before the unscaled portfolio has that many returns.";
+                }
                 if (o.text == "volatility_cap")
                 {
                     return "Scale down the weight of an asset whose volatility, estimated by " + estimator(o.argument("estimator")) + ", is above " + w(o, "maximum") +

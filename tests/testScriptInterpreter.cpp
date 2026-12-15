@@ -465,6 +465,34 @@ namespace quantBacktest::script
         }
     }
 
+    TEST(ScriptInterpreter, TheRealizedScalingsRunTheEngineRuleBitForBit)
+    {
+        // volatility_managed and risk_managed are the scaling by the realized
+        // volatility of the engine (B12), and their warm-up holds the window.
+        const testing::SyntheticMarket market = testing::makeMarket(400, 6, 13);
+        const MarketData data = market.data();
+        const ProportionalCost cost(0.0005);
+        for (const auto &[overlay, power] : {std::pair{"volatility_managed(10%, 21d, max_gross=100%)", 2}, std::pair{"risk_managed(12%, 126d, 100%)", 1}})
+        {
+            const std::string text = std::string("strategy \"t\"\nuniverse all\nschedule rebalance monthly\nportfolio minimum_variance(window=60d)\noverlay ") +
+                                     overlay + "\n";
+            const Program program = compiled(text);
+            EXPECT_EQ(describe(program.warm_up), power == 2 ? "81 trading days" : "186 trading days");
+            const ScriptPlan plan = script::plan(program, {}, data.assets, data.dates, 252.0);
+            AllocationConfig built;
+            built.method = AllocationMethod::MinimumVariance;
+            built.lookback = 60;
+            built.rebalancing.calendar.rule = CalendarRule::FirstDayOfMonth;
+            built.rebalancing.realized_scaling = RealizedScaling{power == 2 ? 0.1 : 0.12, power == 2 ? Index{21} : Index{126}, power, power == 2, 1.0};
+            const ComparedRuns scripted = run_with_comparisons(data, plan.allocation, backtest(&cost));
+            const ComparedRuns reference = run_with_comparisons(data, built, backtest(&cost));
+            EXPECT_TRUE(identical(scripted.strategy.value, reference.strategy.value)) << overlay;
+            ASSERT_FALSE(scripted.allocations.empty()) << overlay;
+            EXPECT_EQ(scripted.allocations.size(), reference.allocations.size()) << overlay;
+            EXPECT_EQ(scripted.allocations.front().reasons.back().cause, RebalanceCause::PortfolioVolatility) << overlay;
+        }
+    }
+
     TEST(ScriptInterpreter, TheLongLegHoldsWhatTheScoreSelects)
     {
         const testing::SyntheticMarket market = testing::makeMarket(300, 10, 3);

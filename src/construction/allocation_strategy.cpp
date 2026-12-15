@@ -64,6 +64,11 @@ namespace quantBacktest
         {
             throw Error("a volatility target with a gross exposure above 100 % borrows: the run must allow borrowing");
         }
+        const std::optional<RealizedScaling> &realized = allocation.rebalancing.realized_scaling;
+        if (realized && realized->max_gross > 1.0 && !backtest.allow_borrowing)
+        {
+            throw Error("a scaling by the realized volatility with a gross exposure above 100 % borrows: the run must allow borrowing");
+        }
     }
 
     namespace
@@ -153,6 +158,7 @@ namespace quantBacktest
                 held_[i] = book.value > 0.0 && !is_missing(book.prices[i]) ? book.exposure(i) / book.value : kNaN;
             }
         }
+        advanceShadow(market);
         if (t < config_.lookback || (config_.selection && !config_.selection->ready(market)))
         {
             return;
@@ -178,6 +184,44 @@ namespace quantBacktest
             return;
         }
         checkTriggers(market, decision);
+    }
+
+    // The return of the unscaled portfolio over day t, from the close before:
+    // each weight times the total return of its asset, the rest at the cash
+    // rate; an asset without both closes adds nothing that day. The weights
+    // then drift with the returns, as those of a portfolio left alone.
+    void AllocationStrategy::advanceShadow(const MarketView &market)
+    {
+        const Index t = market.day();
+        if (shadow_.empty() || t <= shadowDay_)
+        {
+            return;
+        }
+        shadowDay_ = t;
+        Real invested = 0.0;
+        Real r = 0.0;
+        std::vector<Real> growth(shadow_.size(), 1.0);
+        for (Index i = 0; i < shadow_.size(); ++i)
+        {
+            if (shadow_[i] == 0.0)
+            {
+                continue;
+            }
+            invested += shadow_[i];
+            const Real before = market.close(t - 1, i);
+            const Real now = market.close(t, i);
+            if (!is_missing(before) && !is_missing(now))
+            {
+                growth[i] = market.split_ratio(t, i) * (now + market.dividend(t, i)) / before;
+                r += shadow_[i] * (growth[i] - 1.0);
+            }
+        }
+        r += (1.0 - invested) * market.cash_rate(t);
+        shadowReturns_.push_back(r);
+        for (Index i = 0; i < shadow_.size(); ++i)
+        {
+            shadow_[i] *= growth[i] / (1.0 + r);
+        }
     }
 
     std::vector<Real> AllocationStrategy::covarianceOf(const MarketView &market, std::span<const Index> assets) const
@@ -299,6 +343,26 @@ namespace quantBacktest
         {
             const std::vector<Real> covariance = covarianceOf(market, eligible);
             sizeFull(weights, covariance, eligible, reasons);
+        }
+        if (config_.rebalancing.realized_scaling)
+        {
+            // The volatility of the unscaled portfolio over the window that
+            // ends today; then this target, unscaled, becomes that portfolio.
+            const RealizedScaling &scaling = *config_.rebalancing.realized_scaling;
+            const bool measured = shadowReturns_.size() >= scaling.window;
+            const Real volatility =
+                measured ? realized_volatility(std::span<const Real>(shadowReturns_).last(scaling.window), scaling.demean, config_.periods_per_year) : kNaN;
+            shadow_.assign(assets, 0.0);
+            for (Index j = 0; j < n; ++j)
+            {
+                shadow_[eligible[j]] = weights[j];
+            }
+            shadowDay_ = t;
+            if (!measured)
+            {
+                return;
+            }
+            scale_to_realized(weights, volatility, scaling, &reasons);
         }
 
         // Sharpe ratio of the weights targeted, on the window itself.

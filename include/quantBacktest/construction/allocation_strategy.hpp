@@ -140,6 +140,7 @@ namespace quantBacktest
         bool emit(const MarketView &market, Decision &decision, std::vector<Real> weights, bool partial, std::vector<RebalanceReason> reasons, Real sharpe,
                   Real shrinkage, Index eligible);
         std::vector<Real> covarianceOf(const MarketView &market, std::span<const Index> assets) const;
+        void advanceShadow(const MarketView &market);
 
         AllocationConfig config_;
         std::vector<AllocationRecord> history_;
@@ -152,6 +153,12 @@ namespace quantBacktest
         /// Volatility of each asset when its weight was last sized.
         std::vector<Real> sigma_;
         Index last_ = 0;
+        /// For a scaling by the realized volatility: the unscaled portfolio,
+        /// its weights drifting since its last full target, and its daily
+        /// returns since the first one (the last `window` are read).
+        std::vector<Real> shadow_;
+        std::vector<Real> shadowReturns_;
+        Index shadowDay_ = 0;
     };
 
     /// Throws when the allocation needs what the run does not allow: a

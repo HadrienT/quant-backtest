@@ -17,7 +17,7 @@ schedule  rebalance monthly, execute next_close
 signal    mom   = momentum(lookback=12m, skip=1m)       # Jegadeesh & Titman (1993)
 score     s     = rank(mom) within universe
 portfolio long_short(s, long=top 10%, short=none, weights=equal)
-overlay   target_volatility(10%, estimator=realized(126d))  # Barroso & Santa-Clara (2015)
+overlay   target_volatility(10%, estimator=realized(126d))  # Harvey et al. (2018); ex ante
 costs     proportional(5bp), impact(sqrt, coefficient=0.1)
 on_undefined fail
 ```
