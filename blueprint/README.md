@@ -227,12 +227,13 @@ graph TD
 
 How to read it:
 
-- **B9, B10, B11, B13, B14 and B15 are delivered; B12 (parts 1 to 4 merged; part 5 waits for a futures curve in the data) and B16 can go on.**
+- **B9 to B15 are delivered; B16 can go on.** Pairs and residual statistical arbitrage, taken out of
+  B12, wait for an ADR on state in the language.
 - **B11 is the keystone** of the natural-language path. The assistant, the read-back, the
   promotion and the live decision all go through the script.
 - **B12 needs data that partly exists**: prices, `sec_fundamentals` with its `filed` date, and the
   French factors with `UMD`, are already in `data-ingest`. Carry and time-series momentum on futures
-  wait for the settlements.
+  run in the engine; on real data they wait for the settlements.
 - **B18 waits for the option chains to be in Postgres.** The raw history exists on the server
   (OptionsDX, a GitHub mirror, ThetaData from 2023-06), but it has not been ingested.
 

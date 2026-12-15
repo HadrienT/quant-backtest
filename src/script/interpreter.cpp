@@ -860,6 +860,27 @@ namespace quantBacktest::script
                 {
                     return shrunkBeta(n, s);
                 }
+                if (op == "carry")
+                {
+                    // Koijen, Moskowitz, Pedersen and Vrugt (2018), section
+                    // 2.3: the carry (S - F) / F of a one-month future, the
+                    // spot and that future taken on the curve through the two
+                    // nearest contracts, log-linear in the time to expiry.
+                    // With b = ln(F2 / F1) / (T2 - T1), S / F(1 month) =
+                    // exp(-b x 1 month), whatever the day.
+                    constexpr Real kMonth = 365.25 / 12.0;
+                    for (Index i = 0; i < assets_; ++i)
+                    {
+                        const CurvePoint p = market_.curve(s, i);
+                        if (is_missing(p.near) || is_missing(p.next) || !(p.near > 0.0) || !(p.next > 0.0) || p.next_expiry <= p.near_expiry)
+                        {
+                            continue;
+                        }
+                        const auto gap = static_cast<Real>(p.next_expiry - p.near_expiry);
+                        out.values[i] = std::pow(p.near / p.next, kMonth / gap) - 1.0;
+                    }
+                    return out;
+                }
                 if (op == "moving_average")
                 {
                     const std::int64_t first = windowStart(s, n.argument("window"));

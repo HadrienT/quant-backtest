@@ -70,6 +70,17 @@ namespace quantBacktest
         Real maintenance_margin = std::numeric_limits<Real>::quiet_NaN();
     };
 
+    /// The two nearest contracts of a futures product on one day: the one
+    /// held (the active contract) and the next by expiry, with their closes.
+    /// NaN closes and zero dates where a contract is missing.
+    struct CurvePoint
+    {
+        Real near = std::numeric_limits<Real>::quiet_NaN();
+        Real next = std::numeric_limits<Real>::quiet_NaN();
+        Date near_expiry = 0;
+        Date next_expiry = 0;
+    };
+
     /// The arrays received from the caller. Nothing is owned and nothing is
     /// read from anywhere else (ADR-007).
     ///
@@ -118,6 +129,10 @@ namespace quantBacktest
         /// run, it is never filled in.
         MatrixView initial_margin;
         MatrixView maintenance_margin;
+        /// Optional, row-major like the tables: the curve of each column, set
+        /// by `RootMarket` for the products a strategy over futures sees
+        /// (B12). Empty for any other market.
+        std::span<const CurvePoint> curve;
 
         bool is_future(Index asset) const noexcept { return !instruments.empty() && instruments[asset].kind == InstrumentKind::Future; }
         Real multiplier(Index asset) const noexcept { return instruments.empty() ? 1.0 : instruments[asset].multiplier; }
@@ -195,6 +210,10 @@ namespace quantBacktest
         /// series was given.
         Real cash_rate(Index s) const;
 
+        /// The curve of a column on day s; a point with NaN closes when the
+        /// market has none (an equity, or a market of contracts).
+        CurvePoint curve(Index s, Index asset) const;
+
         std::span<const Dividend> dividends() const noexcept { return events_->dividends_through(day_); }
         std::span<const Split> splits() const noexcept { return events_->splits_through(day_); }
         Real split_ratio(Index s, Index asset) const { return events_->split_ratio(checked(s), asset); }
@@ -214,6 +233,7 @@ namespace quantBacktest
         MatrixView volume_;
         std::span<const std::uint8_t> universe_;
         std::span<const Real> cash_rate_;
+        std::span<const CurvePoint> curve_;
         const EventIndex *events_;
     };
 

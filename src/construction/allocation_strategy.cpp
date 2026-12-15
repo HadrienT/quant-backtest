@@ -186,6 +186,10 @@ namespace quantBacktest
         {
             throw Error("the largest gross exposure must be positive");
         }
+        if (config.method == AllocationMethod::TimeSeries && (config.neutral.any() || config.max_weight != 1.0))
+        {
+            throw Error("a time-series portfolio sizes each asset on its own signal: it takes no neutrality and no maximum weight");
+        }
         if (config.leg_beta)
         {
             if (!(*config.leg_beta > 0.0) || !isSignal(config.method) || config.method == AllocationMethod::TimeSeries)
@@ -265,7 +269,7 @@ namespace quantBacktest
         {
             text += std::string(", ") + (config_.short_leg ? "long and short legs" : "a long leg") + ", " + weightingName(config_.leg_weighting);
         }
-        if (isSignal(config_.method))
+        if (isSignal(config_.method) && config_.method != AllocationMethod::TimeSeries)
         {
             char cap[64];
             std::snprintf(cap, sizeof(cap), ", each weight at most %g %%", 100.0 * config_.max_weight);
@@ -724,6 +728,10 @@ namespace quantBacktest
             default:
                 w = proportional_weights(score);
                 break;
+        }
+        if (config_.method == AllocationMethod::TimeSeries)
+        {
+            return w;
         }
         w = constrained(std::move(w), day, eligible);
         if (config_.leg_beta)

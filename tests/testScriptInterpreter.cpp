@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include "quantBacktest/construction/allocation_strategy.hpp"
+#include "quantBacktest/construction/futures_roots.hpp"
 #include "quantBacktest/construction/signal_portfolio.hpp"
 #include "quantBacktest/core/error.hpp"
 #include "quantBacktest/costs/cost_model.hpp"
@@ -17,6 +18,7 @@
 #include <cmath>
 #include <numeric>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <random>
 #include <set>
@@ -186,6 +188,7 @@ namespace quantBacktest::script
                 {"market_equity", {"market_equity(lag=1m)", Type::Cross}},
                 {"value", {"value(5d)", Type::Cross}},
                 {"profitability", {"profitability()", Type::Cross}},
+                {"carry", {"carry()", Type::Cross}},
                 {"low_idiosyncratic_volatility", {"low_idiosyncratic_volatility([\"mkt_rf\", \"smb\"], 30d)", Type::Cross}},
                 {"volatility", {"volatility(21d)", Type::Cross}},
                 {"ewma_volatility", {"ewma_volatility(10d, 40d)", Type::Cross}},
@@ -228,7 +231,18 @@ namespace quantBacktest::script
 
         std::vector<Real> valuesAt(const Program &p, const testing::SyntheticMarket &m, const Tables &t, Index day, Type type)
         {
-            const MarketData data = m.data();
+            MarketData data = m.data();
+            // A curve for carry(), read from the closes of its own row: the
+            // next contract of an asset is the close of its neighbour.
+            std::vector<CurvePoint> curve(m.days * m.assets);
+            for (Index s = 0; s < m.days; ++s)
+            {
+                for (Index i = 0; i < m.assets; ++i)
+                {
+                    curve[s * m.assets + i] = {m.close[m.at(s, i)], m.close[m.at(s, (i + 1) % m.assets)], m.dates[s] + 30, m.dates[s] + 120};
+                }
+            }
+            data.curve = curve;
             const EventIndex events(data);
             const MarketView view(data, events, day);
             const ScriptData tables = t.data();
@@ -883,6 +897,78 @@ namespace quantBacktest::script
                 const Real ratio = std::abs(w) * static_cast<Real>(assets) * sigma(i) * std::sqrt(261.0) / 0.40;
                 EXPECT_NEAR(ratio, 1.0, 0.2) << i;
             }
+        }
+    }
+
+    // Koijen, Moskowitz, Pedersen and Vrugt (2018): the carry of a product is
+    // read on the curve of the day, its active contract and the next one; a
+    // product in contango has a negative carry, one in backwardation a
+    // positive one, an equity none; and a day reads no later day.
+    TEST(ScriptInterpreter, CarryReadsTheTwoNearestContractsOfTheDay)
+    {
+        testing::MarketOptions options;
+        options.dividends = false;
+        const testing::SyntheticMarket spot = testing::makeMarket(200, 1, 3, options);
+        const Index days = spot.days;
+        const Index assets = 9;
+        const std::vector<Date> expiries{spot.dates[50], spot.dates[100], spot.dates[150], spot.dates.back() + 60};
+        std::vector<InstrumentSpec> specs(assets);
+        for (Index c = 1; c < assets; ++c)
+        {
+            specs[c].kind = InstrumentKind::Future;
+            specs[c].multiplier = 10.0;
+            specs[c].expiry = expiries[(c - 1) % 4];
+            specs[c].final_settlement = 100.0;
+            specs[c].initial_margin = 0.1;
+            specs[c].maintenance_margin = 0.08;
+        }
+        std::vector<Real> close(days * assets, std::numeric_limits<Real>::quiet_NaN());
+        for (Index t = 0; t < days; ++t)
+        {
+            close[t * assets] = spot.close[spot.at(t, 0)];
+            for (Index k = 0; k < 4; ++k)
+            {
+                if (spot.dates[t] < expiries[k])
+                {
+                    const Real level = 100.0 * (1.0 + 0.001 * static_cast<Real>(t));
+                    close[t * assets + 1 + k] = level * std::pow(1.01, static_cast<Real>(k));
+                    close[t * assets + 5 + k] = level * std::pow(0.98, static_cast<Real>(k));
+                }
+            }
+        }
+        const FuturesBook book{{{"A", {1, 2, 3, 4}}, {"B", {5, 6, 7, 8}}}, 8};
+        const Program p = compiled("strategy \"t\"\nuniverse all\nschedule rebalance monthly\nsignal a = carry()\n"
+                                   "portfolio long_short(a, long=top 50%, window=21d)\n");
+        const auto carryOn = [&](Index rows, Index day)
+        {
+            MarketData data;
+            data.dates = std::span<const Date>(spot.dates).first(rows);
+            data.assets = assets;
+            data.close = {close.data(), rows, assets};
+            data.cash_rate = std::span<const Real>(spot.cashRate).first(rows);
+            data.instruments = specs;
+            const RootMarket roots(data, book);
+            const MarketView view(roots.data(), roots.events(), day);
+            return evaluate(p, "a", view, ScriptData{}, 252.0);
+        };
+        for (const Index day : {Index{10}, Index{60}, Index{120}})
+        {
+            const std::vector<Real> c = carryOn(days, day);
+            ASSERT_EQ(c.size(), 3u);
+            EXPECT_TRUE(std::isnan(c[0]));
+            // The active contract: the first whose expiry is more than eight
+            // days away.
+            Index k = 0;
+            while (expiries[k] - spot.dates[day] <= 8)
+            {
+                ++k;
+            }
+            const Real month = (365.25 / 12.0) / static_cast<Real>(expiries[k + 1] - expiries[k]);
+            EXPECT_NEAR(c[1], std::pow(1.0 / 1.01, month) - 1.0, 1e-15) << day;
+            EXPECT_NEAR(c[2], std::pow(1.0 / 0.98, month) - 1.0, 1e-15) << day;
+            EXPECT_LT(c[1], 0.0);
+            EXPECT_GT(c[2], 0.0);
+            EXPECT_TRUE(identical(c, carryOn(day + 1, day))) << day;
         }
     }
 

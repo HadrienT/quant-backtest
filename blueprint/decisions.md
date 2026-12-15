@@ -373,7 +373,9 @@ operator needs a "no future" test of its own.
 
 ## ADR-013 — A named signal is built as its paper builds it
 
-**Status.** Proposed (B12).
+**Status.** Accepted (B12, issue #34): every named signal of `blueprint/wp/B12-reference-signals.md`
+§2 is delivered, its paper in the registry and in the read-back. The replication against `UMD`
+reads Postgres and runs in `quant-modeling`.
 
 **Decision.** An operator that bears the name of a known signal (momentum, time-series momentum,
 reversal, betting against beta, value, profitability, carry, volatility scaling) follows the

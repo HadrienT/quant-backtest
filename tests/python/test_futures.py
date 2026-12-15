@@ -139,3 +139,84 @@ def test_grid_over_a_product():
     assert np.allclose(
         result["returns"][:, 0], value[1:] / value[:-1] - 1.0, rtol=0, atol=1e-12
     )
+
+
+def two_products(days=280, contracts=6, every=63, seed=7):
+    """An equity, and two products: one rising in contango (negative carry),
+    one falling in backwardation (positive carry), quarterly contracts."""
+    rng = np.random.default_rng(seed)
+    total = max(days, contracts * every + 1)
+    dates = np.arange("2021-01-01", "2025-12-31", dtype="datetime64[D]")
+    dates = dates[np.is_busday(dates)][:total]
+    gap = np.diff(dates).astype("int64")
+    rate = np.concatenate([[0.0], 0.04 * gap / 360.0])
+    up = 4000.0 * np.cumprod(1.0 + rng.normal(0.002, 0.008, total))
+    down = 80.0 * np.cumprod(1.0 + rng.normal(-0.002, 0.012, total))
+    close = np.full((total, 1 + 2 * contracts), np.nan)
+    close[:, 0] = 100.0 * np.cumprod(1.0 + rng.normal(0.0003, 0.01, total))
+    expiry_rows = [(c + 1) * every for c in range(contracts)]
+    for c, row in enumerate(expiry_rows):
+        growth = np.array([np.prod(1.0 + rate[t + 1 : row + 1]) for t in range(row)])
+        tau = (dates[row] - dates[:row]).astype("int64") / 365.0
+        close[:row, 1 + c] = up[:row] * growth
+        # A convenience yield of 20 % a year: the curve slopes down.
+        close[:row, 1 + contracts + c] = down[:row] * growth * np.exp(-0.20 * tau)
+    instruments = {
+        "kind": ["equity"] + ["future"] * (2 * contracts),
+        "multiplier": [1.0] + [MULTIPLIER] * (2 * contracts),
+        "expiry": [None] + [dates[row] for row in expiry_rows] * 2,
+        "final_settlement": [np.nan]
+        + [up[row] for row in expiry_rows]
+        + [down[row] for row in expiry_rows],
+        "initial_margin": [np.nan] + [0.06] * (2 * contracts),
+        "maintenance_margin": [np.nan] + [0.05] * (2 * contracts),
+    }
+    roots = {
+        "UP": list(range(1, 1 + contracts)),
+        "DN": list(range(1 + contracts, 1 + 2 * contracts)),
+    }
+    return dates[:days], close[:days], rate[:days], instruments, roots
+
+
+def run_on_products(script, **overrides):
+    dates, close, rate, instruments, roots = two_products()
+    arguments = dict(
+        initial_capital=1e7,
+        cash_rate=rate,
+        borrow_rate=np.full(len(dates), 0.01 / 252.0),
+        instruments=instruments,
+        futures_roots=roots,
+        roll_days_before_expiry=8,
+        allow_short=True,
+        allow_borrowing=True,
+    )
+    arguments.update(overrides)
+    return qb.run_strategy(script, dates, close, **arguments)
+
+
+def test_time_series_momentum_and_carry_on_futures_products():
+    # Time-series momentum on the products (B12): long the rising one, short
+    # the falling one, whatever the equity does.
+    trend = run_on_products(
+        'strategy "Trend"\nuniverse all\nschedule rebalance monthly\n'
+        "portfolio ts_momentum(lookback=3m, target=40%, center_of_mass=20d, window=63d)\n"
+    )
+    columns = trend["allocations"]["columns"]
+    assert columns == [0, "UP", "DN"]
+    weights = trend["allocations"]["weights"]
+    assert len(weights) >= 4
+    assert (weights[:, 1] > 0.0).all() and (weights[:, 2] < 0.0).all()
+    assert "Moskowitz, Ooi and Pedersen" in trend["read_back"]
+    # Carry (Koijen et al. 2018) from the two nearest contracts: the product in
+    # backwardation has the positive carry and is bought, the one in contango
+    # is sold; the equity has no carry and is not held.
+    carry = run_on_products(
+        'strategy "Carry"\nuniverse all\nschedule rebalance monthly\n'
+        "signal c = carry()\n"
+        "portfolio long_short(c, long=top 50%, short=bottom 50%, window=21d)\n"
+    )
+    weights = carry["allocations"]["weights"]
+    assert len(weights) >= 4
+    assert (weights[:, 0] == 0.0).all()
+    assert (weights[:, 1] < 0.0).all() and (weights[:, 2] > 0.0).all()
+    assert "Koijen, Moskowitz, Pedersen and Vrugt (2018)" in carry["read_back"]

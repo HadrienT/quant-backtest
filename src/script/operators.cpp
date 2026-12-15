@@ -335,6 +335,12 @@ namespace quantBacktest::script
                   "values. Reads the fundamentals \"gross_profit\" and \"total_assets\"")
                     .reference("Novy-Marx (2013), Journal of Financial Economics 108(1)")
                     .delivered("B12"),
+                O("carry", Context::Expression, "signal", Type::Cross,
+                  "the carry of a futures product: its return over one month if prices stay the same, from the curve through its two nearest "
+                  "contracts, (F1 / F2)^(1 month / (T2 - T1)) - 1; the highest carry highest. NaN for an equity, or without a next contract")
+                    .reference("Koijen, Moskowitz, Pedersen and Vrugt (2018), Journal of Financial Economics 127(2), section 2 and section 2.3, "
+                               "equation 9")
+                    .delivered("B12"),
 
                 // ---- Cross-section ----
                 O("rank", Context::Expression, "cross-section", Type::Cross, "the rank of each asset, from 0 (lowest) to 1 (highest), ties at their mean rank")

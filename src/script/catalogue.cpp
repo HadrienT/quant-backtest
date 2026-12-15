@@ -201,6 +201,15 @@ quantity   = NUMBER , [ "%" | "bp" | "d" | "m" | "y" ] ;
              "291ea9c9696baed41ced2495a764fd5afb96d4265e55e6e7e49f728d2c6507f0",
              true,
              true},
+            {"Each month, buy the half of my futures products with the highest carry, read from the two nearest contracts, and sell short the "
+             "other half, a dollar in each leg.",
+             "strategy \"Carry across futures\"\n"
+             "universe all\n"
+             "schedule rebalance monthly\n"
+             "signal c = carry()\n"
+             "portfolio long_short(c, long=top 50%, short=bottom 50%, window=21d)\n",
+             "362e34616bf780fcfc6f85b373bd53947d5113c9b771430c3160343a0267feff",
+             true},
         };
         return entries;
     }

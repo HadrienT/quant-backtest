@@ -183,8 +183,34 @@ namespace quantBacktest
                 splits_.push_back({static_cast<Index>(j - equities_.begin()), sp.date, sp.ratio});
             }
         }
+        // The curve of each product: its active contract and the next one
+        // by expiry, as closed that day.
+        curve_.assign(days * width, CurvePoint{});
+        for (Index r = 0; r < roots; ++r)
+        {
+            const std::vector<Index> &chain = contracts_[r];
+            for (Index t = 0; t < days; ++t)
+            {
+                const Index now = active(r, t);
+                if (now == npos)
+                {
+                    continue;
+                }
+                CurvePoint &point = curve_[t * width + equities + r];
+                point.near = market.close(t, now);
+                point.near_expiry = *market.instruments[now].expiry;
+                const auto it = std::find(chain.begin(), chain.end(), now);
+                if (it + 1 != chain.end())
+                {
+                    point.next = market.close(t, *(it + 1));
+                    point.next_expiry = *market.instruments[*(it + 1)].expiry;
+                }
+            }
+        }
+
         data_.dates = market.dates;
         data_.assets = width;
+        data_.curve = curve_;
         data_.close = {close_.data(), days, width};
         data_.universe = universe_;
         data_.cash_rate = market.cash_rate;

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | In progress: PRs 1 to 4 delivered, PR 5 waits for a futures curve in the data (section 6) |
+| **Status** | Delivered (five pull requests, section 6); pairs and residual statistical arbitrage left for a work package of their own |
 | **Depends on** | B11 (the operators), B13 (the portfolios of the papers), B10 for futures signals, `data-ingest` for fundamentals |
 | **Decision** | [ADR-013](../decisions.md#adr-013--a-named-signal-is-built-as-its-paper-builds-it) |
 
@@ -52,7 +52,7 @@ pagination.
 | `shrunk_beta(to, volatility, correlation, shrink)` | $\rho \, \sigma_i / \sigma_m$, the volatilities of the daily log returns over `volatility`, the correlation of the overlapping three-day log returns over `correlation`, then shrunk: $w \hat\beta + (1 - w)$. Every return of the windows is required (the paper accepts 120 and 750 valid days) | `to`, `volatility` (252d), `correlation` (1260d), `shrink` (0.6) | Frazzini & Pedersen (2014, §3.1, equations 14 and 15) | 4 |
 | `betting_against_beta(beta)` (portfolio) | Rank weights of minus the betas, each leg levered to a beta of one with those betas; a leg whose beta is not positive is a day without a portfolio | `beta` | Frazzini & Pedersen (2014, §3.2, equations 16 and 17) | 4 |
 | `ts_momentum(lookback, target, center_of_mass)` (portfolio) | Each asset long when its total return over the lookback is above that of cash, short when below, sized at the target over its ex-ante volatility, divided by the number of assets; the volatility is exponentially weighted with $\delta / (1 - \delta)$ the centre of mass, around the weighted mean, annualised with 261 days, over the window (the paper sums to infinity) | `lookback` (12m), `target` (40 %), `center_of_mass` (60d) | Moskowitz, Ooi & Pedersen (2012, §2.4 and §4.1, equation 5) | 4 |
-| `carry` | Return of the futures if prices stay the same | — | Koijen, Moskowitz, Pedersen & Vrugt (2018, §2, p. 9) | 5 |
+| `carry()` | Return of the futures if prices stay the same, $(S - F) / F$ for a one-month future, the spot and that future taken on the curve through the active contract and the next one, log-linear in the time to expiry, as the paper extrapolates and interpolates for commodities: $(F_1 / F_2)^{\text{1 month} / (T_2 - T_1)} - 1$, a month being 365.25 / 12 days. NaN for an equity and without a next contract. The paper uses the spot index for equities and zero-coupon rates for bonds, which the engine does not have | — | Koijen, Moskowitz, Pedersen & Vrugt (2018, §2, p. 9; §2.3, equation 9, p. 12) | 5 |
 | `pairs_distance`, `stat_arb_residual` | Pairs on the sum of squared deviations of normalized prices, opened at two standard deviations; residuals on factors as Ornstein-Uhlenbeck processes, traded on the s-score | formation and trading periods, thresholds; factor model, window, thresholds | Gatev, Goetzmann & Rouwenhorst (2006, §III.1, p. 8); Avellaneda & Lee (2010, appendix, p. 44) | a work package of its own (section 6) |
 | `quality` | Profitability, growth, safety and payout, each a z-score of ranks | components | Asness, Frazzini & Pedersen (2019) | later |
 
@@ -98,7 +98,11 @@ against the planted betas within the error of their estimate), a planted trend f
 (the sign of each drift, and each size within the error of the volatility estimate), and the mean of
 the last portfolios for `overlapping`. Betting against beta and an unbounded time-series portfolio
 borrow: the run must allow it. PR 5 needs a new path of data, the next contract of a futures curve at
-each date, since a product of B10 exposes only its rolled index. Pairs and residual statistical
+each date, since a product of B10 exposes only its rolled index: `RootMarket` now gives the strategy
+the curve of each product (its active contract and the next one, as closed that day) through
+`MarketView::curve`, which reads no later day. Time-series momentum needed nothing more: the index of
+a product is the return of a collateralised position, so its excess over cash is the excess return
+of the future. Pairs and residual statistical
 arbitrage need a state in the language (a position opened at one threshold and closed at another),
 which is an ADR of its own: they leave B12 for a work package of their own.
 
@@ -125,11 +129,11 @@ which is an ADR of its own: they leave B12 for a work package of their own.
 | 2 | `market_equity`, `value`, `profitability`, with the tables of section 3 | — |
 | 3 | `volatility_managed`, `risk_managed`: the shadow portfolio and its realized volatility | — |
 | 4 | `overlapping`, `shrunk_beta`, `betting_against_beta`, `ts_momentum` (delivered) | B13 |
-| 5 | `carry`, `ts_momentum` on futures products; ADR-013 accepted | PR 4, a curve in the data |
+| 5 | `carry`, `ts_momentum` on futures products; ADR-013 accepted (delivered) | PR 4, the curve of a product |
 
 `pairs_distance` and `stat_arb_residual` need an ADR on state in the language: they are a work
-package of their own, after B13. The replication against `UMD` reads Postgres: it is a test of
-`quant-modeling`, on the wheel.
+package of their own, after B13 (issue #61). The replication against `UMD` reads Postgres: it is a
+test of `quant-modeling`, on the wheel (`quant-modeling#674`).
 
 **Language version 2.** In version 1, `momentum` had defaults (`lookback=12m`, `skip=1m`), against
 ADR-013. Version 2 removes them; the generic block closest to it is `lag(return(11m), 1m)` (the same months, counted from the skipped date). The version is in the

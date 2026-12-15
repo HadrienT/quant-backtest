@@ -73,6 +73,17 @@ set, Holm/BH/BY adjusted p-values, the Harvey-Liu haircut Sharpe ratio, the effe
 trials (ONC) and the minimum backtest length, over the table of every trial (ADR-014), with their
 empirical size tested; out-of-sample R², Diebold-Mariano, Clark-West and Giacomini-White for
 forecasting signals. The report's validation section shows them, every trial against cash.
+**B12 is delivered** (ADR-013): the reference signals as their papers build them, with no default for
+what the paper chose: `momentum`, `reversal`, `low_volatility`, `low_idiosyncratic_volatility`,
+`value` and `market_equity` (fundamentals at their filing date, shares adjusted for later splits),
+`profitability`, `shrunk_beta`, `carry` (from the curve of a futures product: its active contract and
+the next one, which `RootMarket` now passes through `MarketView::curve`); the portfolios
+`betting_against_beta` (legs levered to a beta of one) and `ts_momentum` (sizes on the ex-ante
+volatility, on equities or futures products); the overlays `volatility_managed`, `risk_managed`
+(scaled on the realized volatility of an unscaled shadow portfolio) and `overlapping` (Jegadeesh and
+Titman holding periods). Pairs and residual statistical arbitrage are left for a work package of
+their own (an ADR on state in the language); the replication against `UMD` belongs to
+`quant-modeling`.
 
 Available optimization constraints: per-asset bounds and budget, nothing else (ADR-010).
 
