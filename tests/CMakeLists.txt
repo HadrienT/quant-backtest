@@ -20,6 +20,8 @@ add_executable(quantBacktest_tests
   testValidation.cpp
   testMultipleTesting.cpp
   testReport.cpp
+  testScriptSyntax.cpp
+  testScriptFuzz.cpp
 )
 target_link_libraries(quantBacktest_tests
   PRIVATE

@@ -75,6 +75,8 @@ add_library(quantBacktest
   src/validation/multiple_testing.cpp
   src/validation/effective_trials.cpp
   src/report/strategy_report.cpp
+  src/script/lexer.cpp
+  src/script/parser.cpp
 )
 
 set_target_properties(quantBacktest PROPERTIES
