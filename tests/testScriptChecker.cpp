@@ -59,7 +59,7 @@ namespace quantBacktest::script
         EXPECT_EQ(to_json(p.portfolio), "{\"args\":{\"covariance\":{\"keyword\":\"ledoit_wolf\"},\"expanding\":{\"keyword\":\"false\"},"
                                         "\"max_weight\":{\"fraction\":1},\"min_weight\":{\"fraction\":0},\"where\":{\"keyword\":\"none\"},"
                                         "\"window\":{\"days\":252}},\"call\":\"minimum_variance\"}");
-        EXPECT_EQ(to_json(p.schedule), "{\"args\":{\"anchor\":{\"keyword\":\"none\"},\"cooldown\":{\"days\":0},\"drift\":{\"keyword\":\"none\"},"
+        EXPECT_EQ(to_json(p.schedule), "{\"args\":{\"cooldown\":{\"days\":0},\"drift\":{\"keyword\":\"none\"},"
                                        "\"execute\":{\"keyword\":\"next_close\"},\"lag\":{\"days\":0},\"min_trade\":{\"fraction\":0},"
                                        "\"rebalance\":{\"keyword\":\"monthly\"}},\"call\":\"schedule\"}");
     }
@@ -182,9 +182,8 @@ namespace quantBacktest::script
                   "line 5, column 9: risk parity takes no bounds: a bounded portfolio does not have equal risk contributions\n");
         EXPECT_EQ(errorsOf("strategy \"t\"\nuniverse all\nschedule rebalance none\nportfolio equal_weight()\n"),
                   "line 3, column 20: a portfolio without a rebalancing calendar needs a trigger (drift or a risk overlay), or it is never rebalanced\n");
-        EXPECT_EQ(errorsOf("strategy \"t\"\nuniverse all\nschedule rebalance monthly, anchor \"2020-02-30\"\nportfolio equal_weight()\n"),
-                  "line 3, column 36: the anchor \"2020-02-30\" is not a date: write it \"YYYY-MM-DD\"\n"
-                  "line 3, column 36: an anchor applies to a calendar of every(n) days only\n");
+        EXPECT_EQ(errorsOf("strategy \"t\"\nuniverse all\nschedule rebalance every(21d, anchor=\"2020-02-30\")\nportfolio equal_weight()\n"),
+                  "line 3, column 38: the anchor \"2020-02-30\" is not a date: write it \"YYYY-MM-DD\"\n");
         EXPECT_EQ(errorsOf("strategy \"t\"\nuniverse all\nschedule execute next_open\nportfolio equal_weight()\n"),
                   "line 3, column 1: the schedule says when to rebalance: add rebalance monthly (or weekly, quarterly, every(21d), none)\n");
     }

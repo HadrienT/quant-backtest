@@ -102,12 +102,12 @@ on_undefined fail
 
     TEST(ScriptSyntax, ReadsListsStringsAndScheduleCalls)
     {
-        const std::string text = "strategy \"t\"\nuniverse all\nschedule rebalance every(21d), anchor \"2020-01-02\", cooldown 5d\n"
+        const std::string text = "strategy \"t\"\nuniverse all\nschedule rebalance every(21d), lag \"2020-01-02\", cooldown 5d\n"
                                  "signal r = residual_volatility(factors=[\"mkt_rf\", \"smb\"], window=252d)\nportfolio equal_weight()\n";
         const ParseResult r = parse(text);
         ASSERT_TRUE(r.errors.empty()) << errorsOf(text);
         EXPECT_EQ(dump(*r.script.declarations[1].items[0]), "(rebalance (every 21d))");
-        EXPECT_EQ(dump(*r.script.declarations[1].items[1]), "(anchor \"2020-01-02\")");
+        EXPECT_EQ(dump(*r.script.declarations[1].items[1]), "(lag \"2020-01-02\")");
         EXPECT_EQ(dump(*r.script.declarations[2].items[0]), "(residual_volatility factors=[\"mkt_rf\" \"smb\"] window=252d)");
     }
 
