@@ -183,4 +183,94 @@ namespace quantBacktest
         return w;
     }
 
+    std::vector<Real> time_series_weights(std::span<const Real> score)
+    {
+        Index count = 0;
+        for (const Real s : score)
+        {
+            if (!std::isnan(s))
+            {
+                if (!std::isfinite(s))
+                {
+                    throw Error("ts_momentum: a position is infinite");
+                }
+                ++count;
+            }
+        }
+        if (count == 0)
+        {
+            throw Undefined("ts_momentum: no asset has a position on this day");
+        }
+        std::vector<Real> w(score.size(), 0.0);
+        for (Index i = 0; i < score.size(); ++i)
+        {
+            if (!std::isnan(score[i]))
+            {
+                w[i] = score[i] / static_cast<Real>(count);
+            }
+        }
+        return w;
+    }
+
+    std::vector<Real> lever_legs(std::span<const Real> weights, std::span<const Real> beta, Real target)
+    {
+        if (weights.size() != beta.size())
+        {
+            throw Error("lever_legs: one beta per weight");
+        }
+        if (!(target > 0.0))
+        {
+            throw Error("lever_legs: the beta of a leg must be positive");
+        }
+        // The beta of each leg: its weights, each leg summing to one in
+        // absolute value, times the betas of its assets.
+        Real longBeta = 0.0;
+        Real shortBeta = 0.0;
+        Real longSum = 0.0;
+        Real shortSum = 0.0;
+        for (Index i = 0; i < weights.size(); ++i)
+        {
+            if (weights[i] == 0.0)
+            {
+                continue;
+            }
+            if (std::isnan(beta[i]))
+            {
+                throw Error("lever_legs: the beta of an asset of a leg is not known");
+            }
+            if (weights[i] > 0.0)
+            {
+                longBeta += weights[i] * beta[i];
+                longSum += weights[i];
+            }
+            else
+            {
+                shortBeta -= weights[i] * beta[i];
+                shortSum -= weights[i];
+            }
+        }
+        const auto scale = [&](Real legBeta, Real sum, const char *leg)
+        {
+            if (sum == 0.0)
+            {
+                return 0.0;
+            }
+            const Real b = legBeta / sum;
+            if (!(b > 0.0))
+            {
+                throw Undefined(std::string("the ") + leg + " leg has a beta of " + std::to_string(b) + ": it cannot be levered to a beta of " +
+                                std::to_string(target));
+            }
+            return target / b / sum;
+        };
+        const Real up = scale(longBeta, longSum, "long");
+        const Real down = scale(shortBeta, shortSum, "short");
+        std::vector<Real> w(weights.begin(), weights.end());
+        for (Real &x : w)
+        {
+            x *= x > 0.0 ? up : down;
+        }
+        return w;
+    }
+
 } // namespace quantBacktest

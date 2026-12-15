@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | In progress (seven pull requests, section 6) |
+| **Status** | In progress: PRs 1 to 4 delivered, PR 5 waits for a futures curve in the data (section 6) |
 | **Depends on** | B11 (the operators), B13 (the portfolios of the papers), B10 for futures signals, `data-ingest` for fundamentals |
 | **Decision** | [ADR-013](../decisions.md#adr-013--a-named-signal-is-built-as-its-paper-builds-it) |
 
@@ -48,9 +48,12 @@ pagination.
 | `profitability()` | Gross profits over total assets | — | Novy-Marx (2013) | 2 |
 | `volatility_managed(target, window, max_gross)` (overlay) | The portfolio scaled by $(\sigma^* / \hat\sigma)^2$, $\hat\sigma^2$ the realized variance of **its own** daily returns, unscaled, over the window (the previous month in the paper), demeaned | `target`, `window`, `max_gross` | Moreira & Muir (2017) | 3 |
 | `risk_managed(target, window, max_gross)` (overlay) | The portfolio scaled by $\sigma^* / \hat\sigma$, $\hat\sigma^2$ the mean of the squared daily returns of the unscaled portfolio over the window (126 days and a 12 % target in the paper) | `target`, `window`, `max_gross` | Barroso & Santa-Clara (2015, p. 4, p. 18) | 3 |
-| WML, `betting_against_beta`, `ts_momentum` | Winners minus losers with overlapping holding periods; betas shrunk toward one, rank weights, each leg at a beta of one; sign of the 12-month excess return sized at $40\% / \sigma_{t-1}$ | see §4 | Jegadeesh & Titman (1993); Frazzini & Pedersen (2014, §3.1 and §3.2, p. 10); Moskowitz, Ooi & Pedersen (2012, §4.1, p. 17) | 4 |
+| `overlapping(holding)` (overlay) | Winners minus losers with overlapping holding periods: the portfolio held is the mean of the last K formed on the calendar, each kept K rebalancings; until K are formed, the mean of those formed; an asset of an earlier one that can no longer be held goes to cash | `holding` (K) | Jegadeesh & Titman (1993, §I) | 4 |
+| `shrunk_beta(to, volatility, correlation, shrink)` | $\rho \, \sigma_i / \sigma_m$, the volatilities of the daily log returns over `volatility`, the correlation of the overlapping three-day log returns over `correlation`, then shrunk: $w \hat\beta + (1 - w)$. Every return of the windows is required (the paper accepts 120 and 750 valid days) | `to`, `volatility` (252d), `correlation` (1260d), `shrink` (0.6) | Frazzini & Pedersen (2014, §3.1, equations 14 and 15) | 4 |
+| `betting_against_beta(beta)` (portfolio) | Rank weights of minus the betas, each leg levered to a beta of one with those betas; a leg whose beta is not positive is a day without a portfolio | `beta` | Frazzini & Pedersen (2014, §3.2, equations 16 and 17) | 4 |
+| `ts_momentum(lookback, target, center_of_mass)` (portfolio) | Each asset long when its total return over the lookback is above that of cash, short when below, sized at the target over its ex-ante volatility, divided by the number of assets; the volatility is exponentially weighted with $\delta / (1 - \delta)$ the centre of mass, around the weighted mean, annualised with 261 days, over the window (the paper sums to infinity) | `lookback` (12m), `target` (40 %), `center_of_mass` (60d) | Moskowitz, Ooi & Pedersen (2012, §2.4 and §4.1, equation 5) | 4 |
 | `carry` | Return of the futures if prices stay the same | — | Koijen, Moskowitz, Pedersen & Vrugt (2018, §2, p. 9) | 5 |
-| `pairs_distance`, `stat_arb_residual` | Pairs on the sum of squared deviations of normalized prices, opened at two standard deviations; residuals on factors as Ornstein-Uhlenbeck processes, traded on the s-score | formation and trading periods, thresholds; factor model, window, thresholds | Gatev, Goetzmann & Rouwenhorst (2006, §III.1, p. 8); Avellaneda & Lee (2010, appendix, p. 44) | 6 |
+| `pairs_distance`, `stat_arb_residual` | Pairs on the sum of squared deviations of normalized prices, opened at two standard deviations; residuals on factors as Ornstein-Uhlenbeck processes, traded on the s-score | formation and trading periods, thresholds; factor model, window, thresholds | Gatev, Goetzmann & Rouwenhorst (2006, §III.1, p. 8); Avellaneda & Lee (2010, appendix, p. 44) | a work package of its own (section 6) |
 | `quality` | Profitability, growth, safety and payout, each a z-score of ranks | components | Asness, Frazzini & Pedersen (2019) | later |
 
 Momentum crashes (Daniel & Moskowitz 2016, p. 4) are not a signal. They are a check: the report of
@@ -86,12 +89,18 @@ script on it has a survivorship bias that its conventions state.
 
 ## 4. After B13
 
-PR 4 needs the constructions of B13: a short leg, rank weights, weights proportional to a signal,
-legs scaled to a beta. Its construction tests are those of the acceptance: planted betas for
-`betting_against_beta` (the legs have beta one), a planted trend for `ts_momentum`. PR 5 needs a new
-path of data, the next contract of a futures curve at each date, since a product of B10 exposes only
-its rolled index. PR 6 needs a state in the language (a position opened at one threshold and closed
-at another), which is an ADR of its own.
+PR 4 uses the constructions of B13: a short leg, rank weights, and legs levered to a beta, which it
+adds (`AllocationConfig::leg_beta`). It also adds a construction of its own: the time-series
+portfolio, whose weights are the signed sizes of the script divided by the number of assets, with no
+fixed gross exposure. Its construction tests are those of the acceptance: planted betas for
+`betting_against_beta` (each leg at a beta of one against the betas it estimates exactly, and
+against the planted betas within the error of their estimate), a planted trend for `ts_momentum`
+(the sign of each drift, and each size within the error of the volatility estimate), and the mean of
+the last portfolios for `overlapping`. Betting against beta and an unbounded time-series portfolio
+borrow: the run must allow it. PR 5 needs a new path of data, the next contract of a futures curve at
+each date, since a product of B10 exposes only its rolled index. Pairs and residual statistical
+arbitrage need a state in the language (a position opened at one threshold and closed at another),
+which is an ADR of its own: they leave B12 for a work package of their own.
 
 ## 5. Acceptance
 
@@ -104,7 +113,8 @@ at another), which is an ADR of its own.
 - **Replication against a public factor**: on the S&P 500 since 1996, the cross-sectional momentum
   with the parameters of the Fama-French `UMD` factor correlates positively with `UMD` (already in
   `data-ingest`). The test states the correlation measured; it does not assert a threshold that the
-  narrower universe could not reach.
+  narrower universe could not reach. It reads the database, which this repository does not: it runs
+  in `quant-modeling`, on the wheel.
 - Every signal has a read-back template that names its paper.
 
 ## 6. Delivery
@@ -114,10 +124,12 @@ at another), which is an ADR of its own.
 | 1 | This specification; the family `signal` and its expansion; `momentum` without defaults, `reversal`, `low_volatility`, `low_idiosyncratic_volatility`; language version 2 | — |
 | 2 | `market_equity`, `value`, `profitability`, with the tables of section 3 | — |
 | 3 | `volatility_managed`, `risk_managed`: the shadow portfolio and its realized volatility | — |
-| 4 | WML with overlapping holding periods, `betting_against_beta`, `ts_momentum` | B13 |
-| 5 | `carry`, `ts_momentum` on futures products | PR 4, a curve in the data |
-| 6 | `pairs_distance`, `stat_arb_residual` | B13, an ADR on state |
-| 7 | ADR-013 accepted, contract, replication against `UMD` | all |
+| 4 | `overlapping`, `shrunk_beta`, `betting_against_beta`, `ts_momentum` (delivered) | B13 |
+| 5 | `carry`, `ts_momentum` on futures products; ADR-013 accepted | PR 4, a curve in the data |
+
+`pairs_distance` and `stat_arb_residual` need an ADR on state in the language: they are a work
+package of their own, after B13. The replication against `UMD` reads Postgres: it is a test of
+`quant-modeling`, on the wheel.
 
 **Language version 2.** In version 1, `momentum` had defaults (`lookback=12m`, `skip=1m`), against
 ADR-013. Version 2 removes them; the generic block closest to it is `lag(return(11m), 1m)` (the same months, counted from the skipped date). The version is in the

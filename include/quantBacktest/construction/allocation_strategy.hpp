@@ -31,6 +31,10 @@ namespace quantBacktest
         LongShort,
         RankWeights,
         Proportional,
+        /// Each asset holds its score, divided by the number of assets with a
+        /// score: the time-series momentum of Moskowitz, Ooi and Pedersen
+        /// (2012), whose score is a signed size (B12).
+        TimeSeries,
     };
 
     /// What the strategy does on a day when the portfolio asked for does not
@@ -151,11 +155,26 @@ namespace quantBacktest
         /// The largest sum of absolute weights: a portfolio above it is
         /// scaled down to it.
         std::optional<Real> max_gross;
+        /// For a signal portfolio: each leg scaled to this beta, with the
+        /// betas of the script (Frazzini and Pedersen 2014, equation 17).
+        /// The run then borrows.
+        std::optional<Real> leg_beta;
+        /// The portfolio held is the mean of the last `cohorts` portfolios
+        /// formed on the calendar, each kept that many rebalancings: the
+        /// overlapping portfolios of Jegadeesh and Titman (1993), whose
+        /// holding period K is `cohorts` months with a monthly calendar.
+        /// Until K have been formed, the mean of those formed. An asset of an
+        /// earlier portfolio that can no longer be held is sold, its weight
+        /// going to cash.
+        Index cohorts = 1;
 
         OnUndefined on_undefined = OnUndefined::Fail;
 
         /// True when the portfolio may hold short positions.
         bool sells_short() const noexcept;
+        /// True when the portfolio may hold more than its capital: levered
+        /// legs, or time-series sizes, without a gross limit of 100 %.
+        bool borrows() const noexcept;
     };
 
     /// What was decided on one rebalancing day.
@@ -217,6 +236,7 @@ namespace quantBacktest
         void estimateOrThrow(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
         void checkTriggers(const MarketView &market, Decision &decision);
         std::vector<Real> signalWeights(const SignalDay &day, std::span<const Index> eligible) const;
+        std::vector<Real> constrained(std::vector<Real> w, const SignalDay &day, std::span<const Index> eligible) const;
         void sizeFull(std::span<Real> weights, std::span<const Real> covariance, std::span<const Index> assets, std::vector<RebalanceReason> &reasons);
         bool emit(const MarketView &market, Decision &decision, std::vector<Real> weights, bool partial, std::vector<RebalanceReason> reasons, Real sharpe,
                   Real shrinkage, Index eligible);
@@ -241,6 +261,8 @@ namespace quantBacktest
         std::vector<Real> shadow_;
         std::vector<Real> shadowReturns_;
         Index shadowDay_ = 0;
+        /// The last portfolios formed, oldest first, one weight per asset.
+        std::vector<std::vector<Real>> cohorts_;
     };
 
     /// Throws when the allocation needs what the run does not allow: a

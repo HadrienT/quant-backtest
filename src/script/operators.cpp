@@ -250,6 +250,25 @@ namespace quantBacktest::script
                   "the slope of the daily excess total returns of the asset on the series, by least squares over the window")
                     .with(params({P("to", Type::Series, "the daily returns regressed on, such as factor(\"mkt_rf\")"),
                                   std::move(P("window", Type::Days, "the daily returns used").otherwise("252d").atLeast(3).whole())})),
+                O("shrunk_beta", Context::Expression, "time series", Type::Cross,
+                  "the beta of Frazzini and Pedersen: the correlation of the overlapping three-day log returns of the asset and the series over "
+                  "`correlation`, times the ratio of the volatilities of their daily log returns over `volatility`, shrunk toward one by `shrink`")
+                    .with(params({std::move(P("to", Type::Series, "the daily returns of the market, such as factor(\"mkt_rf\")")
+                                                .paper("Frazzini and Pedersen: the value-weighted market of CRSP for US stocks")),
+                                  std::move(P("volatility", Type::Days, "the daily log returns of the volatilities")
+                                                .atLeast(2)
+                                                .whole()
+                                                .paper("Frazzini and Pedersen: one year (252d)")),
+                                  std::move(P("correlation", Type::Days, "the overlapping three-day log returns of the correlation")
+                                                .atLeast(3)
+                                                .whole()
+                                                .paper("Frazzini and Pedersen: five years (1260d)")),
+                                  std::move(P("shrink", Type::Number, "the weight of the time-series beta, the rest going to one")
+                                                .above(0.0)
+                                                .atMost(1.0)
+                                                .paper("Frazzini and Pedersen: 0.6"))}))
+                    .reference("Frazzini and Pedersen (2014), Journal of Financial Economics 111(1), section 3.1, equations 14 and 15")
+                    .delivered("B12"),
                 O("residual_volatility", Context::Expression, "time series", Type::Cross,
                   "the annualised standard deviation of the residuals of the daily excess total returns regressed on the factors")
                     .with(params({P("factors", Type::StringList, "the names of the factors, such as [\"mkt_rf\", \"smb\", \"hml\"]"),
@@ -377,6 +396,29 @@ namespace quantBacktest::script
                   "the assets with a positive score long in proportion to it, those with a negative score short; each leg sums to 100%")
                     .with(params({P("score", Type::Cross, "the score"), where(), estimation()}))
                     .delivered("B13"),
+                O("betting_against_beta", Context::Portfolio, "portfolio", Type::Portfolio,
+                  "long the low betas and short the high betas, in rank weights of the beta, each leg levered to a beta of one: the portfolio "
+                  "has no beta and borrows")
+                    .with(params({std::move(P("beta", Type::Cross, "the betas of the assets").paper("Frazzini and Pedersen: their shrunk betas, shrunk_beta(...)")), where(), estimation()}))
+                    .reference("Frazzini and Pedersen (2014), Journal of Financial Economics 111(1), section 3.2, equations 16 and 17")
+                    .delivered("B12"),
+                O("ts_momentum", Context::Portfolio, "portfolio", Type::Portfolio,
+                  "each asset long if its excess return over the lookback is positive, short if negative, sized at the target over its ex-ante "
+                  "volatility, divided by the number of assets; the volatility is exponentially weighted over the window, around its "
+                  "exponentially weighted mean, annualised with 261 days")
+                    .with(params({std::move(duration("lookback", "the period of the past excess return").paper("Moskowitz, Ooi and Pedersen: 12 months (12m)")),
+                                  std::move(P("target", Type::Fraction, "the annualised volatility of each position")
+                                                .above(0.0)
+                                                .paper("Moskowitz, Ooi and Pedersen: 40%")),
+                                  std::move(P("center_of_mass", Type::Days, "the centre of mass of the weights of the volatility, delta / (1 - delta)")
+                                                .above(0.0)
+                                                .whole()
+                                                .paper("Moskowitz, Ooi and Pedersen: 60 days (60d)")),
+                                  where(),
+                                  window("252d", "the daily returns the volatility weighs, ending on the decision day; an asset must be quoted on every one "
+                                                 "of them to be held")}))
+                    .reference("Moskowitz, Ooi and Pedersen (2012), Journal of Financial Economics 104(2), section 2.4 and section 4.1, equation 5")
+                    .delivered("B12"),
 
                 // ---- Overlays ----
                 O("target_volatility", Context::Overlay, "overlay", Type::Overlay,
@@ -437,6 +479,16 @@ namespace quantBacktest::script
                 O("max_gross", Context::Overlay, "overlay", Type::Overlay, "the largest sum of absolute weights: a portfolio above it is scaled down to it")
                     .with(params({std::move(P("maximum", Type::Fraction, "the largest gross exposure").above(0.0))}))
                     .delivered("B13"),
+                O("overlapping", Context::Overlay, "overlay", Type::Overlay,
+                  "the portfolio held is the mean of the last `holding` portfolios formed on the calendar, each kept that many rebalancings; an "
+                  "asset of an earlier one that can no longer be held is sold")
+                    .with(params({std::move(P("holding", Type::Number, "how many rebalancings a portfolio is held: the holding period K in months "
+                                                                       "with a monthly calendar")
+                                                .atLeast(2)
+                                                .whole()
+                                                .paper("Jegadeesh and Titman hold 3, 6, 9 or 12 months (with a monthly calendar: 3, 6, 9 or 12)"))}))
+                    .reference("Jegadeesh and Titman (1993), Journal of Finance 48(1), section I")
+                    .delivered("B12"),
                 O("buy_hold_band", Context::Overlay, "overlay", Type::Overlay,
                   "buys an asset when it enters the buy band and sells it only when it leaves the hold band, which cuts turnover")
                     .with(params({std::move(P("buy", Type::Fraction, "the share of the ranking an asset must enter to be bought").above(0.0).atMost(1.0)),

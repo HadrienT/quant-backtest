@@ -62,6 +62,8 @@ namespace quantBacktest::script
         /// The script sells short: it is checked, and run, with short
         /// selling allowed.
         bool allow_short = false;
+        /// It borrows: checked, and run, with borrowing allowed.
+        bool allow_borrowing = false;
     };
 
     const std::vector<CorpusEntry> &corpus();

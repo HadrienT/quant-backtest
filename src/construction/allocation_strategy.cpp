@@ -34,13 +34,16 @@ namespace quantBacktest
                     return "rank weights of the score (Frazzini and Pedersen 2014, section 3.2)";
                 case AllocationMethod::Proportional:
                     return "weights proportional to the score";
+                case AllocationMethod::TimeSeries:
+                    return "each asset sized by its own signal, over the number of assets (Moskowitz, Ooi and Pedersen 2012, section 4.1)";
             }
             return "";
         }
 
         bool isSignal(AllocationMethod method)
         {
-            return method == AllocationMethod::LongShort || method == AllocationMethod::RankWeights || method == AllocationMethod::Proportional;
+            return method == AllocationMethod::LongShort || method == AllocationMethod::RankWeights || method == AllocationMethod::Proportional ||
+                   method == AllocationMethod::TimeSeries;
         }
 
         const char *weightingName(LegWeighting weighting)
@@ -101,7 +104,12 @@ namespace quantBacktest
     bool AllocationConfig::sells_short() const noexcept
     {
         return min_weight < 0.0 || method == AllocationMethod::RankWeights || method == AllocationMethod::Proportional ||
-               (method == AllocationMethod::LongShort && short_leg);
+               method == AllocationMethod::TimeSeries || (method == AllocationMethod::LongShort && short_leg);
+    }
+
+    bool AllocationConfig::borrows() const noexcept
+    {
+        return (leg_beta || method == AllocationMethod::TimeSeries) && !(max_gross && *max_gross <= 1.0);
     }
 
     void check_against(const AllocationConfig &allocation, const BacktestConfig &backtest)
@@ -111,6 +119,12 @@ namespace quantBacktest
         if (isSignal(allocation.method) && allocation.sells_short() && !backtest.allow_short)
         {
             throw Error("a portfolio with a short leg sells short: the run must allow short selling");
+        }
+        if (allocation.borrows() && !backtest.allow_borrowing)
+        {
+            throw Error(allocation.leg_beta ? "legs levered to a beta borrow: the run must allow borrowing"
+                                            : "a time-series portfolio sized on volatility can hold more than its capital: the run must allow borrowing, or "
+                                              "cap its gross exposure at 100 %");
         }
         const std::optional<VolatilityTarget> &target = allocation.rebalancing.volatility_target;
         if (target && target->max_gross > 1.0 && !backtest.allow_borrowing)
@@ -171,6 +185,32 @@ namespace quantBacktest
         if (config.max_gross && !(*config.max_gross > 0.0))
         {
             throw Error("the largest gross exposure must be positive");
+        }
+        if (config.leg_beta)
+        {
+            if (!(*config.leg_beta > 0.0) || !isSignal(config.method) || config.method == AllocationMethod::TimeSeries)
+            {
+                throw Error("the legs are levered to a positive beta, and only those of a cross-sectional signal portfolio");
+            }
+            if (config.neutral.any())
+            {
+                throw Error("legs levered to the same beta make the portfolio beta neutral: it takes no other neutrality");
+            }
+        }
+        if (config.cohorts < 1)
+        {
+            throw Error("the number of overlapping portfolios must be at least one");
+        }
+        if (config.cohorts > 1)
+        {
+            if (config.rebalancing.calendar.rule == CalendarRule::None)
+            {
+                throw Error("overlapping portfolios are formed on a calendar: it needs a rebalancing calendar");
+            }
+            if (config.rebalancing.drift && config.rebalancing.drift->action == DriftAction::Reestimate)
+            {
+                throw Error("overlapping portfolios are formed on the calendar only: a drift band cannot form a new one (action reestimate)");
+            }
         }
         const Neutrality &neutral = config.neutral;
         if (neutral.any())
@@ -255,11 +295,22 @@ namespace quantBacktest
             text += isSignal(config_.method) ? ", made " + what + " neutral by the nearest portfolio with the same legs and gross exposure"
                                              : ", " + what + " neutral as a constraint of the optimisation";
         }
+        if (config_.leg_beta)
+        {
+            char legs[96];
+            std::snprintf(legs, sizeof(legs), ", each leg levered to a beta of %g (Frazzini and Pedersen 2014, equation 17)", *config_.leg_beta);
+            text += legs;
+        }
         if (config_.max_gross)
         {
             char cap[64];
             std::snprintf(cap, sizeof(cap), ", gross exposure at most %g %%", 100.0 * *config_.max_gross);
             text += cap;
+        }
+        if (config_.cohorts > 1)
+        {
+            text += ", the mean of the last " + std::to_string(config_.cohorts) +
+                    " portfolios formed on the calendar (overlapping holding periods, Jegadeesh and Titman 1993)";
         }
         text += ", " + quantBacktest::describe(config_.rebalancing);
         text += "; held: the assets quoted on every day of the window and in the universe on the decision day";
@@ -388,6 +439,7 @@ namespace quantBacktest
             const Index assets = market.assets();
             target_.assign(assets, 0.0);
             base_.assign(assets, 0.0);
+            cohorts_.clear();
             if (config_.rebalancing.realized_scaling)
             {
                 shadow_.assign(assets, 0.0);
@@ -559,6 +611,32 @@ namespace quantBacktest
             }
         }
 
+        if (config_.cohorts > 1)
+        {
+            // The portfolio formed today joins the last ones; the one held is
+            // their mean, over the assets that can be held today.
+            std::vector<Real> formed(assets, 0.0);
+            for (Index j = 0; j < n; ++j)
+            {
+                formed[eligible[j]] = weights[j];
+            }
+            cohorts_.push_back(std::move(formed));
+            if (cohorts_.size() > config_.cohorts)
+            {
+                cohorts_.erase(cohorts_.begin());
+            }
+            const auto count = static_cast<Real>(cohorts_.size());
+            for (Index j = 0; j < n; ++j)
+            {
+                Real sum = 0.0;
+                for (const std::vector<Real> &c : cohorts_)
+                {
+                    sum += c[eligible[j]];
+                }
+                weights[j] = sum / count;
+            }
+        }
+
         base_.assign(assets, 0.0);
         for (Index j = 0; j < n; ++j)
         {
@@ -640,10 +718,33 @@ namespace quantBacktest
             case AllocationMethod::RankWeights:
                 w = rank_weights(score);
                 break;
+            case AllocationMethod::TimeSeries:
+                w = time_series_weights(score);
+                break;
             default:
                 w = proportional_weights(score);
                 break;
         }
+        w = constrained(std::move(w), day, eligible);
+        if (config_.leg_beta)
+        {
+            if (day.beta.empty())
+            {
+                throw Error("legs levered to a beta need the betas of a strategy script");
+            }
+            std::vector<Real> beta(n);
+            for (Index j = 0; j < n; ++j)
+            {
+                beta[j] = day.beta[eligible[j]];
+            }
+            w = lever_legs(w, beta, *config_.leg_beta);
+        }
+        return w;
+    }
+
+    std::vector<Real> AllocationStrategy::constrained(std::vector<Real> w, const SignalDay &day, std::span<const Index> eligible) const
+    {
+        const Index n = eligible.size();
         // The neutralities, and the largest weight, by the nearest portfolio
         // with the same legs and gross exposure (B13, section 3).
         const Neutrality &neutral = config_.neutral;
@@ -1090,6 +1191,8 @@ namespace quantBacktest
         equal.short_leg = false;
         equal.neutral = Neutrality{};
         equal.max_gross.reset();
+        equal.leg_beta.reset();
+        equal.cohorts = 1;
         AllocationStrategy equalWeight(equal);
         out.equal_weight = run_strategy(market, equalWeight, roots.get(), again, share(control, 1.0 / runs, 1.0 / runs));
 

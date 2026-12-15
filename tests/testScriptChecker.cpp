@@ -238,6 +238,43 @@ namespace quantBacktest::script
                   "line 5, column 9: the risk-contribution cap and the redistribution of a capped weight apply to long portfolios only\n");
     }
 
+    // B12, PR 4: betting against beta levers its legs, time-series momentum
+    // sizes its positions on their volatility, and the overlapping portfolios
+    // are formed on a calendar.
+    TEST(ScriptChecker, ChecksTheReferencePortfolios)
+    {
+        CheckOptions shorts;
+        shorts.allow_short = true;
+        CheckOptions both = shorts;
+        both.allow_borrowing = true;
+        const std::string bab = "portfolio betting_against_beta(shrunk_beta(factor(\"mkt\"), volatility=252d, correlation=1260d, shrink=0.6))\n";
+        EXPECT_EQ(errorsOf(kHead + bab),
+                  "line 4, column 11: betting_against_beta holds a short leg: the run must allow short selling (allow_short)\n"
+                  "line 4, column 11: betting_against_beta levers its legs to a beta of one: the run must allow borrowing (allow_borrowing)\n");
+        EXPECT_EQ(errorsOf(kHead + bab, both), "");
+        EXPECT_EQ(errorsOf(kHead + bab + "overlay neutral(dollar)\n", both),
+                  "line 5, column 9: neutral does not apply to betting_against_beta: its legs at a beta of one already make it beta neutral, and "
+                  "levering them moves every weight\n");
+        const std::string ts = "portfolio ts_momentum(lookback=12m, target=40%, center_of_mass=60d)\n";
+        EXPECT_EQ(errorsOf(kHead + ts, shorts), "line 4, column 11: ts_momentum sizes each position on its volatility and can hold more than its capital: "
+                                                "the run must allow borrowing (allow_borrowing), or the script cap the gross exposure with max_gross(100%)\n");
+        EXPECT_EQ(errorsOf(kHead + ts + "overlay max_gross(100%)\n", shorts), "");
+        EXPECT_EQ(errorsOf(kHead + ts, both), "");
+        EXPECT_EQ(errorsOf(kHead + ts + "overlay max_weight(10%)\n", both),
+                  "line 5, column 9: max_weight does not apply to ts_momentum: each position is sized on its own volatility\n");
+        EXPECT_NE(errorsOf(kHead + "portfolio ts_momentum(lookback=12m, target=40%)\n", both).find("(Moskowitz, Ooi and Pedersen: 60 days (60d))"),
+                  std::string::npos);
+        const std::string ls = "portfolio long_short(momentum(6m, 5d), long=top 10%, short=bottom 10%)\n";
+        EXPECT_EQ(errorsOf(kHead + ls + "overlay overlapping(holding=6)\n", shorts), "");
+        EXPECT_EQ(errorsOf("strategy \"t\"\nuniverse all\nschedule rebalance none, drift(absolute=5%)\n" + ls + "overlay overlapping(6)\n", shorts),
+                  "line 5, column 9: overlapping portfolios are formed on a calendar: it needs a rebalancing calendar\n");
+        EXPECT_EQ(errorsOf("strategy \"t\"\nuniverse all\nschedule rebalance monthly, drift(absolute=5%, action=reestimate)\n" + ls +
+                               "overlay overlapping(6)\n",
+                           shorts),
+                  "line 5, column 9: overlapping portfolios are formed on the calendar only: a drift band cannot form a new one (action reestimate)\n");
+        EXPECT_EQ(errorsOf(kHead + ls + "overlay overlapping(1)\n", shorts), "line 5, column 21: 'holding' of overlapping must be at least 2\n");
+    }
+
     TEST(ScriptChecker, ChecksWhatTheRunAllows)
     {
         const std::string text = kHead + "portfolio minimum_variance(min_weight=-10%)\noverlay target_volatility(10%, max_gross=150%)\n";

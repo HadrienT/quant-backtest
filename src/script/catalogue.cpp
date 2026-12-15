@@ -170,6 +170,37 @@ quantity   = NUMBER , [ "%" | "bp" | "d" | "m" | "y" ] ;
              "overlay neutral(beta, by=b), neutral(sector, by=sector)\n",
              "7a61ae81fbc07606bc01ce53aa0193a1e84f618113fd48886e71cea5e7bb6d3a",
              true},
+            {"Jegadeesh and Titman's six-six strategy: each month, buy the decile of stocks with the best return over the last six months "
+             "skipping the last week, sell short the worst decile, and hold each month's portfolio for six months, so that six overlapping "
+             "portfolios are held at once.",
+             "strategy \"Winners minus losers, 6-1w-6\"\n"
+             "universe all\n"
+             "schedule rebalance monthly\n"
+             "signal mom = momentum(lookback=6m, skip=5d)\n"
+             "portfolio long_short(mom, long=top 10%, short=bottom 10%)\n"
+             "overlay overlapping(holding=6)\n",
+             "0ea99ee46f0c46fcc23400a6ac4c7cc1024b441c12a7515d2eac926083c35163",
+             true},
+            {"Betting against beta as Frazzini and Pedersen build it: betas from one year of daily volatilities and five years of three-day "
+             "correlations with the market, shrunk 0.6 toward one; long the low betas and short the high ones in rank weights, each leg "
+             "levered to a beta of one, rebalanced monthly.",
+             "strategy \"Betting against beta\"\n"
+             "universe all\n"
+             "schedule rebalance monthly\n"
+             "signal b = shrunk_beta(to=factor(\"mkt_rf\"), volatility=252d, correlation=1260d, shrink=0.6)\n"
+             "portfolio betting_against_beta(b)\n",
+             "c8af66fcc629a29abefb1d1bbd23035f4c40f725323b1197c9b0ed310a033dfe",
+             true,
+             true},
+            {"Time-series momentum: each month, long every asset whose excess return over the last twelve months is positive "
+             "and short the others, each sized at 40% a year over its ex-ante volatility with a 60-day centre of mass.",
+             "strategy \"Time-series momentum\"\n"
+             "universe all\n"
+             "schedule rebalance monthly\n"
+             "portfolio ts_momentum(lookback=12m, target=40%, center_of_mass=60d)\n",
+             "291ea9c9696baed41ced2495a764fd5afb96d4265e55e6e7e49f728d2c6507f0",
+             true,
+             true},
         };
         return entries;
     }

@@ -2379,6 +2379,7 @@ namespace
             d["script"] = e.script;
             d["fingerprint"] = e.fingerprint;
             d["allow_short"] = e.allow_short;
+            d["allow_borrowing"] = e.allow_borrowing;
             out.append(d);
         }
         return out;

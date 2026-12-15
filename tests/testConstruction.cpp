@@ -774,6 +774,43 @@ namespace quantBacktest
         EXPECT_THROW(proportional_weights(std::vector<Real>{0.0, std::numeric_limits<Real>::quiet_NaN()}), Undefined);
     }
 
+    TEST(TimeSeriesWeights, DivideEachPositionByTheNumberOfAssets)
+    {
+        const Real nan = std::numeric_limits<Real>::quiet_NaN();
+        EXPECT_EQ(time_series_weights(std::vector<Real>{2.0, nan, -1.0, 0.5}), (std::vector<Real>{2.0 / 3.0, 0.0, -1.0 / 3.0, 0.5 / 3.0}));
+        EXPECT_THROW(time_series_weights(std::vector<Real>{nan, nan}), Undefined);
+    }
+
+    // Frazzini and Pedersen (2014), equation 17: each leg at the target beta,
+    // whatever its weights and betas; a leg of negative beta has no such
+    // scaling.
+    TEST(LeverLegs, PutsEachLegAtTheTargetBeta)
+    {
+        std::mt19937_64 rng(5);
+        std::uniform_real_distribution<Real> u(0.2, 1.8);
+        for (int trial = 0; trial < 50; ++trial)
+        {
+            std::vector<Real> score(12);
+            std::vector<Real> beta(12);
+            for (Index i = 0; i < 12; ++i)
+            {
+                beta[i] = u(rng);
+                score[i] = -beta[i];
+            }
+            const std::vector<Real> w = lever_legs(rank_weights(score), beta, 1.0);
+            Real longBeta = 0.0;
+            Real shortBeta = 0.0;
+            for (Index i = 0; i < 12; ++i)
+            {
+                (w[i] > 0.0 ? longBeta : shortBeta) += std::abs(w[i]) * beta[i];
+            }
+            EXPECT_NEAR(longBeta, 1.0, 1e-14);
+            EXPECT_NEAR(shortBeta, 1.0, 1e-14);
+        }
+        EXPECT_EQ(lever_legs(std::vector<Real>{0.5, 0.5, -1.0}, std::vector<Real>{0.5, 0.5, 2.0}, 1.0), (std::vector<Real>{1.0, 1.0, -0.5}));
+        EXPECT_THROW(lever_legs(std::vector<Real>{1.0, -1.0}, std::vector<Real>{-0.1, 1.0}, 1.0), Undefined);
+    }
+
     // ---- Maximum Sharpe ----
 
     TEST(MaximumSharpe, MatchesTheTangencyPortfolioWithoutActiveBounds)

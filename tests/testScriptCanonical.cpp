@@ -71,6 +71,7 @@ namespace quantBacktest::script
             EXPECT_FALSE(e.sentence.empty());
             CheckOptions options;
             options.allow_short = e.allow_short;
+            options.allow_borrowing = e.allow_borrowing;
             const Validation v = validate(e.script, options);
             EXPECT_TRUE(v.ok) << (v.errors.empty() ? "" : format(v.errors.front())) << "\n"
                               << e.script;
@@ -170,6 +171,7 @@ namespace quantBacktest::script
         }
         CheckOptions options;
         options.allow_short = true;
+        options.allow_borrowing = true;
         for (const std::string &text : scripts)
         {
             const Validation v = validate(text, options);

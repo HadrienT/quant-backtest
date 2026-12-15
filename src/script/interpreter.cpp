@@ -291,6 +291,15 @@ namespace quantBacktest::script
                     const std::int64_t w = static_cast<std::int64_t>(node.argument("window").number);
                     return std::min(s - w, reach(node.argument("to"), s - w + 1));
                 }
+                if (op == "shrunk_beta")
+                {
+                    const std::int64_t w = shrunkBetaDays(node);
+                    return std::min(s - w, reach(node.argument("to"), s - w + 1));
+                }
+                if (op == "ts_momentum")
+                {
+                    return std::min(back(day, node.argument("lookback")), s - static_cast<std::int64_t>(node.argument("window").number));
+                }
                 if (op == "moving_average")
                 {
                     const std::int64_t first = windowStart(day, node.argument("window"));
@@ -312,7 +321,171 @@ namespace quantBacktest::script
                 return earliest;
             }
 
+            // The daily returns a shrunk beta reads: those of the
+            // volatilities, and the three-day returns of the correlation,
+            // which start two days before its window.
+            static std::int64_t shrunkBetaDays(const Node &n)
+            {
+                return std::max(static_cast<std::int64_t>(n.argument("volatility").number), static_cast<std::int64_t>(n.argument("correlation").number) + 2);
+            }
+
+            // The sizes of time-series momentum on day s (Moskowitz, Ooi and
+            // Pedersen 2012, section 2.4 and section 4.1): the sign of the
+            // excess return over the lookback, times the target over the
+            // ex-ante volatility. That volatility is
+            //   sigma^2 = 261 sum_i (1 - delta) delta^i (r_{s-i} - rbar)^2,
+            // delta / (1 - delta) the centre of mass, rbar the mean with the
+            // same weights, over the daily returns of the window (the weights
+            // normalised to one over it): the paper sums to infinity. NaN for
+            // an asset without its whole window, or a return of zero.
+            Value timeSeriesMomentum(const Node &n, Index s)
+            {
+                Value out = cross();
+                const std::int64_t from = back(s, n.argument("lookback"));
+                const auto length = static_cast<Index>(n.argument("window").number);
+                if (from < 0 || s < length)
+                {
+                    return out;
+                }
+                const Real com = n.argument("center_of_mass").number;
+                const Real delta = com / (1.0 + com);
+                std::vector<Real> weights(length);
+                Real total = 0.0;
+                for (Index j = 0; j < length; ++j)
+                {
+                    // The last return of the window has the largest weight.
+                    weights[j] = (1.0 - delta) * std::pow(delta, static_cast<Real>(length - 1 - j));
+                    total += weights[j];
+                }
+                for (Real &w : weights)
+                {
+                    w /= total;
+                }
+                Real cash = 1.0;
+                for (Index k = static_cast<Index>(from) + 1; k <= s; ++k)
+                {
+                    cash *= 1.0 + market_.cash_rate(k);
+                }
+                const Real target = n.argument("target").number;
+                for (Index i = 0; i < assets_; ++i)
+                {
+                    const Real excess = growth(static_cast<Index>(from), s, i) + 1.0 - cash;
+                    if (is_missing(excess) || excess == 0.0 || !window(s, length, i, r_))
+                    {
+                        continue;
+                    }
+                    Real mean = 0.0;
+                    for (Index j = 0; j < length; ++j)
+                    {
+                        mean += weights[j] * r_[j];
+                    }
+                    Real variance = 0.0;
+                    for (Index j = 0; j < length; ++j)
+                    {
+                        variance += weights[j] * (r_[j] - mean) * (r_[j] - mean);
+                    }
+                    const Real sigma = std::sqrt(261.0 * variance);
+                    if (sigma > 0.0)
+                    {
+                        out.values[i] = (excess > 0.0 ? 1.0 : -1.0) * target / sigma;
+                    }
+                }
+                return out;
+            }
+
           private:
+            // The beta of Frazzini and Pedersen (2014), section 3.1:
+            // beta_ts = rho sigma_i / sigma_m, the volatilities those of the
+            // daily log returns over `volatility` (sample, n - 1), rho the
+            // correlation of the overlapping three-day log returns over
+            // `correlation`; then beta = shrink beta_ts + (1 - shrink). NaN
+            // without every return of the windows. The paper accepts 120 and
+            // 750 valid days; here none may be missing.
+            Value shrunkBeta(const Node &n, Index s)
+            {
+                Value out = cross();
+                const auto days = static_cast<Index>(shrunkBetaDays(n));
+                if (s < days)
+                {
+                    return out;
+                }
+                const auto volatility = static_cast<Index>(n.argument("volatility").number);
+                const auto correlation = static_cast<Index>(n.argument("correlation").number);
+                // Daily log returns from s - days + 1 to s, oldest first.
+                std::vector<Real> market(days);
+                for (Index k = 0; k < days; ++k)
+                {
+                    const Real m = eval(n.argument("to"), s - days + 1 + k).number;
+                    if (is_missing(m) || !(m > -1.0))
+                    {
+                        return out;
+                    }
+                    market[k] = std::log1p(m);
+                }
+                const auto deviation = [](std::span<const Real> x)
+                {
+                    const Real mean = std::accumulate(x.begin(), x.end(), 0.0) / static_cast<Real>(x.size());
+                    Real squares = 0.0;
+                    for (const Real v : x)
+                    {
+                        squares += (v - mean) * (v - mean);
+                    }
+                    return std::sqrt(squares / static_cast<Real>(x.size() - 1));
+                };
+                // Three-day sums ending on each day of the correlation window.
+                const auto threeDay = [&](const std::vector<Real> &x)
+                {
+                    std::vector<Real> out3(correlation);
+                    for (Index k = 0; k < correlation; ++k)
+                    {
+                        const Index end = days - correlation + k;
+                        out3[k] = x[end] + x[end - 1] + x[end - 2];
+                    }
+                    return out3;
+                };
+                const Real sigmaMarket = deviation(std::span<const Real>(market).last(volatility));
+                const std::vector<Real> market3 = threeDay(market);
+                const Real shrink = n.argument("shrink").number;
+                std::vector<Real> asset(days);
+                for (Index i = 0; i < assets_; ++i)
+                {
+                    if (!window(s, days, i, r_))
+                    {
+                        continue;
+                    }
+                    bool valid = true;
+                    for (Index k = 0; k < days && valid; ++k)
+                    {
+                        valid = r_[k] > -1.0;
+                        asset[k] = valid ? std::log1p(r_[k]) : kNaN;
+                    }
+                    if (!valid)
+                    {
+                        continue;
+                    }
+                    const Real sigmaAsset = deviation(std::span<const Real>(asset).last(volatility));
+                    const std::vector<Real> asset3 = threeDay(asset);
+                    const Real ma = std::accumulate(market3.begin(), market3.end(), 0.0) / static_cast<Real>(correlation);
+                    const Real aa = std::accumulate(asset3.begin(), asset3.end(), 0.0) / static_cast<Real>(correlation);
+                    Real cov = 0.0;
+                    Real vm = 0.0;
+                    Real va = 0.0;
+                    for (Index k = 0; k < correlation; ++k)
+                    {
+                        cov += (asset3[k] - aa) * (market3[k] - ma);
+                        vm += (market3[k] - ma) * (market3[k] - ma);
+                        va += (asset3[k] - aa) * (asset3[k] - aa);
+                    }
+                    if (!(vm > 0.0) || !(va > 0.0) || !(sigmaMarket > 0.0))
+                    {
+                        continue;
+                    }
+                    const Real rho = cov / std::sqrt(vm * va);
+                    out.values[i] = shrink * rho * sigmaAsset / sigmaMarket + (1.0 - shrink);
+                }
+                return out;
+            }
+
             static Value scalar(Real x)
             {
                 Value v;
@@ -682,6 +855,10 @@ namespace quantBacktest::script
                 if (op == "beta" || op == "residual_volatility")
                 {
                     return regression(n, s);
+                }
+                if (op == "shrunk_beta")
+                {
+                    return shrunkBeta(n, s);
                 }
                 if (op == "moving_average")
                 {
@@ -1071,6 +1248,10 @@ namespace quantBacktest::script
                         return false;
                     }
                 }
+                if (program_.portfolio.text == "ts_momentum" && e.reach(program_.portfolio, t) < 0)
+                {
+                    return false;
+                }
                 const Node *betas = this->betas();
                 return betas == nullptr || e.reach(*betas, t) >= 0;
             }
@@ -1095,11 +1276,28 @@ namespace quantBacktest::script
                 }
                 const Node &portfolio = program_.portfolio;
                 const Node *scoreNode = find("score");
-                if (scoreNode == nullptr)
+                Value score;
+                if (portfolio.text == "betting_against_beta")
+                {
+                    // Long the low betas: the score is minus the beta.
+                    score.values = day.beta;
+                    for (Real &x : score.values)
+                    {
+                        x = -x;
+                    }
+                }
+                else if (portfolio.text == "ts_momentum")
+                {
+                    score = e.timeSeriesMomentum(portfolio, t);
+                }
+                else if (scoreNode != nullptr)
+                {
+                    score = e.eval(*scoreNode, t);
+                }
+                else
                 {
                     return;
                 }
-                const Value score = e.eval(*scoreNode, t);
                 day.score.assign(assets, kNaN);
                 std::vector<Index> candidates;
                 for (Index i = 0; i < assets; ++i)
@@ -1213,9 +1411,14 @@ namespace quantBacktest::script
                 return candidates;
             }
 
-            // The betas of a beta neutrality, or null.
+            // The betas of a beta neutrality or of betting against beta, or
+            // null.
             const Node *betas() const
             {
+                if (program_.portfolio.text == "betting_against_beta")
+                {
+                    return &program_.portfolio.argument("beta");
+                }
                 for (const Node &o : program_.overlays)
                 {
                     if (o.text == "neutral" && o.argument("to").text == "beta")
@@ -1312,6 +1515,15 @@ namespace quantBacktest::script
         else if (p.text == "proportional")
         {
             a.method = AllocationMethod::Proportional;
+        }
+        else if (p.text == "betting_against_beta")
+        {
+            a.method = AllocationMethod::RankWeights;
+            a.leg_beta = 1.0;
+        }
+        else if (p.text == "ts_momentum")
+        {
+            a.method = AllocationMethod::TimeSeries;
         }
         else if (p.text == "long_short" && (!p.argument("short").is_none() || p.argument("weights").text != "equal"))
         {
@@ -1421,9 +1633,14 @@ namespace quantBacktest::script
             {
                 a.max_gross = o.argument("maximum").number;
             }
+            else if (o.text == "overlapping")
+            {
+                a.cohorts = whole(o.argument("holding"));
+            }
         }
         const bool legs = p.text == "long_short" && a.method == AllocationMethod::EqualWeight;
-        if (p.text == "long_short" || p.text == "rank_weights" || p.text == "proportional" || !p.argument("where").is_none() || a.neutral.beta)
+        if (p.text == "long_short" || p.text == "rank_weights" || p.text == "proportional" || p.text == "betting_against_beta" || p.text == "ts_momentum" ||
+            !p.argument("where").is_none() || a.neutral.beta)
         {
             a.selection = std::make_shared<ScriptSelection>(program, std::move(prepared), periodsPerYear, legs);
         }
