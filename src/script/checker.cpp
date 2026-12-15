@@ -153,9 +153,20 @@ namespace quantBacktest::script
             {
                 return span(node.argument("lag"));
             }
+            if (op == "shrunk_beta")
+            {
+                // The three-day returns of the correlation start two days
+                // before its window.
+                const auto days = std::max(static_cast<std::int64_t>(node.argument("volatility").number), static_cast<std::int64_t>(node.argument("correlation").number) + 2);
+                return {0, days};
+            }
+            if (op == "ts_momentum")
+            {
+                return longest(span(node.argument("lookback")), span(node.argument("window")));
+            }
             if (op == "volatility" || op == "ewma_volatility" || op == "beta" || op == "residual_volatility" || op == "realized" || op == "ewma" ||
                 op == "equal_weight" || op == "minimum_variance" || op == "maximum_sharpe" || op == "risk_parity" || op == "long_short" ||
-                op == "rank_weights" || op == "proportional")
+                op == "rank_weights" || op == "proportional" || op == "betting_against_beta")
             {
                 return span(node.argument("window"));
             }
@@ -202,7 +213,7 @@ namespace quantBacktest::script
             // A time series of an expression reads that expression in the
             // past: the lookbacks add up. Anything else reads its arguments
             // on the day: the longest wins.
-            if (node.kind == Node::Kind::Call && (node.text == "moving_average" || node.text == "lag" || node.text == "beta"))
+            if (node.kind == Node::Kind::Call && (node.text == "moving_average" || node.text == "lag" || node.text == "beta" || node.text == "shrunk_beta"))
             {
                 return plus(own(node), children);
             }
@@ -832,9 +843,14 @@ namespace quantBacktest::script
                         error(shortLeg.at, "the legs overlap: together they take more than 100% of the assets");
                     }
                 }
-                if ((op == "rank_weights" || op == "proportional") && node.type == Type::Portfolio && !options_.allow_short)
+                if ((op == "rank_weights" || op == "proportional" || op == "betting_against_beta" || op == "ts_momentum") && node.type == Type::Portfolio &&
+                    !options_.allow_short)
                 {
                     error(node.at, op + " holds a short leg: the run must allow short selling (allow_short)");
+                }
+                if (op == "betting_against_beta" && !options_.allow_borrowing)
+                {
+                    error(node.at, "betting_against_beta levers its legs to a beta of one: the run must allow borrowing (allow_borrowing)");
                 }
                 if (op == "neutral")
                 {
@@ -1334,6 +1350,27 @@ namespace quantBacktest::script
                     {
                         error(o.at, o.text + " measures the unscaled portfolio between its rebalancings: it needs a rebalancing calendar");
                     }
+                    if (o.text == "overlapping")
+                    {
+                        if (rebalance.is_none())
+                        {
+                            error(o.at, "overlapping portfolios are formed on a calendar: it needs a rebalancing calendar");
+                        }
+                        const Node &band = program.schedule.argument("drift");
+                        if (!band.is_none() && band.argument("action").text == "reestimate")
+                        {
+                            error(o.at, "overlapping portfolios are formed on the calendar only: a drift band cannot form a new one (action reestimate)");
+                        }
+                        continue;
+                    }
+                    if ((o.text == "neutral" || o.text == "max_weight") && (portfolio.text == "betting_against_beta" || portfolio.text == "ts_momentum"))
+                    {
+                        error(o.at, portfolio.text == "betting_against_beta"
+                                        ? o.text + " does not apply to betting_against_beta: its legs at a beta of one already make it beta neutral, "
+                                                   "and levering them moves every weight"
+                                        : o.text + " does not apply to ts_momentum: each position is sized on its own volatility");
+                        continue;
+                    }
                     if (o.text == "neutral")
                     {
                         const std::string &to = o.argument("to").text;
@@ -1386,11 +1423,21 @@ namespace quantBacktest::script
                                         numberText(portfolio.argument("window").number) + "d)");
                     }
                     const bool shorts = ((portfolio.text == "minimum_variance" || portfolio.text == "maximum_sharpe") && portfolio.argument("min_weight").number < 0.0) ||
-                                        portfolio.text == "rank_weights" || portfolio.text == "proportional" ||
-                                        (portfolio.text == "long_short" && !portfolio.argument("short").is_none());
+                                        portfolio.text == "rank_weights" || portfolio.text == "proportional" || portfolio.text == "betting_against_beta" ||
+                                        portfolio.text == "ts_momentum" || (portfolio.text == "long_short" && !portfolio.argument("short").is_none());
                     if (o.text != "target_volatility" && (o.text == "risk_contribution_cap" || o.argument("action").text == "redistribute") && shorts)
                     {
                         error(o.at, "the risk-contribution cap and the redistribution of a capped weight apply to long portfolios only");
+                    }
+                }
+                if (portfolio.text == "ts_momentum" && !options_.allow_borrowing)
+                {
+                    const auto cap = std::find_if(program.overlays.begin(), program.overlays.end(), [](const Node &o)
+                                                  { return o.text == "max_gross"; });
+                    if (cap == program.overlays.end() || cap->argument("maximum").number > 1.0)
+                    {
+                        error(portfolio.at, "ts_momentum sizes each position on its volatility and can hold more than its capital: the run must allow "
+                                            "borrowing (allow_borrowing), or the script cap the gross exposure with max_gross(100%)");
                     }
                 }
                 const bool drift = !program.schedule.argument("drift").is_none();

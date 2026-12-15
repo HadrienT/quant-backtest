@@ -191,6 +191,7 @@ namespace quantBacktest::script
                 {"ewma_volatility", {"ewma_volatility(10d, 40d)", Type::Cross}},
                 {"beta", {"beta(to=factor(\"mkt_rf\"), window=40d)", Type::Cross}},
                 {"residual_volatility", {"residual_volatility([\"mkt_rf\", \"smb\"], 40d)", Type::Cross}},
+                {"shrunk_beta", {"shrunk_beta(factor(\"mkt_rf\"), volatility=30d, correlation=40d, shrink=0.6)", Type::Cross}},
                 {"moving_average", {"moving_average(total_return(), 1m)", Type::Cross}},
                 {"lag", {"lag(price(), 5d) / price()", Type::Cross}},
                 {"rank", {"rank(total_return()) within sector", Type::Cross}},
@@ -543,6 +544,7 @@ namespace quantBacktest::script
         {
             CheckOptions options;
             options.allow_short = true;
+            options.allow_borrowing = true;
             ShortRun out;
             out.program = compiled(text, options);
             MarketData data = market.data();
@@ -552,9 +554,34 @@ namespace quantBacktest::script
             AllocationStrategy strategy(plan.allocation);
             BacktestConfig config = backtest(nullptr);
             config.allow_short = true;
+            config.allow_borrowing = true;
             run_backtest(data, strategy, config);
             out.history = strategy.history();
             return out;
+        }
+
+        // A market whose daily total returns are planted: `ret(t, i)`, the
+        // closes compounding them, no dividend, open, high and low at the
+        // close.
+        template <class Return>
+        testing::SyntheticMarket plantedMarket(Index days, Index assets, Return ret)
+        {
+            testing::MarketOptions options;
+            options.dividends = false;
+            testing::SyntheticMarket m = testing::makeMarket(days, assets, 1, options);
+            for (Index i = 0; i < assets; ++i)
+            {
+                Real price = 100.0;
+                for (Index t = 0; t < days; ++t)
+                {
+                    price *= t == 0 ? 1.0 : 1.0 + ret(t, i);
+                    for (std::vector<Real> *table : {&m.open, &m.high, &m.low, &m.close})
+                    {
+                        (*table)[m.at(t, i)] = price;
+                    }
+                }
+            }
+            return m;
         }
 
         Index dayOf(const testing::SyntheticMarket &market, Date date)
@@ -723,6 +750,142 @@ namespace quantBacktest::script
         }
     }
 
+    // Jegadeesh and Titman (1993): with overlapping holding periods, the
+    // portfolio held after each rebalancing is the mean of the portfolios
+    // formed on it and on the K - 1 before.
+    TEST(ScriptInterpreter, OverlappingPortfoliosAreTheMeanOfTheLastOnesFormed)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(400, 20, 61);
+        const Tables tables = makeTables(market, 62);
+        const std::string base = "strategy \"t\"\nuniverse all\nschedule rebalance monthly\nsignal mom = momentum(3m, 5d)\n"
+                                 "portfolio long_short(mom, long=top 30%, short=bottom 30%, window=21d)\n";
+        const ShortRun single = runShort(market, tables, base);
+        const ShortRun overlapping = runShort(market, tables, base + "overlay overlapping(holding=3)\n");
+        ASSERT_GT(single.history.size(), 8u);
+        ASSERT_EQ(single.history.size(), overlapping.history.size());
+        bool differs = false;
+        for (Index k = 0; k < single.history.size(); ++k)
+        {
+            EXPECT_EQ(single.history[k].date, overlapping.history[k].date);
+            const Index first = k < 2 ? 0 : k - 2;
+            for (Index i = 0; i < market.assets; ++i)
+            {
+                Real mean = 0.0;
+                for (Index c = first; c <= k; ++c)
+                {
+                    mean += single.history[c].weights[i];
+                }
+                mean /= static_cast<Real>(k - first + 1);
+                EXPECT_NEAR(overlapping.history[k].weights[i], mean, 1e-15);
+                differs = differs || std::abs(mean - single.history[k].weights[i]) > 0.01;
+            }
+        }
+        EXPECT_TRUE(differs);
+    }
+
+    // Acceptance criterion of B12: on a market with planted betas, betting
+    // against beta is long the low betas and short the high ones, each leg at
+    // a beta of one, so the portfolio has none: with the betas it estimates
+    // exactly, and with the planted ones within the estimation error.
+    TEST(ScriptInterpreter, BettingAgainstBetaHasLegsAtABetaOfOne)
+    {
+        const Index assets = 20;
+        std::mt19937_64 rng(71);
+        std::normal_distribution<Real> normal(0.0, 1.0);
+        const Index days = 700;
+        std::vector<Real> marketReturn(days);
+        for (Real &x : marketReturn)
+        {
+            x = 0.0003 + 0.01 * normal(rng);
+        }
+        const auto planted = [&](Index i)
+        { return 0.4 + 1.2 * static_cast<Real>(i) / static_cast<Real>(assets - 1); };
+        std::vector<Real> noise(days * assets);
+        for (Real &x : noise)
+        {
+            x = 0.003 * normal(rng);
+        }
+        const testing::SyntheticMarket market = plantedMarket(days, assets, [&](Index t, Index i)
+                                                              { return planted(i) * marketReturn[t] + noise[t * assets + i]; });
+        Tables tables = makeTables(market, 72);
+        tables.factor = marketReturn;
+        const ShortRun bab = runShort(market, tables,
+                                      "strategy \"t\"\nuniverse all\nschedule rebalance monthly\n"
+                                      "signal b = shrunk_beta(factor(\"mkt_rf\"), volatility=126d, correlation=250d, shrink=1)\n"
+                                      "portfolio betting_against_beta(b, window=21d)\n");
+        ASSERT_GT(bab.history.size(), 10u);
+        const MarketData data = market.data();
+        const EventIndex events(data);
+        for (const AllocationRecord &r : bab.history)
+        {
+            const MarketView view(data, events, dayOf(market, r.date));
+            const std::vector<Real> beta = evaluate(bab.program, "b", view, tables.data(), 252.0);
+            Real longBeta = 0.0;
+            Real shortBeta = 0.0;
+            Real longPlanted = 0.0;
+            Real shortPlanted = 0.0;
+            for (Index i = 0; i < assets; ++i)
+            {
+                const Real w = r.weights[i];
+                (w > 0.0 ? longBeta : shortBeta) += std::abs(w) * beta[i];
+                (w > 0.0 ? longPlanted : shortPlanted) += std::abs(w) * planted(i);
+                // Long the low betas, short the high ones; near the median,
+                // the estimation error can swap two neighbours.
+                if (i + 3 < assets / 2)
+                {
+                    EXPECT_GT(w, 0.0) << i;
+                }
+                if (i >= assets / 2 + 3)
+                {
+                    EXPECT_LT(w, 0.0) << i;
+                }
+            }
+            EXPECT_NEAR(longBeta, 1.0, 1e-12);
+            EXPECT_NEAR(shortBeta, 1.0, 1e-12);
+            EXPECT_NEAR(longPlanted, 1.0, 0.05);
+            EXPECT_NEAR(shortPlanted, 1.0, 0.05);
+        }
+    }
+
+    // Acceptance criterion of B12: on planted trends, time-series momentum is
+    // long the rising assets and short the falling ones, each sized at the
+    // target over its own planted volatility, divided by the number of assets.
+    TEST(ScriptInterpreter, TimeSeriesMomentumFollowsAPlantedTrend)
+    {
+        const Index assets = 6;
+        const auto drift = [](Index i)
+        { return i % 2 == 0 ? 0.004 : -0.004; };
+        const auto sigma = [](Index i)
+        { return 0.006 * (1.0 + 0.2 * static_cast<Real>(i)); };
+        std::mt19937_64 rng(81);
+        std::normal_distribution<Real> normal(0.0, 1.0);
+        const Index days = 600;
+        std::vector<Real> shocks(days * assets);
+        for (Real &x : shocks)
+        {
+            x = normal(rng);
+        }
+        const testing::SyntheticMarket market = plantedMarket(days, assets, [&](Index t, Index i)
+                                                              { return drift(i) + sigma(i) * shocks[t * assets + i]; });
+        const Tables tables = makeTables(market, 82);
+        const ShortRun tsmom = runShort(market, tables,
+                                        "strategy \"t\"\nuniverse all\nschedule rebalance monthly\n"
+                                        "portfolio ts_momentum(lookback=12m, target=40%, center_of_mass=60d, window=252d)\n");
+        ASSERT_GT(tsmom.history.size(), 10u);
+        for (const AllocationRecord &r : tsmom.history)
+        {
+            for (Index i = 0; i < assets; ++i)
+            {
+                const Real w = r.weights[i];
+                EXPECT_EQ(w > 0.0, drift(i) > 0.0) << i;
+                // The planted volatility, annualised with 261 days as in the
+                // paper, against the one estimated.
+                const Real ratio = std::abs(w) * static_cast<Real>(assets) * sigma(i) * std::sqrt(261.0) / 0.40;
+                EXPECT_NEAR(ratio, 1.0, 0.2) << i;
+            }
+        }
+    }
+
     TEST(ScriptInterpreter, TheDecisionAtADateIgnoresTheDaysAfterIt)
     {
         // A long leg on a mask, on 8 assets; and both legs made neutral
@@ -736,14 +899,25 @@ namespace quantBacktest::script
             "signal b = beta(factor(\"mkt_rf\"), 42d)\n"
             "portfolio long_short(v, long=bottom 40%, short=top 40%, weights=rank, window=30d)\n"
             "overlay neutral(beta, by=b), neutral(dollar), max_gross(150%)\n",
+            // Betting against beta and time-series momentum (B12), whose
+            // betas and sizes read the factor and the cash rate, held in
+            // overlapping portfolios.
+            "strategy \"t\"\nuniverse all\nschedule rebalance weekly\n"
+            "signal b = shrunk_beta(factor(\"mkt_rf\"), volatility=30d, correlation=40d, shrink=0.3)\n"
+            "portfolio betting_against_beta(b, window=30d)\n"
+            "overlay overlapping(holding=3)\n",
+            "strategy \"t\"\nuniverse all\nschedule rebalance weekly\n"
+            "portfolio ts_momentum(lookback=2m, target=40%, center_of_mass=20d, window=60d)\n"
+            "overlay overlapping(3)\n",
         };
         for (const std::string &text : texts)
         {
-            const testing::SyntheticMarket market = testing::makeMarket(300, text.find("neutral") == std::string::npos ? 8 : 24, 21);
+            const testing::SyntheticMarket market = testing::makeMarket(300, text.find("half") != std::string::npos ? 8 : 24, 21);
             const Tables tables = makeTables(market, 22);
             const std::vector<Real> borrow(market.days, 0.01 / 252.0);
             CheckOptions options;
             options.allow_short = true;
+            options.allow_borrowing = true;
             const Program program = compiled(text, options);
             const Index day = 230;
             const auto decide = [&](const testing::SyntheticMarket &m, const Tables &t)
@@ -766,6 +940,7 @@ namespace quantBacktest::script
                 }
                 BacktestConfig config = backtest(nullptr);
                 config.allow_short = true;
+                config.allow_borrowing = true;
                 return decide_at(cut, plan.allocation, config);
             };
             const DecisionAt before = decide(market, tables);

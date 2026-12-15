@@ -278,6 +278,12 @@ namespace quantBacktest::script
                 {
                     return "the beta of the daily excess total returns to " + inner(n.argument("to")) + " over the last " + w(n, "window");
                 }
+                if (op == "shrunk_beta")
+                {
+                    return "the beta of Frazzini and Pedersen (2014): the correlation of the overlapping three-day log returns with " + inner(n.argument("to")) +
+                           " over the last " + w(n, "correlation") + ", times the ratio of the volatilities of the daily log returns over the last " +
+                           w(n, "volatility") + ", weighted " + w(n, "shrink") + " and the rest given to a beta of one";
+                }
                 if (op == "residual_volatility")
                 {
                     return "the annualised volatility of the residuals of the daily excess total returns on the factors " + phrase(n.argument("factors")) +
@@ -396,6 +402,24 @@ namespace quantBacktest::script
                     text = "Portfolio: long the assets that can be held with a positive " + inner(p.argument("score")) +
                            ", in proportion to it, and short those with a negative one, each leg summing to 100%, with " + condition(p) + ".";
                 }
+                else if (p.text == "betting_against_beta")
+                {
+                    text = "Portfolio: betting against beta (Frazzini and Pedersen 2014, section 3.2): long the assets that can be held whose rank by " +
+                           inner(p.argument("beta")) +
+                           " is below the mean rank and short those above, each weighing the distance of its rank from the mean rank, then each leg "
+                           "levered to a beta of one with those betas, so that the portfolio has none; it borrows, and an asset whose beta is not known is "
+                           "not held; with " +
+                           condition(p) + ".";
+                }
+                else if (p.text == "ts_momentum")
+                {
+                    text = "Portfolio: time-series momentum (Moskowitz, Ooi and Pedersen 2012, section 4.1): each asset that can be held is long when its "
+                           "total return over the last " +
+                           w(p, "lookback") + " is above that of cash, short when below, sized at " + w(p, "target") +
+                           " a year over its volatility, and divided by the number of such assets; the volatility weighs the daily returns of the window "
+                           "with a centre of mass of " +
+                           w(p, "center_of_mass") + ", around their weighted mean, annualised with 261 days; with " + condition(p) + ".";
+                }
                 else
                 {
                     text = "Portfolio: " + p.text + ", with " + condition(p) + ".";
@@ -506,6 +530,12 @@ namespace quantBacktest::script
                 if (o.text == "max_gross")
                 {
                     return "Scale the portfolio down when the sum of its absolute weights is above " + w(o, "maximum") + ".";
+                }
+                if (o.text == "overlapping")
+                {
+                    return "Hold the mean of the last " + w(o, "holding") +
+                           " portfolios formed on the calendar, each kept that many rebalancings (the overlapping portfolios of Jegadeesh and Titman 1993); "
+                           "an asset of an earlier portfolio that can no longer be held is sold.";
                 }
                 std::string text = sentenceCase(o.text) + ":";
                 for (const auto &[name, value] : o.arguments)

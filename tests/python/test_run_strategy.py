@@ -294,6 +294,53 @@ def test_a_neutral_long_short_portfolio_has_no_net_weight_and_no_beta():
     assert (weights < 0.0).any() and (result["strategy"]["shares"] < 0.0).any()
 
 
+BETTING_AGAINST_BETA = """strategy "Betting against beta"
+universe all
+schedule rebalance monthly
+signal b = shrunk_beta(factor("mkt_rf"), volatility=60d, correlation=120d, shrink=0.6)
+portfolio betting_against_beta(b, window=21d)
+"""
+
+
+def test_betting_against_beta_levers_each_leg_to_a_beta_of_one():
+    rng = np.random.default_rng(11)
+    days, assets = 400, 16
+    dates = np.arange("2015-01-01", "2020-01-01", dtype="datetime64[D]")
+    dates = dates[np.is_busday(dates)][:days]
+    factor = rng.normal(0.0003, 0.01, days)
+    beta = np.linspace(0.4, 1.6, assets)
+    returns = factor[:, None] * beta[None, :] + rng.normal(0.0, 0.003, (days, assets))
+    returns[0] = 0.0
+    close = 100.0 * np.cumprod(1.0 + returns, axis=0)
+    borrow = np.full(days, 0.01 / 252.0)
+    checked = qb.validate_strategy(BETTING_AGAINST_BETA, allow_short=True)
+    assert not checked["ok"]
+    assert "must allow borrowing" in checked["errors"][0]["message"]
+    result = qb.run_strategy(
+        BETTING_AGAINST_BETA,
+        dates,
+        close,
+        initial_capital=1e6,
+        factors={"mkt_rf": factor},
+        allow_short=True,
+        allow_borrowing=True,
+        borrow_rate=borrow,
+    )
+    assert "Frazzini and Pedersen" in result["read_back"]
+    weights = result["allocations"]["weights"]
+    assert len(weights) > 5
+    long_leg = np.where(weights > 0.0, weights, 0.0)
+    short_leg = np.where(weights < 0.0, -weights, 0.0)
+    # At one against the planted betas shrunk as the script asks, within the
+    # error of their estimate; not against the planted betas themselves.
+    shrunk = 0.6 * beta + 0.4
+    assert np.abs(long_leg @ shrunk - 1.0).max() < 0.05
+    assert np.abs(short_leg @ shrunk - 1.0).max() < 0.05
+    assert (long_leg @ beta < 0.9).all()
+    # Long the low betas: the long leg is levered above 100 %.
+    assert (long_leg.sum(axis=1) > 1.0).all() and (short_leg.sum(axis=1) < 1.0).all()
+
+
 UNDEFINED_CASH = """strategy "Maximum Sharpe, cash when undefined"
 universe all
 schedule rebalance every(20d)

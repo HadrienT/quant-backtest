@@ -48,6 +48,21 @@ namespace quantBacktest
     /// in absolute value.
     std::vector<Real> proportional_weights(std::span<const Real> score);
 
+    /// The time-series portfolio of Moskowitz, Ooi and Pedersen (2012),
+    /// "Time series momentum", Journal of Financial Economics 104(2), section
+    /// 4.1: each asset with a score holds its score, divided by the number of
+    /// assets with a score (the paper averages its instruments). The score is
+    /// the signed size of a position, such as the sign of a past excess return
+    /// times 40 % over the volatility; the gross exposure is not fixed.
+    std::vector<Real> time_series_weights(std::span<const Real> score);
+
+    /// Frazzini and Pedersen (2014), section 3.2, equation 17: the long leg of
+    /// `weights` is scaled by `target` over its beta, the short leg by
+    /// `target` over the beta of its holdings, so that each leg has the
+    /// target beta and the portfolio none. `beta` is that of each asset; a leg
+    /// whose beta is not positive has no such scaling, and raises `Undefined`.
+    std::vector<Real> lever_legs(std::span<const Real> weights, std::span<const Real> beta, Real target);
+
     /// The ranks of the scores among the candidates, from 1, ties averaged;
     /// NaN for an asset that is not a candidate.
     std::vector<Real> average_ranks(std::span<const Real> score);

@@ -95,7 +95,11 @@ def test_the_corpus_validates_with_its_fingerprints():
     corpus = qb.strategy_corpus()
     assert len(corpus) >= 10
     for entry in corpus:
-        v = qb.validate_strategy(entry["script"], allow_short=entry["allow_short"])
+        v = qb.validate_strategy(
+            entry["script"],
+            allow_short=entry["allow_short"],
+            allow_borrowing=entry["allow_borrowing"],
+        )
         assert v["ok"], entry["script"]
         assert v["fingerprint"] == entry["fingerprint"]
         assert entry["sentence"]
