@@ -387,10 +387,14 @@ namespace quantBacktest::script
                 CheckResult result;
                 if (errors_.empty() && hasSchedule && hasPortfolio && !program.universe.empty())
                 {
-                    Lookback warm = walk(program.portfolio, program);
+                    const Lookback portfolioWarm = walk(program.portfolio, program);
+                    Lookback warm = portfolioWarm;
                     for (const Node &o : program.overlays)
                     {
-                        warm = longest(warm, walk(o, program));
+                        // The unscaled portfolio is measured over the window
+                        // after its first target.
+                        warm = longest(warm, o.text == "volatility_managed" || o.text == "risk_managed" ? plus(portfolioWarm, span(o.argument("window")))
+                                                                                                        : walk(o, program));
                     }
                     program.warm_up = warm;
                     result.program = std::move(program);
@@ -800,7 +804,8 @@ namespace quantBacktest::script
                         error(low.at, "a negative minimum weight is a short position: the run must allow short selling (allow_short)");
                     }
                 }
-                if (op == "target_volatility" && node.argument("max_gross").number > 1.0 && !options_.allow_borrowing)
+                if ((op == "target_volatility" || op == "volatility_managed" || op == "risk_managed") && node.argument("max_gross").number > 1.0 &&
+                    !options_.allow_borrowing)
                 {
                     error(node.argument("max_gross").at, "a gross exposure above 100% borrows: the run must allow borrowing (allow_borrowing)");
                 }
@@ -1281,8 +1286,21 @@ namespace quantBacktest::script
                 const Node &rebalance = program.schedule.argument("rebalance");
                 const Node *estimator = nullptr;
                 bool risk = false;
+                const Node *scaling = nullptr;
                 for (const Node &o : program.overlays)
                 {
+                    if (o.text == "target_volatility" || o.text == "volatility_managed" || o.text == "risk_managed")
+                    {
+                        if (scaling != nullptr)
+                        {
+                            error(o.at, "the exposure is set once: " + scaling->text + " and " + o.text + " both scale the portfolio");
+                        }
+                        scaling = &o;
+                    }
+                    if ((o.text == "volatility_managed" || o.text == "risk_managed") && rebalance.is_none())
+                    {
+                        error(o.at, o.text + " measures the unscaled portfolio between its rebalancings: it needs a rebalancing calendar");
+                    }
                     if (o.text == "max_weight")
                     {
                         if (portfolio.text == "risk_parity")

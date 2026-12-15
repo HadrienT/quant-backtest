@@ -1268,6 +1268,11 @@ namespace quantBacktest::script
                 policy.volatility_target = VolatilityTarget{o.argument("target").number, o.argument("band").number, o.argument("max_gross").number};
                 policy.volatility = modelOf(o.argument("estimator"));
             }
+            else if (o.text == "volatility_managed" || o.text == "risk_managed")
+            {
+                const bool managed = o.text == "volatility_managed";
+                policy.realized_scaling = RealizedScaling{o.argument("target").number, whole(o.argument("window")), managed ? 2 : 1, managed, o.argument("max_gross").number};
+            }
             else if (o.text == "volatility_cap")
             {
                 policy.volatility_cap = VolatilityCap{o.argument("maximum").number, o.argument("band").number, capAction(o)};

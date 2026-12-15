@@ -127,6 +127,24 @@ namespace quantBacktest
                 throw Error("a volatility target needs a positive target, a band in [0, 1) and a positive gross limit");
             }
         }
+        if (policy.realized_scaling)
+        {
+            const RealizedScaling &r = *policy.realized_scaling;
+            if (!positiveFinite(r.target) || r.window < 2 || (r.power != 1 && r.power != 2) || !positiveFinite(r.max_gross))
+            {
+                throw Error("a scaling by the realized volatility needs a positive target, a window of at least 2 returns, a power of 1 or 2 and a "
+                            "positive gross limit");
+            }
+            if (policy.volatility_target)
+            {
+                throw Error("a portfolio is scaled by its ex-ante volatility or by its realized volatility, not both");
+            }
+            if (calendar.rule == CalendarRule::None)
+            {
+                throw Error("a scaling by the realized volatility needs a rebalancing calendar: the unscaled portfolio is measured between its "
+                            "rebalancings");
+            }
+        }
         if (policy.has_risk_rules())
         {
             if (!policy.volatility)
@@ -216,6 +234,17 @@ namespace quantBacktest
             const VolatilityTarget &v = *policy.volatility_target;
             text += "; scaled to an ex-ante volatility of " + percent(v.target) + " a year (Harvey et al. 2018), rebalanced outside ±" + percent(v.band) +
                     " of it, gross exposure at most " + percent(v.max_gross);
+        }
+        if (policy.realized_scaling)
+        {
+            const RealizedScaling &r = *policy.realized_scaling;
+            text += r.power == 2 ? "; scaled by the square of " + percent(r.target) +
+                                       " over the realized volatility of its own unscaled daily returns, around their mean, over the last " +
+                                       std::to_string(r.window) + " days (Moreira and Muir 2017)"
+                                 : "; scaled by " + percent(r.target) + " over the realized volatility of its own unscaled daily returns, around zero, over the last " +
+                                       std::to_string(r.window) + " days (Barroso and Santa-Clara 2015)";
+            text += ", gross exposure at most " + percent(r.max_gross) + "; nothing is held before the unscaled portfolio has " + std::to_string(r.window) +
+                    " daily returns";
         }
         if (policy.volatility)
         {
@@ -466,6 +495,53 @@ namespace quantBacktest
             std::copy(trial.begin(), trial.end(), weights.begin());
         }
         throw Error("the risk-contribution cap of " + percent(maximum) + " could not be met");
+    }
+
+    Real realized_volatility(std::span<const Real> returns, bool demean, Real periods_per_year)
+    {
+        if (returns.empty())
+        {
+            return std::numeric_limits<Real>::quiet_NaN();
+        }
+        const auto n = static_cast<Real>(returns.size());
+        Real mean = 0.0;
+        if (demean)
+        {
+            for (const Real r : returns)
+            {
+                mean += r / n;
+            }
+        }
+        Real squares = 0.0;
+        for (const Real r : returns)
+        {
+            squares += (r - mean) * (r - mean);
+        }
+        return std::sqrt(squares / n * periods_per_year);
+    }
+
+    void scale_to_realized(std::span<Real> weights, Real volatility, const RealizedScaling &scaling, std::vector<RebalanceReason> *reasons)
+    {
+        Real gross = 0.0;
+        for (const Real w : weights)
+        {
+            gross += std::abs(w);
+        }
+        if (!(gross > 0.0))
+        {
+            return;
+        }
+        const Real limit = scaling.max_gross / gross;
+        const Real ratio = scaling.target / volatility;
+        const Real scale = volatility > 0.0 ? std::min(scaling.power == 2 ? ratio * ratio : ratio, limit) : limit;
+        for (Real &w : weights)
+        {
+            w *= scale;
+        }
+        if (reasons != nullptr)
+        {
+            reasons->push_back({RebalanceCause::PortfolioVolatility, npos, volatility, scaling.target});
+        }
     }
 
     void scale_to_volatility(std::span<Real> weights, std::span<const Real> covariance, const VolatilityTarget &target, Real periods_per_year,

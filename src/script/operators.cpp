@@ -379,7 +379,37 @@ namespace quantBacktest::script
                     .with(params({std::move(P("target", Type::Fraction, "the annualised volatility aimed at").above(0.0)), estimator(),
                                   std::move(band("10%", "the relative distance from the target that triggers a rebalancing").below(1.0)),
                                   std::move(P("max_gross", Type::Fraction, "the largest sum of absolute weights; above 100 %, the run borrows").otherwise("100%").above(0.0))}))
-                    .reference("Harvey et al. (2018), Journal of Portfolio Management 45(1); Moreira and Muir (2017), Journal of Finance 72(4)"),
+                    .reference("Harvey et al. (2018), Journal of Portfolio Management 45(1)"),
+                O("volatility_managed", Context::Overlay, "overlay", Type::Overlay,
+                  "scales each target by the square of the target over the realized volatility of the portfolio's own unscaled daily returns, around "
+                  "their mean, over the window; nothing is held before that window is full")
+                    .with(params({std::move(P("target", Type::Fraction, "the annualised volatility at which the exposure is one")
+                                                .above(0.0)
+                                                .paper("Moreira and Muir choose their constant on the whole sample, so that the managed factor has "
+                                                       "the volatility of the unmanaged one: not known in advance; the volatility of the factor is "
+                                                       "the usual choice")),
+                                  std::move(P("window", Type::Days, "the daily returns of the unscaled portfolio measured")
+                                                .atLeast(2)
+                                                .whole()
+                                                .paper("Moreira and Muir: the daily returns of the previous month (21d)")),
+                                  std::move(P("max_gross", Type::Fraction, "the largest sum of absolute weights; above 100 %, the run borrows")
+                                                .above(0.0)
+                                                .paper("Moreira and Muir leave the exposure uncapped in their main results"))}))
+                    .reference("Moreira and Muir (2017), Journal of Finance 72(4)")
+                    .delivered("B12"),
+                O("risk_managed", Context::Overlay, "overlay", Type::Overlay,
+                  "scales each target by the target over the realized volatility of the portfolio's own unscaled daily returns, around zero, over the "
+                  "window; nothing is held before that window is full")
+                    .with(params({std::move(P("target", Type::Fraction, "the annualised volatility aimed at").above(0.0).paper("Barroso and Santa-Clara: 12% a year")),
+                                  std::move(P("window", Type::Days, "the daily returns of the unscaled portfolio measured")
+                                                .atLeast(2)
+                                                .whole()
+                                                .paper("Barroso and Santa-Clara: the daily returns of the previous six months (126d)")),
+                                  std::move(P("max_gross", Type::Fraction, "the largest sum of absolute weights; above 100 %, the run borrows")
+                                                .above(0.0)
+                                                .paper("Barroso and Santa-Clara leave the exposure uncapped"))}))
+                    .reference("Barroso and Santa-Clara (2015), Journal of Financial Economics 116(1)")
+                    .delivered("B12"),
                 O("volatility_cap", Context::Overlay, "overlay", Type::Overlay, "scales down the weight of an asset whose ex-ante volatility is above the maximum")
                     .with(params({std::move(P("maximum", Type::Fraction, "the annualised volatility above which a weight is scaled").above(0.0)),
                                   band("10%", "how far above the maximum, and how much higher than when it was sized, a volatility must go to trigger"), capAction(), estimator()}))

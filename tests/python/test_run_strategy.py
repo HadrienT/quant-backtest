@@ -219,3 +219,31 @@ def test_a_named_signal_reads_the_tables_its_paper_needs():
         qb.run_strategy(
             NAMED_VALUE, dates, close, initial_capital=1e6, fundamentals=fundamentals
         )
+
+
+RISK_MANAGED = """strategy "Risk-managed minimum variance"
+universe all
+schedule rebalance monthly
+portfolio minimum_variance(window=60d)
+overlay risk_managed(target=12%, window=42d, max_gross=100%)
+"""
+
+
+def test_a_realized_scaling_holds_nothing_before_its_window():
+    dates, close, *_ = market()
+    result = qb.run_strategy(RISK_MANAGED, dates, close, initial_capital=1e6)
+    assert "Barroso and Santa-Clara 2015" in result["read_back"]
+    assert result["warm_up"]["days"] == 102
+    first = np.searchsorted(dates, result["first_decision"])
+    assert first >= 102
+    assert (result["strategy"]["shares"][: first + 1] == 0.0).all()
+    reasons = result["allocations"]["reasons"]
+    assert all(r[-1]["cause"] == "portfolio_volatility" for r in reasons)
+    assert all(r[-1]["limit"] == 0.12 for r in reasons)
+    with pytest.raises(qb.Error, match="must allow borrowing"):
+        qb.run_strategy(
+            RISK_MANAGED.replace("max_gross=100%", "max_gross=150%"),
+            dates,
+            close,
+            initial_capital=1e6,
+        )

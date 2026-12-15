@@ -106,20 +106,34 @@ namespace quantBacktest::script
             << errors;
         EXPECT_NE(errors.find("momentum needs 'skip'"), std::string::npos) << errors;
         EXPECT_NE(errorsOf(kHead + "signal a = reversal()\nportfolio equal_weight(where=top(a, 10%))\n").find("Lehmann (1990): 1 week (5d)"), std::string::npos);
-        // Every parameter without default of a named signal says what the
-        // paper chose.
+        // Every parameter without default of an operator built as its paper
+        // builds it (B12) says what the paper chose.
         for (const OperatorSpec &o : operators())
         {
+            const bool named = o.runs_in == "B12" && !o.reference.empty();
             for (const Parameter &p : o.parameters)
             {
-                if (o.family == "signal" && !p.default_value)
+                if (named && !p.default_value)
                 {
                     EXPECT_FALSE(p.paper.empty()) << o.name << "." << p.name;
                 }
-                EXPECT_TRUE(o.family == "signal" || p.paper.empty()) << o.name << "." << p.name;
+                EXPECT_TRUE(named || p.paper.empty()) << o.name << "." << p.name;
             }
             EXPECT_TRUE(o.family != "signal" || !o.reference.empty()) << o.name;
         }
+    }
+
+    TEST(ScriptChecker, TheExposureIsScaledOnce)
+    {
+        const std::string head = "strategy \"t\"\nuniverse all\nschedule rebalance monthly\nportfolio equal_weight()\n";
+        EXPECT_EQ(errorsOf(head + "overlay target_volatility(10%)\noverlay risk_managed(12%, 126d, 100%)\n"),
+                  "line 5, column 9: the exposure is set once: risk_managed and target_volatility both scale the portfolio\n");
+        EXPECT_EQ(errorsOf("strategy \"t\"\nuniverse all\nschedule rebalance none, drift(absolute=5%)\nportfolio equal_weight()\n"
+                           "overlay volatility_managed(10%, 21d, 100%)\n"),
+                  "line 5, column 9: volatility_managed measures the unscaled portfolio between its rebalancings: it needs a rebalancing calendar\n");
+        EXPECT_EQ(errorsOf(head + "overlay risk_managed(12%, 126d, 200%)\n"),
+                  "line 5, column 33: a gross exposure above 100% borrows: the run must allow borrowing (allow_borrowing)\n");
+        EXPECT_EQ(errorsOf(head + "overlay risk_managed(12%, 126d, 200%)\n", CheckOptions{false, true}), "");
     }
 
     TEST(ScriptChecker, SuggestsTheNearestName)

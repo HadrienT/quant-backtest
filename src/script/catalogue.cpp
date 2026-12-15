@@ -60,6 +60,15 @@ quantity   = NUMBER , [ "%" | "bp" | "d" | "m" | "y" ] ;
              "overlay target_volatility(10%, estimator=realized(126d))\n"
              "costs proportional(5bp)\n",
              "9c67dae6afcae23d93247825380226609d6fd9405d20a46292b39222f890d6e7"},
+            {"Risk-managed momentum: each month buy the top decile of the 12-1 momentum, scaled so that its own realized volatility over the "
+             "last 126 days is 12% a year, without leverage.",
+             "strategy \"Risk-managed momentum\"\n"
+             "universe sp500_members\n"
+             "schedule rebalance monthly\n"
+             "signal mom = momentum(12m, 1m)\n"
+             "portfolio long_short(mom, long=top 10%)\n"
+             "overlay risk_managed(target=12%, window=126d, max_gross=100%)\n",
+             "a3480b032da444db195989a06101058f63a38154783761101d2dbf99b4a67ee8"},
             {"Minimum variance portfolio of my funds, estimated on the last 252 daily returns with a Ledoit-Wolf covariance, no fund above 30%, "
              "rebalanced every 21 trading days.",
              "strategy \"Minimum variance\"\n"

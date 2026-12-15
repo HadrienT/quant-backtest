@@ -8,6 +8,7 @@
 #include "quantBacktest/construction/optimizer.hpp"
 #include "quantBacktest/construction/rebalance_policy.hpp"
 #include "quantBacktest/core/error.hpp"
+#include "quantBacktest/costs/cost_model.hpp"
 
 #include "support/synthetic_market.hpp"
 
@@ -599,6 +600,104 @@ namespace quantBacktest
         }
     }
 
+    // ---- Scaling by the realized volatility (B12) ----
+
+    // The unscaled portfolio the scaling measures is the run without the
+    // scaling: executed on the close of its decision, without costs,
+    // dividends or cash, its daily returns are the shadow's. Each target of
+    // the scaled run is the unscaled one times (target / volatility)^power
+    // within the gross limit, the volatility being that of those returns over
+    // the window; nothing is held before the window is full.
+    TEST(RebalanceRealizedScaling, ScalesByTheVolatilityOfTheUnscaledPortfolio)
+    {
+        testing::MarketOptions options;
+        options.dividends = false;
+        options.annualRate = 0.0;
+        const testing::SyntheticMarket m = testing::makeMarket(400, 5, 71, options);
+        const ProportionalCost free(0.0);
+        BacktestConfig run = backtest();
+        run.costs = &free;
+        run.timing = ExecutionTiming::SameClose;
+        run.allow_borrowing = true;
+        AllocationConfig unscaled = equalWeight(every_n_days(21));
+        unscaled.method = AllocationMethod::MinimumVariance;
+        Spy plain(unscaled);
+        const BacktestResult base = run_backtest(m.data(), plain, run);
+        const std::vector<AllocationRecord> &baseHistory = plain.inner.history();
+        ASSERT_GE(baseHistory.size(), 10u);
+        std::vector<Real> returns(m.days, 0.0);
+        for (Index t = 1; t < m.days; ++t)
+        {
+            returns[t] = base.value[t] / base.value[t - 1] - 1.0;
+        }
+        const Index first = dayOf(m, baseHistory.front().date);
+
+        for (const auto &[power, demean] : {std::pair{1, false}, std::pair{2, true}})
+        {
+            AllocationConfig scaled = unscaled;
+            scaled.rebalancing.realized_scaling = RealizedScaling{0.1, 42, power, demean, 3.0};
+            Spy spy(scaled);
+            run_backtest(m.data(), spy, run);
+            const std::vector<AllocationRecord> &history = spy.inner.history();
+            ASSERT_FALSE(history.empty());
+            // The first target traded is the first with 42 returns behind it.
+            Index skipped = 0;
+            while (dayOf(m, baseHistory[skipped].date) - first < 42)
+            {
+                ++skipped;
+            }
+            ASSERT_EQ(history.size(), baseHistory.size() - skipped);
+            Index capped = 0;
+            for (Index k = 0; k < history.size(); ++k)
+            {
+                const AllocationRecord &r = history[k];
+                const AllocationRecord &b = baseHistory[k + skipped];
+                ASSERT_EQ(r.date, b.date);
+                const Index t = dayOf(m, r.date);
+                const Real sigma = realized_volatility(std::span<const Real>(returns).subspan(t - 41, 42), demean, 252.0);
+                ASSERT_EQ(r.reasons.back().cause, RebalanceCause::PortfolioVolatility);
+                EXPECT_NEAR(r.reasons.back().observed / sigma, 1.0, 1e-10);
+                const Real ratio = 0.1 / r.reasons.back().observed;
+                const Real wanted = power == 2 ? ratio * ratio : ratio;
+                const Real scale = std::min(wanted, 3.0 / total(b.weights));
+                capped += scale < wanted;
+                for (Index i = 0; i < m.assets; ++i)
+                {
+                    EXPECT_NEAR(r.weights[i], b.weights[i] * scale, 1e-12);
+                }
+            }
+            EXPECT_EQ(spy.decided[dayOf(m, history.front().date)], 1);
+            for (Index t = 0; t < dayOf(m, history.front().date); ++t)
+            {
+                EXPECT_EQ(total(spy.held[t]), 0.0) << t;
+            }
+            (void)capped;
+        }
+    }
+
+    TEST(RebalanceRealizedScaling, IsRefusedWhereItCannotMeasure)
+    {
+        RebalancePolicy policy = every_n_days(21);
+        policy.realized_scaling = RealizedScaling{0.1, 1, 1, false, 1.0};
+        EXPECT_THROW(AllocationStrategy{equalWeight(policy)}, Error); // one return
+        policy.realized_scaling->window = 21;
+        policy.realized_scaling->power = 3;
+        EXPECT_THROW(AllocationStrategy{equalWeight(policy)}, Error);
+        policy.realized_scaling->power = 2;
+        EXPECT_NO_THROW(AllocationStrategy{equalWeight(policy)});
+        policy.volatility = window(21);
+        policy.volatility_target = VolatilityTarget{0.1, 0.2, 1.0};
+        EXPECT_THROW(AllocationStrategy{equalWeight(policy)}, Error); // two scalings
+        policy.volatility_target.reset();
+        policy.calendar.rule = CalendarRule::None;
+        policy.drift = DriftBand{0.05, std::numeric_limits<Real>::quiet_NaN(), DriftAction::ToTarget};
+        EXPECT_THROW(AllocationStrategy{equalWeight(policy)}, Error); // no calendar
+        AllocationConfig levered = equalWeight(every_n_days(21));
+        levered.rebalancing.realized_scaling = RealizedScaling{0.1, 21, 1, false, 2.0};
+        EXPECT_THROW(check_against(levered, backtest()), Error);
+        EXPECT_NE(AllocationStrategy{levered}.describe().find("Barroso and Santa-Clara 2015"), std::string::npos);
+    }
+
     // ---- Validation ----
 
     TEST(RebalancePolicy, IncompletePoliciesAreRefused)
@@ -628,6 +727,8 @@ namespace quantBacktest
     // On every day, the decision taken on the data up to that day is the one
     // the backtest takes that day: same rebalancing, same weights bit for
     // bit, same book. The data after the day are not read.
+    static void decideAtIsTheBacktest(const testing::SyntheticMarket &m, const AllocationConfig &config);
+
     TEST(DecideAt, IsTheBacktestOnEveryDay)
     {
         testing::SyntheticMarket m = testing::makeMarket(220, 5, 62);
@@ -640,6 +741,19 @@ namespace quantBacktest
         config.rebalancing.volatility_cap = VolatilityCap{0.35, 0.1, CapAction::Redistribute};
         config.rebalancing.volatility_target = VolatilityTarget{0.12, 0.25, 1.0};
         config.rebalancing.min_trade = 0.005;
+        // And the same with a scaling by the realized volatility, whose
+        // unscaled portfolio depends on the whole path.
+        AllocationConfig realized = config;
+        realized.rebalancing.volatility_target.reset();
+        realized.rebalancing.realized_scaling = RealizedScaling{0.12, 30, 1, false, 1.0};
+        for (const AllocationConfig &c : {config, realized})
+        {
+            decideAtIsTheBacktest(m, c);
+        }
+    }
+
+    static void decideAtIsTheBacktest(const testing::SyntheticMarket &m, const AllocationConfig &config)
+    {
         Spy spy(config);
         run_backtest(m.data(), spy, backtest());
         const std::vector<AllocationRecord> &history = spy.inner.history();
