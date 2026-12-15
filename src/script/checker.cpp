@@ -168,6 +168,10 @@ namespace quantBacktest::script
 
         Lookback walk(const Node &node, const Program &program)
         {
+            if (node.expansion)
+            {
+                return walk(*node.expansion, program);
+            }
             if (node.kind == Node::Kind::Reference)
             {
                 for (const std::vector<Declared> *table : {&program.signals, &program.scores})
@@ -602,6 +606,10 @@ namespace quantBacktest::script
                 std::map<std::string, Position> names;
                 bool ok = true;
                 bool named = false;
+                // An argument whose name is unknown is most likely the missing
+                // one misspelt: its message says so, the missing one is not
+                // reported as well.
+                bool misspelt = false;
                 std::size_t position = 0;
                 for (const Argument &a : e.arguments)
                 {
@@ -636,6 +644,7 @@ namespace quantBacktest::script
                             }
                             error(a.name_at, spec->name + " has no argument '" + a.name + "'" + suggestion(a.name, all) + signature(*spec));
                             ok = false;
+                            misspelt = true;
                             continue;
                         }
                     }
@@ -684,9 +693,13 @@ namespace quantBacktest::script
                     {
                         value = defaulted(p, *spec, e.at);
                     }
+                    else if (misspelt)
+                    {
+                        ok = false;
+                    }
                     else
                     {
-                        error(e.at, spec->name + " needs '" + p.name + "': " + p.description + signature(*spec));
+                        error(e.at, spec->name + " needs '" + p.name + "': " + p.description + (p.paper.empty() ? "" : " (" + p.paper + ")") + signature(*spec));
                         ok = false;
                         continue;
                     }
@@ -707,11 +720,12 @@ namespace quantBacktest::script
                 }
                 std::sort(node.arguments.begin(), node.arguments.end(), [](const auto &a, const auto &b)
                           { return a.first < b.first; });
-                if (spec->runs_in != "B11")
+                if (!spec->available())
                 {
                     error(e.at, spec->name + " is not available yet: it comes with " + spec->runs_in + " (issue " + spec->issue + ")");
                 }
                 rules(node);
+                node.expansion = expand(node);
                 return node;
             }
 

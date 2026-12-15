@@ -4,6 +4,7 @@
 #include "quantBacktest/script/syntax.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -104,6 +105,10 @@ namespace quantBacktest::script
         std::string text;
         std::vector<std::pair<std::string, Node>> arguments;
         std::vector<Node> items;
+        /// For a call to a named signal (B12): the same signal written with
+        /// the operators it is built from, which the interpreter evaluates.
+        /// Not part of the canonical form, which keeps the call.
+        std::shared_ptr<const Node> expansion;
 
         /// The argument of that name; it exists in a checked tree.
         const Node &argument(std::string_view name) const;

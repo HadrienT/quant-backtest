@@ -156,6 +156,10 @@ namespace quantBacktest::script
                 throw Error(located(node.at, "the data hold no groups \"" + node.text + "\" (given: " + namesOf(data.groups) + ")"));
             }
             (void)parameter;
+            if (node.expansion)
+            {
+                requireNames(*node.expansion, data, "", "");
+            }
             for (const auto &[name, value] : node.arguments)
             {
                 requireNames(value, data, node.kind == Node::Kind::Call ? node.text : op, name);
@@ -200,6 +204,10 @@ namespace quantBacktest::script
 
             Value eval(const Node &node, Index s)
             {
+                if (node.expansion)
+                {
+                    return eval(*node.expansion, s);
+                }
                 if (node.kind == Node::Kind::Reference)
                 {
                     const auto key = std::make_pair(node.text, s);
@@ -237,6 +245,10 @@ namespace quantBacktest::script
                 if (node.kind == Node::Kind::Reference)
                 {
                     return reach(declared(node.text), s);
+                }
+                if (node.expansion)
+                {
+                    return reach(*node.expansion, s);
                 }
                 std::int64_t earliest = s;
                 const auto child = [&](const Node &n, std::int64_t at)

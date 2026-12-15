@@ -59,14 +59,14 @@ quantity   = NUMBER , [ "%" | "bp" | "d" | "m" | "y" ] ;
              "portfolio long_short(s, long=top 10%, short=none, weights=equal)\n"
              "overlay target_volatility(10%, estimator=realized(126d))\n"
              "costs proportional(5bp)\n",
-             "c416caf27a585326e3dc299b31389304e6c3f1d58767afbe00766c9228120683"},
+             "9c67dae6afcae23d93247825380226609d6fd9405d20a46292b39222f890d6e7"},
             {"Minimum variance portfolio of my funds, estimated on the last 252 daily returns with a Ledoit-Wolf covariance, no fund above 30%, "
              "rebalanced every 21 trading days.",
              "strategy \"Minimum variance\"\n"
              "universe all\n"
              "schedule rebalance every(21d)\n"
              "portfolio minimum_variance(window=252d, covariance=ledoit_wolf, max_weight=30%)\n",
-             "9dd2c43aff46591c116fba9eba5d8d225d4dcde541c9e7a9e10c3d58662cbf4d"},
+             "187ac88b7cbad7921a4144a91d33fd2f8a55378a942a07653e7c81bed3a26917"},
             {"Risk parity across my asset classes, rebalanced monthly, scaled to 8% volatility with an exponentially weighted estimator (decay "
              "0.94 over 126 days).",
              "strategy \"Risk parity at 8% volatility\"\n"
@@ -74,28 +74,28 @@ quantity   = NUMBER , [ "%" | "bp" | "d" | "m" | "y" ] ;
              "schedule rebalance monthly\n"
              "portfolio risk_parity(window=252d)\n"
              "overlay target_volatility(8%, estimator=ewma(decay=0.94, window=126d))\n",
-             "6ada5ee59c3748253a39ec4b508a05ed2839e750dc90033c564e317a09ded265"},
+             "ac4bda754a9c487dfd42dd0b0290ae3abfa304ee64b93ae1a90d24696aabaa16"},
             {"Equal weight in every stock, rebalanced monthly, and in between whenever a weight drifts more than 5 points from its target.",
              "strategy \"Equal weight with a drift band\"\n"
              "universe all\n"
              "schedule rebalance monthly, drift(absolute=5%, action=to_target)\n"
              "portfolio equal_weight()\n",
-             "bd4a9d75f66236218faa5ec4544e72d8e8f39dd9c5d5fb12c89e928879015fcd"},
+             "bcfebdc548a225bb9dc674018a4647bf348bdf3730abdec17628b0c17e95c066"},
             {"Each quarter, buy in equal weights the 20% least volatile stocks over the last 63 trading days, among those priced at least 5.",
              "strategy \"Low volatility\"\n"
              "universe all\n"
              "schedule rebalance quarterly\n"
-             "signal vol = volatility(window=63d)\n"
+             "signal vol = low_volatility(window=63d)\n"
              "signal liquid = min_price(5)\n"
-             "portfolio long_short(vol, long=bottom 20%, where=liquid)\n",
-             "509d56df6d1462f54a47abfd6e104d55736cec2a95a755a952b6205a553c3479"},
+             "portfolio long_short(vol, long=top 20%, where=liquid)\n",
+             "c6abc4560cb41a25605a3b2ebb190a1ec5791f6bcfd88d24b39d6adfe222cc4d"},
             {"Short-term reversal: each week, buy the 10% of stocks with the worst return over the last 5 trading days, executed at the next open.",
              "strategy \"Short-term reversal\"\n"
              "universe all\n"
              "schedule rebalance weekly, execute next_open\n"
-             "signal r = return(5d)\n"
-             "portfolio long_short(r, long=bottom 10%)\n",
-             "9f9ed9c2b02b37a6e96e461ed4b5db92167644f27127cafb4118851be16aeaf5"},
+             "signal r = reversal(5d)\n"
+             "portfolio long_short(r, long=top 10%)\n",
+             "f8708b018f65d9c17a75a054ad72732a771790e22caed61c596ebb343c393438"},
             {"Maximum Sharpe ratio portfolio estimated on 504 daily returns, weights between 0 and 25%, rebalanced monthly, and the weight of any "
              "asset whose volatility goes above 40% cut back to the cap, the rest going to cash.",
              "strategy \"Maximum Sharpe with a volatility cap\"\n"
@@ -103,14 +103,14 @@ quantity   = NUMBER , [ "%" | "bp" | "d" | "m" | "y" ] ;
              "schedule rebalance monthly\n"
              "portfolio maximum_sharpe(window=504d, min_weight=0%, max_weight=25%)\n"
              "overlay volatility_cap(maximum=40%, action=to_cash)\n",
-             "02265593cf1f016ecfbe3666b62fa16eeff388e0ed5e51193a14f81ac66614e3"},
+             "14884fbbf192b7b0a781d0cede62baa02d8eb4c18467c3763c7f503124bb35c8"},
             {"Buy the 50 stocks with the lowest beta to the market over the last year of daily returns, rebalanced monthly.",
              "strategy \"Low beta\"\n"
              "universe all\n"
              "schedule rebalance monthly\n"
              "signal b = beta(to=factor(\"mkt_rf\"), window=252d)\n"
              "portfolio long_short(b, long=bottom 50)\n",
-             "8de08f17b42325c946f1e0610deb708e66dafe61aa7c5293344ef7f2655996e3"},
+             "55015b893e274e23172419ca2b61a8fd4aae0d797e16e3409d5bec7e3c755455"},
             {"Each month, buy the top decile of book-to-market within each sector: book equity from the latest filing over the market value.",
              "strategy \"Value within sectors\"\n"
              "universe all\n"
@@ -118,14 +118,22 @@ quantity   = NUMBER , [ "%" | "bp" | "d" | "m" | "y" ] ;
              "signal bm = fundamental(\"book_equity\") / (price() * fundamental(\"shares_outstanding\"))\n"
              "score s = rank(bm) within sector\n"
              "portfolio long_short(s, long=top 10%)\n",
-             "e75fc151a23eff48d9e07c1bbc12a218160dc5b35261a685f236a97cba2e12ec"},
+             "e278761e6557f09ffef2def878df311b5eca37060dc837b640051d3dae975fab"},
+            {"Each month, buy the 20% of stocks with the lowest idiosyncratic volatility to the three Fama-French factors, measured on the daily "
+             "returns of the last 21 trading days.",
+             "strategy \"Low idiosyncratic volatility\"\n"
+             "universe all\n"
+             "schedule rebalance monthly\n"
+             "signal ivol = low_idiosyncratic_volatility([\"mkt_rf\", \"smb\", \"hml\"], 21d)\n"
+             "portfolio long_short(ivol, long=top 20%)\n",
+             "6ddcae503b7542051573514efa9f1500c283968c0dae5d7e472bafb973d43271"},
             {"Hold in equal weights the stocks whose 50-day moving average of the close is above their 200-day moving average, rebalanced weekly.",
              "strategy \"Trend filter\"\n"
              "universe all\n"
              "schedule rebalance weekly\n"
              "signal trend = moving_average(price(), 50d) > moving_average(price(), 200d)\n"
              "portfolio equal_weight(where=trend)\n",
-             "ea76633e7e6719a5e04a8a790981c3716ef9f92afbe8f750cb6f88ff08275f38"},
+             "e00d1cf7478684d20f5821b2fb3194e83054968b3119b1f4d4152062c4991e79"},
         };
         return entries;
     }

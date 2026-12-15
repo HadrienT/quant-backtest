@@ -2,47 +2,123 @@
 
 | | |
 |---|---|
-| **Status** | Not started |
-| **Depends on** | B11 (the operators), B13 (the portfolios), B10 for futures signals, `data-ingest` for fundamentals |
+| **Status** | In progress (seven pull requests, section 6) |
+| **Depends on** | B11 (the operators), B13 (the portfolios of the papers), B10 for futures signals, `data-ingest` for fundamentals |
 | **Decision** | [ADR-013](../decisions.md#adr-013--a-named-signal-is-built-as-its-paper-builds-it) |
 
-Each named signal is a function of the language, written with the B11 operators, with the paper and
-the page in its comment. The **construction** column is what the paper does. The **parameters**
-column lists the parameters that have no default: the assistant has to ask for them, and the
-read-back prints them.
+Each named signal is an operator of the language, written with the B11 operators, with its paper in
+the registry and in the read-back. The **construction** column is what the paper does. The
+**parameters** column lists the parameters that have no default: the assistant has to ask for them,
+and the read-back prints them.
 
 Page numbers come from the documents in the knowledge base (`kbase search`, collection `quant`,
 checked 2026-12-14). They are the pages of the version ingested, which can differ from the journal
 pagination.
 
-| Signal | Construction | Parameters | Reference |
-|---|---|---|---|
-| `momentum` (cross-sectional) | Triplet (J, S, K): ranking on the J-month return, skip S, hold K; winners minus losers | J, S, K, the quantile | Jegadeesh & Titman (1993); the (J, S, K) notation as in Korajczyk & Sadka (2004, §I, p. 4, and p. 6) |
-| `ts_momentum` | Sign of the 12-month excess return; each position sized at $40\% / \sigma_{t-1}$, $\sigma$ the ex-ante volatility; equal weights across instruments | lookback, holding, target volatility per position | Moskowitz, Ooi & Pedersen (2012, §4.1, p. 17) |
-| `reversal` | Last month's (or week's) return, sign reversed | horizon | Jegadeesh (1990), Lehmann (1990), as cited by Jegadeesh & Titman (1993, p. 2) |
-| `low_volatility`, `idiosyncratic_volatility` | Total volatility; or volatility of the residual of a regression on the Fama-French factors over the past month | window, factor model | Ang, Hodrick, Xing & Zhang (2006); the variants of Hou, Xue & Zhang (2020, appendix A.6.3, p. 120) |
-| `betting_against_beta` | Betas shrunk toward the cross-sectional mean; low and high legs weighted by rank, each leg rescaled to a beta of one; long low, short high | window of volatilities and correlations, shrinkage weight | Frazzini & Pedersen (2014, §3.1 and §3.2, p. 10) |
-| `value` | Book equity over market equity, with the market equity lagged as in the paper | lag rule, definition of book equity | Fama & French (1993); the lag convention as written by Novy-Marx (2013, §4.1, p. 13) |
-| `profitability` | Gross profits over assets | — | Novy-Marx (2013) |
-| `quality` | Profitability, growth, safety and payout, each a z-score of ranks | components | Asness, Frazzini & Pedersen (2019) |
-| `carry` | Return of the futures if prices stay the same | — | Koijen, Moskowitz, Pedersen & Vrugt (2018, §2, p. 9) |
-| `volatility_managed` | Exposure scaled by the inverse of the past variance | window, target | Moreira & Muir (2017) |
-| `momentum_risk_managed` | Momentum scaled by its realized volatility over the past six months, to a constant target (12 % a year in the paper) | window, target | Barroso & Santa-Clara (2015, p. 4, p. 18) |
-| `pairs_distance` | Pairs formed on the sum of squared deviations of normalized prices over a formation period; open when the spread passes two historical standard deviations | formation and trading periods, threshold | Gatev, Goetzmann & Rouwenhorst (2006, §III.1, p. 8) |
-| `stat_arb_residual` | Residuals on factors modeled as Ornstein-Uhlenbeck processes; trade on the s-score | factor model, window, thresholds | Avellaneda & Lee (2010, appendix, p. 44) |
+## 1. What a named signal is
+
+- **An operator of the family `signal`** in the registry of B11: its name, its parameters, the paper
+  it follows. `strategy_grammar()` lists it with the others, and says it is `available`.
+- **No default for what the paper chose.** The formation period of momentum, the window of a
+  volatility, the lag of the market equity: the paper fixed them, a user who departs from the paper
+  must say so, and an assistant must ask. A parameter with a default is one the paper does not
+  discuss.
+- **Written with the B11 operators.** The checker attaches to the call its **expansion**, a tree of
+  B11 operators, and the interpreter evaluates that tree. The "no future" test, the lookback and the
+  names of the data a signal reads are those of its expansion: a signal cannot read what its
+  operators cannot. A signal whose construction is itself a primitive (momentum, a compounded
+  return between two dates) is evaluated directly, and has its own no-future test.
+- **The canonical form keeps the name.** `value(price_lag=6m)` is stored as such, not as its
+  expansion: the fingerprint says which construction was asked for, and a change of the expansion
+  (a bug fixed) is a change of the language version, not of the strategy.
+- **Oriented so that the paper's long side has the highest scores.** `reversal` is minus the past
+  return, `low_volatility` minus the volatility: `top 10%` of any named signal is the leg the paper
+  buys. The read-back says it.
+- **Every signal has a read-back that names its paper.**
+
+## 2. The signals
+
+| Signal | Construction | Parameters | Reference | PR |
+|---|---|---|---|---|
+| `momentum(lookback, skip)` | Compounded total return from `lookback` ago to `skip` ago. The holding period K and the overlapping portfolios are the construction (PR 4) | `lookback` (J), `skip` (S) | Jegadeesh & Titman (1993); the (J, S, K) notation as in Korajczyk & Sadka (2004, §I, p. 4, and p. 6) | 1 |
+| `reversal(horizon)` | Minus the total return over the last month (Jegadeesh) or week (Lehmann) | `horizon` | Jegadeesh (1990), Lehmann (1990), as cited by Jegadeesh & Titman (1993, p. 2) | 1 |
+| `low_volatility(window)` | Minus the volatility of the daily total returns over the window | `window` | Ang, Hodrick, Xing & Zhang (2006); the variants of Hou, Xue & Zhang (2020, appendix A.6.3, p. 120) | 1 |
+| `low_idiosyncratic_volatility(factors, window)` | Minus the volatility of the residuals of the daily excess returns regressed on the factors (Fama-French three factors in the paper) over the window (one month in the paper) | `factors`, `window` | Ang, Hodrick, Xing & Zhang (2006) | 1 |
+| `value(price_lag)` | Book equity over market equity, where book equity is positive. The market equity is the shares outstanding times the close `price_lag` before the day, the shares adjusted for the splits since their filing | `price_lag` (6 months in Novy-Marx, 0 for the "current" price of Asness & Frazzini 2013) | Fama & French (1993); the lag convention as written by Novy-Marx (2013, §4.1, p. 13) | 2 |
+| `profitability()` | Gross profits over total assets | — | Novy-Marx (2013) | 2 |
+| `volatility_managed(target, window, max_gross)` (overlay) | The portfolio scaled by $(\sigma^* / \hat\sigma)^2$, $\hat\sigma^2$ the realized variance of **its own** daily returns, unscaled, over the window (the previous month in the paper), demeaned | `target`, `window`, `max_gross` | Moreira & Muir (2017) | 3 |
+| `risk_managed(target, window, max_gross)` (overlay) | The portfolio scaled by $\sigma^* / \hat\sigma$, $\hat\sigma^2$ the mean of the squared daily returns of the unscaled portfolio over the window (126 days and a 12 % target in the paper) | `target`, `window`, `max_gross` | Barroso & Santa-Clara (2015, p. 4, p. 18) | 3 |
+| WML, `betting_against_beta`, `ts_momentum` | Winners minus losers with overlapping holding periods; betas shrunk toward one, rank weights, each leg at a beta of one; sign of the 12-month excess return sized at $40\% / \sigma_{t-1}$ | see §4 | Jegadeesh & Titman (1993); Frazzini & Pedersen (2014, §3.1 and §3.2, p. 10); Moskowitz, Ooi & Pedersen (2012, §4.1, p. 17) | 4 |
+| `carry` | Return of the futures if prices stay the same | — | Koijen, Moskowitz, Pedersen & Vrugt (2018, §2, p. 9) | 5 |
+| `pairs_distance`, `stat_arb_residual` | Pairs on the sum of squared deviations of normalized prices, opened at two standard deviations; residuals on factors as Ornstein-Uhlenbeck processes, traded on the s-score | formation and trading periods, thresholds; factor model, window, thresholds | Gatev, Goetzmann & Rouwenhorst (2006, §III.1, p. 8); Avellaneda & Lee (2010, appendix, p. 44) | 6 |
+| `quality` | Profitability, growth, safety and payout, each a z-score of ranks | components | Asness, Frazzini & Pedersen (2019) | later |
 
 Momentum crashes (Daniel & Moskowitz 2016, p. 4) are not a signal. They are a check: the report of
 a momentum script shows its conditional beta in bear markets (B14).
 
-## Acceptance
+**Why the two volatility overlays are not `target_volatility`.** `target_volatility` (ADR-018)
+estimates the volatility **ex ante**: the weights of today times the covariance of the assets over
+the window. Moreira & Muir and Barroso & Santa-Clara scale a factor by the realized volatility of
+**the factor itself**, a portfolio whose composition changed during the window. For momentum, whose
+holdings turn over each month, the two differ. The engine therefore keeps an unscaled shadow of the
+portfolio, rebalanced at each full target and drifting between them, and measures its returns. It
+holds nothing until that shadow has a full window of returns: the warm-up of the script adds the
+window to that of the portfolio. Moreira & Muir choose their constant $c$ on the whole sample, which
+is not point in time; here $c$ is $\sigma^{*2}$, so that the exposure is one when the realized
+volatility is the target.
+
+## 3. The data the fundamental signals read
+
+`fundamental` reads one value per filing (B11). The signals of PR 2 name their tables, and expect
+them built as follows by the caller (`quant-modeling`, from `fundamentals.items` of `data-ingest`):
+
+| Table | What one filing gives | Source |
+|---|---|---|
+| `book_equity` | the book equity of the latest balance sheet of the filing (Fama & French 1993; Davis, Fama & French 2000) | item `book_equity` |
+| `shares_outstanding` | the common shares outstanding on the cover page of the filing | `dei:EntityCommonStockSharesOutstanding` in `fundamentals.sec_facts`; not an item yet |
+| `gross_profit` | revenue minus cost of goods sold over the fiscal year of an annual report | item `gross_profit`, duration of a year |
+| `total_assets` | the total assets at the end of that fiscal year | item `total_assets` |
+
+A figure becomes known on its filing date, never at the end of its period: this is stricter than the
+June rule of Fama & French, which waits six months because filing dates were not known. The
+universe of `sec-fundamentals` is today's S&P 500 (`data-ingest#60`): a value or profitability
+script on it has a survivorship bias that its conventions state.
+
+## 4. After B13
+
+PR 4 needs the constructions of B13: a short leg, rank weights, weights proportional to a signal,
+legs scaled to a beta. Its construction tests are those of the acceptance: planted betas for
+`betting_against_beta` (the legs have beta one), a planted trend for `ts_momentum`. PR 5 needs a new
+path of data, the next contract of a futures curve at each date, since a product of B10 exposes only
+its rolled index. PR 6 needs a state in the language (a position opened at one threshold and closed
+at another), which is an ADR of its own.
+
+## 5. Acceptance
 
 - **No future** on each signal (it inherits the B11 test, and adds the fundamentals path: a filing
   is invisible before its `filed` date).
 - **Construction tests on synthetic data** with a known answer: a planted trend for `ts_momentum`,
   planted betas for `betting_against_beta` (the legs have beta one), mean-reverting pairs for
-  `pairs_distance`.
+  `pairs_distance`; a known market equity across a split for `value`; a shadow return equal to the
+  unscaled run for the volatility overlays.
 - **Replication against a public factor**: on the S&P 500 since 1996, the cross-sectional momentum
   with the parameters of the Fama-French `UMD` factor correlates positively with `UMD` (already in
   `data-ingest`). The test states the correlation measured; it does not assert a threshold that the
   narrower universe could not reach.
 - Every signal has a read-back template that names its paper.
+
+## 6. Delivery
+
+| PR | Content | Needs |
+|---|---|---|
+| 1 | This specification; the family `signal` and its expansion; `momentum` without defaults, `reversal`, `low_volatility`, `low_idiosyncratic_volatility`; language version 2 | — |
+| 2 | `market_equity`, `value`, `profitability`, with the tables of section 3 | — |
+| 3 | `volatility_managed`, `risk_managed`: the shadow portfolio and its realized volatility | — |
+| 4 | WML with overlapping holding periods, `betting_against_beta`, `ts_momentum` | B13 |
+| 5 | `carry`, `ts_momentum` on futures products | PR 4, a curve in the data |
+| 6 | `pairs_distance`, `stat_arb_residual` | B13, an ADR on state |
+| 7 | ADR-013 accepted, contract, replication against `UMD` | all |
+
+**Language version 2.** In version 1, `momentum` had defaults (`lookback=12m`, `skip=1m`), against
+ADR-013. Version 2 removes them; the generic block closest to it is `lag(return(11m), 1m)` (the same months, counted from the skipped date). The version is in the
+canonical form, so every fingerprint changes with it: no script had been stored yet.

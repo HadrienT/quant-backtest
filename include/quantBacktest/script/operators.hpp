@@ -4,6 +4,7 @@
 #include "quantBacktest/script/program.hpp"
 
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -51,6 +52,10 @@ namespace quantBacktest::script
         bool high_open = false;
         bool integer = false;
         std::string description;
+        /// For a parameter of a named signal that has no default: what the
+        /// paper chose, so that whoever writes the script can follow it or
+        /// say why not (ADR-013).
+        std::string paper;
     };
 
     /// One operator of the language: its signature, what it returns, what it
@@ -68,11 +73,15 @@ namespace quantBacktest::script
         std::string summary;
         /// The paper the construction follows, when there is one.
         std::string reference;
-        /// The work package that makes it run: "B11", or a later one whose
-        /// operators parse and type check now but are refused by the domain
-        /// checker.
+        /// The work package that makes it run: the one that delivered it, or
+        /// a later one whose operators parse and type check now but are
+        /// refused by the domain checker until it is delivered.
         std::string runs_in = "B11";
+        /// The issue of that later work package; empty when it runs now.
         std::string issue;
+
+        /// True when a script may use it now.
+        bool available() const noexcept { return issue.empty(); }
 
         const Parameter *parameter(std::string_view name) const;
     };
@@ -82,6 +91,11 @@ namespace quantBacktest::script
 
     /// The operator of that name callable in that context, or null.
     const OperatorSpec *find_operator(std::string_view name, Context context);
+
+    /// The expansion of a checked call to a named signal (B12): the same
+    /// signal written with the operators it is built from. Null for a signal
+    /// that is itself a primitive (momentum) and for any other operator.
+    std::shared_ptr<const Node> expand(const Node &call);
 
     /// The names closest to `name` among `candidates`, for a "did you mean"
     /// (at most two edits away).

@@ -54,7 +54,8 @@ namespace quantBacktest::script
 
     TEST(ScriptChecker, WritesTheDefaultsOut)
     {
-        EXPECT_EQ(signalJson("momentum()"), "{\"args\":{\"lookback\":{\"months\":12},\"skip\":{\"months\":1}},\"call\":\"momentum\"}");
+        EXPECT_EQ(signalJson("momentum(12m, 1m)"), "{\"args\":{\"lookback\":{\"months\":12},\"skip\":{\"months\":1}},\"call\":\"momentum\"}");
+        EXPECT_EQ(signalJson("rank(price())"), "{\"args\":{\"within\":{\"group\":\"universe\"},\"x\":{\"args\":{},\"call\":\"price\"}},\"call\":\"rank\"}");
         const Program p = programOf(kHead + "portfolio minimum_variance()\n");
         EXPECT_EQ(to_json(p.portfolio), "{\"args\":{\"covariance\":{\"keyword\":\"ledoit_wolf\"},\"expanding\":{\"keyword\":\"false\"},"
                                         "\"max_weight\":{\"fraction\":1},\"min_weight\":{\"fraction\":0},\"where\":{\"keyword\":\"none\"},"
@@ -69,7 +70,7 @@ namespace quantBacktest::script
         // Positional or named, in any order.
         EXPECT_EQ(signalJson("momentum(12m, 1m)"), signalJson("momentum(skip=1m, lookback=12m)"));
         // A year is twelve months; a fraction is its value, whatever its unit.
-        EXPECT_EQ(signalJson("momentum(1y)"), signalJson("momentum(12m)"));
+        EXPECT_EQ(signalJson("momentum(1y, 1m)"), signalJson("momentum(12m, 1m)"));
         EXPECT_EQ(signalJson("winsorize(price(), 0.05%)"), signalJson("winsorize(price(), p=5bp)"));
         // `within` after the call or as an argument.
         EXPECT_EQ(signalJson("rank(price()) within sector"), signalJson("rank(price(), within=sector)"));
@@ -78,7 +79,7 @@ namespace quantBacktest::script
         EXPECT_EQ(signalJson("2 * price()"), signalJson("price() * 2"));
         // Not commutative.
         EXPECT_NE(signalJson("price() - volume()"), signalJson("volume() - price()"));
-        EXPECT_NE(signalJson("momentum(12m)"), signalJson("momentum(252d)"));
+        EXPECT_NE(signalJson("momentum(12m, 1m)"), signalJson("momentum(252d, 1m)"));
     }
 
     TEST(ScriptChecker, AsksForUnitsRatherThanGuessing)
@@ -89,17 +90,44 @@ namespace quantBacktest::script
         EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight(window=12m)\n"),
                   "line 4, column 31: 'window' of equal_weight expects a number of trading days (63d); this is a number of months (12m): "
                   "this window counts trading days, write it in d\n");
-        EXPECT_EQ(errorsOf(kHead + "signal a = momentum(12)\nportfolio equal_weight(where=top(a, 10%))\n"),
+        EXPECT_EQ(errorsOf(kHead + "signal a = momentum(12, 1m)\nportfolio equal_weight(where=top(a, 10%))\n"),
                   "line 4, column 21: 'lookback' of momentum expects a number of trading days (63d) or a number of months (12m); "
                   "this is a plain number: a duration carries its unit, d (trading days) or m (months)\n");
     }
 
+    TEST(ScriptChecker, ANamedSignalAsksForWhatItsPaperChose)
+    {
+        // ADR-013: what the paper fixed has no default; the message says what
+        // the paper chose.
+        const std::string errors = errorsOf(kHead + "signal a = momentum()\nportfolio equal_weight(where=top(a, 10%))\n");
+        EXPECT_NE(errors.find("line 4, column 12: momentum needs 'lookback': when the return starts: the formation period J (Jegadeesh and Titman form on 3, "
+                              "6, 9 or 12 months; the Fama-French UMD factor on 12 months): momentum(lookback, skip)\n"),
+                  std::string::npos)
+            << errors;
+        EXPECT_NE(errors.find("momentum needs 'skip'"), std::string::npos) << errors;
+        EXPECT_NE(errorsOf(kHead + "signal a = reversal()\nportfolio equal_weight(where=top(a, 10%))\n").find("Lehmann (1990): 1 week (5d)"), std::string::npos);
+        // Every parameter without default of a named signal says what the
+        // paper chose.
+        for (const OperatorSpec &o : operators())
+        {
+            for (const Parameter &p : o.parameters)
+            {
+                if (o.family == "signal" && !p.default_value)
+                {
+                    EXPECT_FALSE(p.paper.empty()) << o.name << "." << p.name;
+                }
+                EXPECT_TRUE(o.family == "signal" || p.paper.empty()) << o.name << "." << p.name;
+            }
+            EXPECT_TRUE(o.family != "signal" || !o.reference.empty()) << o.name;
+        }
+    }
+
     TEST(ScriptChecker, SuggestsTheNearestName)
     {
-        EXPECT_EQ(errorsOf(kHead + "signal a = momentun()\nportfolio equal_weight(where=top(a, 10%))\n"),
+        EXPECT_EQ(errorsOf(kHead + "signal a = momentun(12m, 1m)\nportfolio equal_weight(where=top(a, 10%))\n"),
                   "line 4, column 12: unknown expression 'momentun' (did you mean momentum?)\n");
         EXPECT_EQ(errorsOf(kHead + "signal a = momentum(lookbak=12m)\nportfolio equal_weight(where=top(a, 10%))\n"),
-                  "line 4, column 21: momentum has no argument 'lookbak' (did you mean lookback?): momentum(lookback=12m, skip=1m)\n");
+                  "line 4, column 21: momentum has no argument 'lookbak' (did you mean lookback?): momentum(lookback, skip)\n");
         EXPECT_EQ(errorsOf("strategy \"t\"\nuniverse all\nschedule rebalance montly\nportfolio equal_weight()\n"),
                   "line 3, column 20: unknown name 'montly' (did you mean monthly?): 'rebalance' of schedule takes weekly, monthly, quarterly or none, "
                   "or a calendar\n");
@@ -138,7 +166,7 @@ namespace quantBacktest::script
 
     TEST(ScriptChecker, ReportsUnusedAndUnknownDeclarations)
     {
-        EXPECT_EQ(errorsOf(kHead + "signal a = momentum()\nsignal b = volatility()\nportfolio equal_weight(where=top(a, 10%))\n"),
+        EXPECT_EQ(errorsOf(kHead + "signal a = momentum(12m, 1m)\nsignal b = volatility()\nportfolio equal_weight(where=top(a, 10%))\n"),
                   "line 5, column 8: the signal 'b' is not used: neither the portfolio, an overlay nor another declaration refers to it\n");
         EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight(where=liquid)\n"),
                   "line 4, column 30: unknown name 'liquid': 'where' of equal_weight takes none, or a mask (a condition on each asset)\n");
