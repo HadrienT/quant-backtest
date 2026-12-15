@@ -263,6 +263,18 @@ namespace quantBacktest
         }
         text += ", " + quantBacktest::describe(config_.rebalancing);
         text += "; held: the assets quoted on every day of the window and in the universe on the decision day";
+        switch (config_.on_undefined)
+        {
+            case OnUndefined::Fail:
+                text += "; on a day without a portfolio, the run stops";
+                break;
+            case OnUndefined::Hold:
+                text += "; on a day without a portfolio, it keeps what it holds and trades nothing";
+                break;
+            case OnUndefined::Cash:
+                text += "; on a day without a portfolio, it sells everything";
+                break;
+        }
         if (config_.selection)
         {
             text += ", " + config_.selection->describe();
@@ -353,7 +365,40 @@ namespace quantBacktest
         return ex_ante_covariance(market, assets, *config_.rebalancing.volatility, config_.covariance == CovarianceEstimator::LedoitWolf);
     }
 
+    // A day without a portfolio: the rule of the strategy (B13, section 4).
     void AllocationStrategy::estimate(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons)
+    {
+        if (config_.on_undefined == OnUndefined::Fail)
+        {
+            estimateOrThrow(market, decision, std::move(reasons));
+            return;
+        }
+        try
+        {
+            estimateOrThrow(market, decision, reasons);
+        }
+        catch (const Undefined &error)
+        {
+            const Index t = market.day();
+            undefined_.push_back({market.date(t), error.what()});
+            if (config_.on_undefined == OnUndefined::Hold)
+            {
+                return;
+            }
+            const Index assets = market.assets();
+            target_.assign(assets, 0.0);
+            base_.assign(assets, 0.0);
+            if (config_.rebalancing.realized_scaling)
+            {
+                shadow_.assign(assets, 0.0);
+                shadowDay_ = t;
+            }
+            reasons.push_back({RebalanceCause::Undefined});
+            emit(market, decision, std::vector<Real>(assets, 0.0), false, std::move(reasons), kNaN, kNaN, 0);
+        }
+    }
+
+    void AllocationStrategy::estimateOrThrow(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons)
     {
         const Index t = market.day();
         const Index assets = market.assets();
@@ -392,8 +437,8 @@ namespace quantBacktest
             }
             if (selected.empty())
             {
-                throw Error("no asset is selected on " + format_date(market.date(t)) + ": of the " + std::to_string(eligible.size()) +
-                            " assets that can be held, none passes the selection of the strategy");
+                throw Undefined("no asset is selected on " + format_date(market.date(t)) + ": of the " + std::to_string(eligible.size()) +
+                                " assets that can be held, none passes the selection of the strategy");
             }
             eligible = std::move(selected);
         }
@@ -1031,6 +1076,7 @@ namespace quantBacktest
         out.description = strategy.describe();
         out.strategy = run_strategy(market, strategy, roots.get(), backtest, share(control, 0.0, 1.0 / runs));
         out.allocations = strategy.history();
+        out.undefined_days = strategy.undefined_days();
 
         // The data were controlled by the first run.
         BacktestConfig again = backtest;
@@ -1084,6 +1130,7 @@ namespace quantBacktest
         out.run = run_strategy(market, strategy, roots.get(), backtest, control);
         out.as_of = market.dates.back();
         out.held = strategy.held();
+        out.undefined_days = strategy.undefined_days();
         const std::vector<AllocationRecord> &history = strategy.history();
         if (!history.empty() && history.back().date == out.as_of)
         {

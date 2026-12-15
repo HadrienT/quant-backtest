@@ -33,6 +33,27 @@ namespace quantBacktest
         Proportional,
     };
 
+    /// What the strategy does on a day when the portfolio asked for does not
+    /// exist (B13, section 4): a maximum Sharpe ratio with no positive
+    /// expected excess return, a neutrality with no solution, an empty leg
+    /// or selection.
+    enum class OnUndefined
+    {
+        /// The run stops with the message.
+        Fail,
+        /// It keeps what it holds and trades nothing.
+        Hold,
+        /// It sells everything.
+        Cash,
+    };
+
+    /// A rebalancing day without a portfolio, and why.
+    struct UndefinedDay
+    {
+        Date date = 0;
+        std::string message;
+    };
+
     /// What a strategy script gives a signal portfolio on one day.
     struct SignalDay
     {
@@ -131,6 +152,8 @@ namespace quantBacktest
         /// scaled down to it.
         std::optional<Real> max_gross;
 
+        OnUndefined on_undefined = OnUndefined::Fail;
+
         /// True when the portfolio may hold short positions.
         bool sells_short() const noexcept;
     };
@@ -177,6 +200,10 @@ namespace quantBacktest
 
         const std::vector<AllocationRecord> &history() const noexcept { return history_; }
 
+        /// The rebalancing days without a portfolio, when the strategy holds
+        /// or goes to cash on them; with `fail` the run stops on the first.
+        const std::vector<UndefinedDay> &undefined_days() const noexcept { return undefined_; }
+
         /// Weights held after the close of the last day the strategy was
         /// asked to decide, valued at the last known prices; NaN for a
         /// position that cannot be valued.
@@ -187,6 +214,7 @@ namespace quantBacktest
 
       private:
         void estimate(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
+        void estimateOrThrow(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
         void checkTriggers(const MarketView &market, Decision &decision);
         std::vector<Real> signalWeights(const SignalDay &day, std::span<const Index> eligible) const;
         void sizeFull(std::span<Real> weights, std::span<const Real> covariance, std::span<const Index> assets, std::vector<RebalanceReason> &reasons);
@@ -197,6 +225,7 @@ namespace quantBacktest
 
         AllocationConfig config_;
         std::vector<AllocationRecord> history_;
+        std::vector<UndefinedDay> undefined_;
         std::vector<Real> held_;
         /// Weights of the last estimation, before the caps.
         std::vector<Real> base_;
@@ -235,6 +264,8 @@ namespace quantBacktest
         BacktestResult run;
         /// As in `ComparedRuns`.
         std::vector<StrategyColumn> columns;
+        /// The days without a portfolio up to the decision day.
+        std::vector<UndefinedDay> undefined_days;
     };
 
     DecisionAt decide_at(const MarketData &market, const AllocationConfig &allocation, const BacktestConfig &backtest, const RunControl &control = {},
@@ -270,6 +301,9 @@ namespace quantBacktest
         /// side by side (section 5.2). Absent when the run had no cost.
         std::optional<BacktestResult> gross;
         std::string description;
+        /// The rebalancing days on which the strategy had no portfolio and
+        /// followed its rule (hold or cash).
+        std::vector<UndefinedDay> undefined_days;
         /// What the columns of the allocation weights are, with futures:
         /// the equities, then the products. Empty without futures, where
         /// they are the assets of the market.

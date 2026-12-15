@@ -79,6 +79,8 @@ namespace quantBacktest
                 return "risk_contribution";
             case RebalanceCause::PortfolioVolatility:
                 return "portfolio_volatility";
+            case RebalanceCause::Undefined:
+                return "undefined";
         }
         return "";
     }

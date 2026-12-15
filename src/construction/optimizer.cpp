@@ -901,7 +901,7 @@ namespace quantBacktest
         }
         if (!(mu.dot(best) > 0.0))
         {
-            throw Error("no admissible portfolio has a positive expected excess return: the maximum Sharpe ratio is not defined");
+            throw Undefined("no admissible portfolio has a positive expected excess return: the maximum Sharpe ratio is not defined");
         }
 
         // Along the efficient frontier w(k) = argmin (1/2) w'Sw - k mu'w, the

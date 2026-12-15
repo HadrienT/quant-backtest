@@ -102,7 +102,13 @@ namespace quantBacktest::script
                     lines.push_back(overlay(o));
                 }
                 lines.push_back(costs());
-                lines.push_back("If no portfolio can be formed on a rebalancing day, the run stops with an error (on_undefined " + program_.on_undefined + ").");
+                const std::string &rule = program_.on_undefined;
+                lines.push_back(std::string("If no portfolio can be formed on a rebalancing day (no positive expected excess return for the highest Sharpe "
+                                            "ratio, no neutral portfolio, an empty leg), ") +
+                                (rule == "hold"   ? "the portfolio keeps what it holds and trades nothing that day"
+                                 : rule == "cash" ? "the portfolio sells everything that day"
+                                                  : "the run stops with an error") +
+                                " (on_undefined " + rule + ")" + (rule == "fail" ? "." : "; the result lists those days."));
                 lines.push_back("The first decision needs " + describe(program_.warm_up) + " of data before it.");
                 std::string out;
                 for (const std::string &line : lines)

@@ -2,6 +2,7 @@
 
 #include "quantBacktest/construction/allocation_strategy.hpp"
 #include "quantBacktest/construction/covariance.hpp"
+#include "quantBacktest/construction/grid.hpp"
 #include "quantBacktest/construction/optimizer.hpp"
 #include "quantBacktest/construction/signal_portfolio.hpp"
 #include "quantBacktest/core/error.hpp"
@@ -932,6 +933,134 @@ namespace quantBacktest
         }
 
     } // namespace
+
+    namespace
+    {
+
+        // Every asset loses 0.4 % a day, with noise, from day 150 to day 259:
+        // over a window inside that period no portfolio has a positive mean
+        // excess return, and the maximum Sharpe ratio is not defined (#24).
+        testing::SyntheticMarket fallingMarket()
+        {
+            testing::SyntheticMarket m = testing::makeMarket(400, 4, 81);
+            std::mt19937_64 rng(82);
+            std::normal_distribution<Real> noise(0.0, 0.004);
+            const std::vector<Real> original = m.close;
+            for (Index t = 150; t < m.days; ++t)
+            {
+                for (Index i = 0; i < m.assets; ++i)
+                {
+                    const Real growth = t < 260 ? 0.996 + noise(rng) : original[m.at(t, i)] / original[m.at(t - 1, i)];
+                    m.close[m.at(t, i)] = m.close[m.at(t - 1, i)] * growth;
+                }
+            }
+            return m;
+        }
+
+    } // namespace
+
+    // Acceptance criterion of B13: on a day where maximum_sharpe is not
+    // defined, the run follows the declared rule and records the day.
+    TEST(AllocationStrategy, ADayWithoutAPortfolioFollowsTheDeclaredRule)
+    {
+        const testing::SyntheticMarket m = fallingMarket();
+        AllocationConfig config = allocation(AllocationMethod::MaximumSharpe);
+        {
+            AllocationStrategy fail(config);
+            EXPECT_THROW(run_backtest(m.data(), fail, backtest()), Undefined);
+        }
+        config.on_undefined = OnUndefined::Hold;
+        AllocationStrategy hold(config);
+        const BacktestResult held = run_backtest(m.data(), hold, backtest());
+        config.on_undefined = OnUndefined::Cash;
+        AllocationStrategy cash(config);
+        const BacktestResult sold = run_backtest(m.data(), cash, backtest());
+
+        // The same days for both rules: the estimation reads the market only.
+        ASSERT_GE(hold.undefined_days().size(), 2u);
+        ASSERT_EQ(hold.undefined_days().size(), cash.undefined_days().size());
+        for (Index k = 0; k < hold.undefined_days().size(); ++k)
+        {
+            EXPECT_EQ(hold.undefined_days()[k].date, cash.undefined_days()[k].date);
+            EXPECT_NE(hold.undefined_days()[k].message.find("the maximum Sharpe ratio is not defined"), std::string::npos);
+        }
+        const EventIndex events(m.data());
+        bool wentToCash = false;
+        for (const UndefinedDay &day : hold.undefined_days())
+        {
+            // Hold: no decision that day, the book unchanged the day after.
+            for (const AllocationRecord &r : hold.history())
+            {
+                ASSERT_NE(r.date, day.date);
+            }
+            const Index t = static_cast<Index>(std::find(m.dates.begin(), m.dates.end(), day.date) - m.dates.begin());
+            for (Index i = 0; i < m.assets; ++i)
+            {
+                EXPECT_EQ(held.shares[(t + 1) * m.assets + i], held.shares[t * m.assets + i]);
+            }
+            // Cash: everything sold at the next close, the cause said.
+            for (const AllocationRecord &r : cash.history())
+            {
+                if (r.date == day.date)
+                {
+                    wentToCash = true;
+                    EXPECT_EQ(r.reasons.back().cause, RebalanceCause::Undefined);
+                    for (const Real w : r.weights)
+                    {
+                        EXPECT_EQ(w, 0.0);
+                    }
+                    for (Index i = 0; i < m.assets; ++i)
+                    {
+                        EXPECT_EQ(sold.shares[(t + 1) * m.assets + i], 0.0);
+                    }
+                }
+            }
+        }
+        EXPECT_TRUE(wentToCash);
+        // The decision on such a day is the backtest on that day (B9).
+        {
+            const Index t = static_cast<Index>(std::find(m.dates.begin(), m.dates.end(), cash.undefined_days().front().date) - m.dates.begin());
+            const MarketData data = m.data();
+            MarketData cut = data;
+            cut.dates = data.dates.first(t + 1);
+            cut.close = data.close.first_rows(t + 1);
+            cut.open = data.open.first_rows(t + 1);
+            cut.high = data.high.first_rows(t + 1);
+            cut.low = data.low.first_rows(t + 1);
+            cut.volume = data.volume.first_rows(t + 1);
+            cut.cash_rate = data.cash_rate.first(t + 1);
+            cut.universe = data.universe.empty() ? data.universe : data.universe.first((t + 1) * m.assets);
+            const DecisionAt at = decide_at(cut, config, backtest());
+            ASSERT_EQ(at.undefined_days.size(), 1u);
+            EXPECT_EQ(at.undefined_days.front().message, cash.undefined_days().front().message);
+            for (Index k = 0; k <= t; ++k)
+            {
+                ASSERT_EQ(at.run.value[k], sold.value[k]);
+            }
+        }
+        // The portfolio comes back once the ratio is defined again.
+        EXPECT_GT(hold.history().back().date, hold.undefined_days().back().date);
+        EXPECT_GT(cash.history().back().date, cash.undefined_days().back().date);
+        // Any other error still stops the run.
+        AllocationConfig capped = allocation(AllocationMethod::MinimumVariance);
+        capped.max_weight = 0.2;
+        capped.on_undefined = OnUndefined::Hold;
+        AllocationStrategy infeasible(capped);
+        EXPECT_THROW(run_backtest(m.data(), infeasible, backtest()), Error);
+    }
+
+    // #24: a grid no longer fails because one configuration has one day
+    // without a portfolio, once that configuration declares what it does.
+    TEST(AllocationGrid, ADayWithoutAPortfolioNoLongerFailsTheGrid)
+    {
+        const testing::SyntheticMarket m = fallingMarket();
+        std::vector<AllocationConfig> grid = {allocation(AllocationMethod::MinimumVariance), allocation(AllocationMethod::MaximumSharpe)};
+        EXPECT_THROW(run_allocation_grid(m.data(), grid, backtest()), Error);
+        grid[1].on_undefined = OnUndefined::Hold;
+        const GridResult result = run_allocation_grid(m.data(), grid, backtest(), 2);
+        EXPECT_EQ(result.configurations, 2u);
+        EXPECT_NE(result.descriptions[1].find("keeps what it holds"), std::string::npos);
+    }
 
     TEST(AllocationStrategy, EveryMethodRunsAndRespectsItsBounds)
     {

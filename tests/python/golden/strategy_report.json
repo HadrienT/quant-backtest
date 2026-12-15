@@ -5229,7 +5229,7 @@
    "corporate_actions": "splits multiply the shares and dividends are credited in cash, both on their effective date and before any execution of that day",
    "costs": "proportional cost of 5 basis points of the amount traded; paid in cash, target weights are fractions of the value net of costs",
    "execution": "decision after the close of day t with data up to t, execution at the close of t+1; an order without a price on its execution day is rejected, not carried over",
-   "strategy": "minimum variance, Ledoit-Wolf (2004) covariance, estimated on the 60 daily returns that end on the decision day, each weight between 0 % and 40 %, rebalanced every 20 trading days counted from the first date of the data; held: the assets quoted on every day of the window and in the universe on the decision day",
+   "strategy": "minimum variance, Ledoit-Wolf (2004) covariance, estimated on the 60 daily returns that end on the decision day, each weight between 0 % and 40 %, rebalanced every 20 trading days counted from the first date of the data; held: the assets quoted on every day of the window and in the universe on the decision day; on a day without a portfolio, the run stops",
    "turnover": "half the amount traded over the portfolio value at execution; cash is not counted as an asset",
    "valuation": "value = cash + shares x last known raw close; a missing close is never interpolated, the position keeps its last price"
   },
@@ -5291,6 +5291,12 @@
      ]
     }
    }
+  },
+  "undefined_days": {
+   "count": 0,
+   "dates": [],
+   "messages": [],
+   "rule": "fail"
   }
  },
  "manipulation_proof": {

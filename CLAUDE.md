@@ -62,6 +62,12 @@ lowers a script to the built-in allocation (bit-identical for a built-in method)
 over universes, factors, groups and fundamentals at their filing date. Operators of B13 and B16
 parse and are refused until those packages run them. The LLM stays outside: it may write a script,
 the engine checks it, and the stored script is the strategy.
+**B13 is delivered** (ADR-015): equality constraints in the optimizer by the dual active-set method
+of Goldfarb and Idnani (the budget-only problem keeps the primal method of ADR-010, bit for bit);
+the signal portfolios `long_short` with a short leg, `rank_weights` and `proportional`, each leg
+weighing 100 %; `neutral(dollar | beta | sector)` as the nearest portfolio with the same legs and
+gross exposure, or as a constraint of minimum variance; `max_gross`; and `on_undefined hold | cash`
+for a day without a portfolio, recorded in `undefined_days` (closes #24).
 **B15 is delivered**: White's reality check, Hansen's SPA, Romano-Wolf StepM, the model confidence
 set, Holm/BH/BY adjusted p-values, the Harvey-Liu haircut Sharpe ratio, the effective number of
 trials (ONC) and the minimum backtest length, over the table of every trial (ADR-014), with their

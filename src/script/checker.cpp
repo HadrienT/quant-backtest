@@ -353,12 +353,7 @@ namespace quantBacktest::script
                             break;
                         }
                         case DeclarationKind::OnUndefined:
-                            if (d.name == "hold" || d.name == "cash")
-                            {
-                                error(d.name_at, "on_undefined " + d.name +
-                                                     " is not available yet: it comes with B13 (issue #35); until then a day without a portfolio stops the run (fail)");
-                            }
-                            else if (d.name != "fail")
+                            if (d.name != "fail" && d.name != "hold" && d.name != "cash")
                             {
                                 error(d.name_at, "on_undefined takes fail, hold or cash" + suggestion(d.name, {"fail", "hold", "cash"}));
                             }

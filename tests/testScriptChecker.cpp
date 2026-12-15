@@ -197,9 +197,9 @@ namespace quantBacktest::script
     {
         EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\noverlay buy_hold_band(20%, 40%)\n"),
                   "line 5, column 9: buy_hold_band is not available yet: it comes with B16 (issue #38)\n");
-        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\non_undefined hold\n"),
-                  "line 5, column 14: on_undefined hold is not available yet: it comes with B13 (issue #35); until then a day without a portfolio "
-                  "stops the run (fail)\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\non_undefined hold\n"), "");
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\non_undefined cash\n"), "");
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\non_undefined skip\n"), "line 5, column 14: on_undefined takes fail, hold or cash\n");
     }
 
     TEST(ScriptChecker, ChecksTheSignalPortfolios)

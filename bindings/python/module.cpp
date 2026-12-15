@@ -840,8 +840,18 @@ namespace
         return policy;
     }
 
+    qb::OnUndefined toOnUndefined(const std::string &rule)
+    {
+        return choose<qb::OnUndefined>(rule, "on_undefined", {{"fail", qb::OnUndefined::Fail}, {"hold", qb::OnUndefined::Hold}, {"cash", qb::OnUndefined::Cash}});
+    }
+
+    const char *onUndefinedName(qb::OnUndefined rule)
+    {
+        return rule == qb::OnUndefined::Hold ? "hold" : (rule == qb::OnUndefined::Cash ? "cash" : "fail");
+    }
+
     qb::AllocationConfig toAllocation(const std::string &method, std::size_t lookback, const qb::RebalancePolicy &policy, const std::string &covariance,
-                                      bool expanding, double minWeight, double maxWeight, double periodsPerYear)
+                                      bool expanding, double minWeight, double maxWeight, double periodsPerYear, const std::string &onUndefined = "fail")
     {
         qb::AllocationConfig allocation;
         allocation.method = choose<qb::AllocationMethod>(method, "method",
@@ -857,6 +867,7 @@ namespace
         allocation.min_weight = minWeight;
         allocation.max_weight = maxWeight;
         allocation.periods_per_year = periodsPerYear;
+        allocation.on_undefined = toOnUndefined(onUndefined);
         return allocation;
     }
 
@@ -866,7 +877,7 @@ namespace
     {
         const py::dict e = keysOf(entry, "a configuration of the grid",
                                   {"method", "lookback", "rebalance", "rebalance_anchor", "triggers", "min_trade", "cooldown", "covariance", "expanding",
-                                   "min_weight", "max_weight"},
+                                   "min_weight", "max_weight", "on_undefined"},
                                   {"method", "lookback", "rebalance"});
         const py::object none = py::none();
         const qb::RebalancePolicy policy = toPolicy(e["rebalance"], e.contains("rebalance_anchor") ? py::object(e["rebalance_anchor"]) : none,
@@ -875,7 +886,26 @@ namespace
         return toAllocation(py::cast<std::string>(e["method"]), py::cast<std::size_t>(e["lookback"]), policy,
                             e.contains("covariance") ? py::cast<std::string>(e["covariance"]) : std::string("ledoit_wolf"),
                             e.contains("expanding") && py::cast<bool>(e["expanding"]), numberOr(e, "min_weight", 0.0), numberOr(e, "max_weight", 1.0),
-                            periodsPerYear);
+                            periodsPerYear, e.contains("on_undefined") ? py::cast<std::string>(e["on_undefined"]) : std::string("fail"));
+    }
+
+    // The rebalancing days without a portfolio and the rule the strategy
+    // followed on them (B13, section 4).
+    py::dict toUndefined(const std::vector<qb::UndefinedDay> &days, qb::OnUndefined rule)
+    {
+        std::vector<qb::Date> dates;
+        py::list messages;
+        for (const qb::UndefinedDay &d : days)
+        {
+            dates.push_back(d.date);
+            messages.append(d.message);
+        }
+        py::dict out;
+        out["rule"] = onUndefinedName(rule);
+        out["count"] = days.size();
+        out["dates"] = fromDates(dates);
+        out["messages"] = messages;
+        return out;
     }
 
     py::list toReasons(const std::vector<qb::RebalanceReason> &reasons)
@@ -1036,6 +1066,7 @@ namespace
         out["gross"] = runs.gross ? py::object(toDict(*runs.gross)) : py::object(py::none());
         out["cost_summary"] = costSummary;
         out["allocations"] = allocations;
+        out["undefined_days"] = toUndefined(runs.undefined_days, allocation.on_undefined);
         out["conventions"] = conventions;
         out["quality"] = quality;
         return out;
@@ -1044,7 +1075,7 @@ namespace
     py::dict runAllocation(const py::object &dates, const Array &close,
                            const std::string &method, std::size_t lookback, const py::object &rebalance, double initialCapital, double proportionalCost,
                            const py::object &rebalanceAnchor, const py::object &triggers, double minTrade, std::size_t cooldown,
-                           const std::optional<Array> &open, const std::optional<Array> &high, const std::optional<Array> &low, const std::optional<Array> &volume,
+                           const std::string &onUndefined, const std::optional<Array> &open, const std::optional<Array> &high, const std::optional<Array> &low, const std::optional<Array> &volume,
                            const Members &universe, const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate,
                            const py::object &dividends, const py::object &splits,
                            const std::string &covariance, bool expanding, double minWeight, double maxWeight,
@@ -1059,7 +1090,7 @@ namespace
                           timing, extraLagDays, startIndex, allowBorrowing, allowShort, wholeShares, spreadEstimator, spreadWindow, spreadMinPairs,
                           impactCoefficient, impactWindow, instruments, initialMarginTable, maintenanceMarginTable, costPerUnit);
         const qb::AllocationConfig allocation = toAllocation(method, lookback, toPolicy(rebalance, rebalanceAnchor, triggers, minTrade, cooldown), covariance,
-                                                             expanding, minWeight, maxWeight, periodsPerYear);
+                                                             expanding, minWeight, maxWeight, periodsPerYear, onUndefined);
 
         return allocationRun(setup, allocation, futuresRoots, rollDays, startIndex, periodsPerYear, progress, cancel);
     }
@@ -1114,7 +1145,7 @@ namespace
 
     // The parameters are in the order of the py::arg list at the bottom.
     // The decision at one date, as decision_at and decide_strategy return it.
-    py::dict decisionOutput(const qb::DecisionAt &d, const std::vector<qb::Date> &all, const py::object &assets)
+    py::dict decisionOutput(const qb::DecisionAt &d, const std::vector<qb::Date> &all, const py::object &assets, qb::OnUndefined rule)
     {
         const py::list names = columnNames(d.columns, assets, d.held.size());
         const bool named = !assets.is_none() || !d.columns.empty();
@@ -1156,6 +1187,7 @@ namespace
                                   qb::format_date(all.front()) + ": the state of its calendar and of its triggers is that of the backtest on that day";
         out["conventions"] = conventions;
         out["quality"] = toQuality(d.run.quality);
+        out["undefined_days"] = toUndefined(d.undefined_days, rule);
         const qb::BuildInfo &b = qb::build_info();
         py::dict info;
         info["version"] = std::string(b.version);
@@ -1166,7 +1198,8 @@ namespace
 
     py::dict decisionAt(const py::object &dates, const Array &close, const py::object &asOf,
                         const std::string &method, std::size_t lookback, const py::object &rebalance, double initialCapital, double proportionalCost,
-                        const py::object &rebalanceAnchor, const py::object &triggers, double minTrade, std::size_t cooldown, const py::object &assets,
+                        const py::object &rebalanceAnchor, const py::object &triggers, double minTrade, std::size_t cooldown, const std::string &onUndefined,
+                        const py::object &assets,
                         const std::optional<Array> &open, const std::optional<Array> &high, const std::optional<Array> &low, const std::optional<Array> &volume,
                         const Members &universe, const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate,
                         const py::object &dividends, const py::object &splits,
@@ -1210,7 +1243,7 @@ namespace
                           spreadMinPairs, impactCoefficient, impactWindow, instruments, head(initialMarginTable, rows), head(maintenanceMarginTable, rows),
                           costPerUnit);
         const qb::AllocationConfig allocation = toAllocation(method, lookback, toPolicy(rebalance, rebalanceAnchor, triggers, minTrade, cooldown), covariance,
-                                                             expanding, minWeight, maxWeight, periodsPerYear);
+                                                             expanding, minWeight, maxWeight, periodsPerYear, onUndefined);
         const std::optional<qb::FuturesBook> book = toFuturesBook(futuresRoots, rollDays);
         const Control control(progress, cancel);
         qb::DecisionAt d;
@@ -1219,7 +1252,7 @@ namespace
             d = qb::decide_at(setup.market, allocation, setup.backtest, control.get(), book ? &*book : nullptr);
         }
 
-        return decisionOutput(d, all, assets);
+        return decisionOutput(d, all, assets, allocation.on_undefined);
     }
 
     // ---- Validation: a table of returns, one column per configuration ----
@@ -2151,6 +2184,10 @@ namespace
         given("data_fingerprint", dataFingerprint, "no fingerprint of the data was given (see fingerprint())");
         given("conventions", compared && run.contains("conventions") ? py::object(run["conventions"]) : py::object(py::none()),
               "the run carries no conventions");
+        // The rebalancing days without a portfolio, counted, with the rule
+        // the strategy followed on them (B13, section 4).
+        given("undefined_days", compared && run.contains("undefined_days") ? py::object(run["undefined_days"]) : py::object(py::none()),
+              "the run carries no record of days without a portfolio");
         const qb::BuildInfo &b = qb::build_info();
         py::dict info;
         info["version"] = std::string(b.version);
@@ -2596,7 +2633,7 @@ namespace
             const py::gil_scoped_release release;
             d = qb::decide_at(setup.market, plan.allocation, setup.backtest, control.get(), book ? &*book : nullptr);
         }
-        py::dict out = decisionOutput(d, all, assets);
+        py::dict out = decisionOutput(d, all, assets, plan.allocation.on_undefined);
         stamp(out, v);
         return out;
     }
@@ -2846,6 +2883,7 @@ PYBIND11_MODULE(quantbacktest, m)
           py::kw_only(),
           py::arg("method"), py::arg("lookback"), py::arg("rebalance"), py::arg("initial_capital"), py::arg("proportional_cost"),
           py::arg("rebalance_anchor") = py::none(), py::arg("triggers") = py::none(), py::arg("min_trade") = 0.0, py::arg("cooldown") = 0,
+          py::arg("on_undefined") = "fail",
           py::arg("open") = py::none(), py::arg("high") = py::none(), py::arg("low") = py::none(), py::arg("volume") = py::none(),
           py::arg("universe") = py::none(), py::arg("cash_rate") = py::none(), py::arg("borrow_rate") = py::none(),
           py::arg("dividends") = py::none(), py::arg("splits") = py::none(),
@@ -2875,6 +2913,9 @@ PYBIND11_MODULE(quantbacktest, m)
           "    max_gross=1}; volatility {estimator: window | ewma, window, decay}, required by\n"
           "    the three risk rules. min_trade: a weight that would change by less is not\n"
           "    traded, except a full exit. cooldown: days without trigger after a rebalancing.\n"
+          "on_undefined: what the strategy does on a rebalancing day without a portfolio (no\n"
+          "    positive expected excess return for maximum_sharpe): fail (the run stops), hold\n"
+          "    (it keeps what it holds) or cash (it sells everything).\n"
           "proportional_cost: fraction of the amount traded (0.0005 = 5 basis points).\n"
           "timing: next_close, next_open or same_close.\n"
           "spread_estimator: None, corwin_schultz or abdi_ranaldo (needs high and low).\n"
@@ -2895,6 +2936,7 @@ PYBIND11_MODULE(quantbacktest, m)
           "position_pnl, dividends, interest, costs, traded_notional, turnover,\n"
           "stale_positions, shares, journal), allocations (dates, weights, eligible,\n"
           "in_sample_sharpe, shrinkage, reasons; NaN weight = asset left untouched),\n"
+          "undefined_days (rule, count, dates, messages: the days without a portfolio),\n"
           "cost_summary (annualized_turnover, annual_cost_bps,\n"
           "break_even_cost, participation), conventions, quality.");
 
@@ -2904,7 +2946,7 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("as_of"),
           py::arg("method"), py::arg("lookback"), py::arg("rebalance"), py::arg("initial_capital"), py::arg("proportional_cost"),
           py::arg("rebalance_anchor") = py::none(), py::arg("triggers") = py::none(), py::arg("min_trade") = 0.0, py::arg("cooldown") = 0,
-          py::arg("assets") = py::none(),
+          py::arg("on_undefined") = "fail", py::arg("assets") = py::none(),
           py::arg("open") = py::none(), py::arg("high") = py::none(), py::arg("low") = py::none(), py::arg("volume") = py::none(),
           py::arg("universe") = py::none(), py::arg("cash_rate") = py::none(), py::arg("borrow_rate") = py::none(),
           py::arg("dividends") = py::none(), py::arg("splits") = py::none(),
