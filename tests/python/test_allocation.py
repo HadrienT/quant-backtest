@@ -488,3 +488,67 @@ def test_calendar_rules_and_declared_actions():
             ),
             **data,
         )
+
+
+def falling_market(days=400, assets=4, seed=81):
+    """Every asset loses 0.4 % a day from day 150 to day 259: over a window
+    inside that period, no portfolio has a positive expected excess return."""
+    rng = np.random.default_rng(seed)
+    dates = np.arange("2015-01-01", "2020-01-01", dtype="datetime64[D]")
+    dates = dates[np.is_busday(dates)][:days]
+    growth = 1.0 + rng.normal(0.0006, 0.01, (days, assets))
+    growth[150:260] = 0.996 + rng.normal(0.0, 0.004, (110, assets))
+    growth[0] = 1.0
+    close = 100.0 * np.cumprod(growth, axis=0)
+    return dates, close
+
+
+def test_a_day_without_a_portfolio_follows_the_declared_rule():
+    # #24: maximum_sharpe has no portfolio on some days of 2008-like falls.
+    dates, close = falling_market()
+    common = dict(
+        method="maximum_sharpe",
+        lookback=60,
+        rebalance=20,
+        initial_capital=1e6,
+        proportional_cost=0.0005,
+    )
+    with pytest.raises(qb.Error, match="maximum Sharpe ratio is not defined"):
+        qb.run_allocation(dates, close, **common)
+    with pytest.raises(qb.Error, match="on_undefined"):
+        qb.run_allocation(dates, close, on_undefined="skip", **common)
+    held = qb.run_allocation(dates, close, on_undefined="hold", **common)
+    sold = qb.run_allocation(dates, close, on_undefined="cash", **common)
+    for result, rule in ((held, "hold"), (sold, "cash")):
+        days = result["undefined_days"]
+        assert days["rule"] == rule
+        assert days["count"] >= 2 and len(days["messages"]) == days["count"]
+        assert "keeps what it holds" in held["conventions"]["strategy"]
+    assert np.array_equal(
+        held["undefined_days"]["dates"], sold["undefined_days"]["dates"]
+    )
+    causes = [r[-1]["cause"] for r in sold["allocations"]["reasons"]]
+    assert "undefined" in causes
+    # Nothing decided on a held day.
+    assert not set(held["undefined_days"]["dates"]) & set(held["allocations"]["dates"])
+    # The decision on such a day says so, as the backtest does.
+    first = held["undefined_days"]["dates"][0]
+    decision = qb.decision_at(dates, close, as_of=first, on_undefined="hold", **common)
+    assert not decision["rebalances"]
+    assert decision["undefined_days"]["count"] == 1
+
+
+def test_a_grid_completes_when_a_configuration_declares_its_rule():
+    # #24: one configuration undefined on one day no longer fails the grid.
+    dates, close = falling_market()
+    grid = [
+        {"method": "minimum_variance", "lookback": 60, "rebalance": 20},
+        {"method": "maximum_sharpe", "lookback": 60, "rebalance": 20},
+    ]
+    common = dict(initial_capital=1e6, proportional_cost=0.0005)
+    with pytest.raises(qb.Error, match="configuration 1 of the grid"):
+        qb.run_allocation_grid(dates, close, grid=grid, **common)
+    grid[1]["on_undefined"] = "hold"
+    table = qb.run_allocation_grid(dates, close, grid=grid, threads=2, **common)
+    assert table["returns"].shape == (len(dates) - 1, 2)
+    assert "keeps what it holds" in table["descriptions"][1]

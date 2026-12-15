@@ -1339,6 +1339,7 @@ namespace quantBacktest::script
             a.max_weight = p.argument("max_weight").number;
         }
         a.periods_per_year = periodsPerYear;
+        a.on_undefined = program.on_undefined == "hold" ? OnUndefined::Hold : (program.on_undefined == "cash" ? OnUndefined::Cash : OnUndefined::Fail);
 
         RebalancePolicy &policy = a.rebalancing;
         policy = RebalancePolicy{};

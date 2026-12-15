@@ -230,6 +230,9 @@ namespace quantBacktest
         Volatility,
         RiskContribution,
         PortfolioVolatility,
+        /// No portfolio exists on the day, and the strategy goes to cash
+        /// (B13, section 4).
+        Undefined,
     };
 
     /// Why a rebalancing happened: the rule, the asset (`npos` for the

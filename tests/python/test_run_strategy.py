@@ -292,3 +292,37 @@ def test_a_neutral_long_short_portfolio_has_no_net_weight_and_no_beta():
     assert np.abs(np.abs(weights).sum(axis=1) - 2.0).max() < 1e-13
     assert np.abs(weights).max() <= 0.4
     assert (weights < 0.0).any() and (result["strategy"]["shares"] < 0.0).any()
+
+
+UNDEFINED_CASH = """strategy "Maximum Sharpe, cash when undefined"
+universe all
+schedule rebalance every(20d)
+portfolio maximum_sharpe(window=60d)
+on_undefined cash
+"""
+
+
+def test_the_script_declares_what_a_day_without_a_portfolio_does():
+    rng = np.random.default_rng(81)
+    dates = np.arange("2015-01-01", "2020-01-01", dtype="datetime64[D]")
+    dates = dates[np.is_busday(dates)][:400]
+    growth = 1.0 + rng.normal(0.0006, 0.01, (400, 4))
+    growth[150:260] = 0.996 + rng.normal(0.0, 0.004, (110, 4))
+    growth[0] = 1.0
+    close = 100.0 * np.cumprod(growth, axis=0)
+    with pytest.raises(qb.Error, match="not defined"):
+        qb.run_strategy(
+            UNDEFINED_CASH.replace("on_undefined cash\n", ""),
+            dates,
+            close,
+            initial_capital=1e6,
+        )
+    result = qb.run_strategy(UNDEFINED_CASH, dates, close, initial_capital=1e6)
+    assert "sells everything that day (on_undefined cash)" in result["read_back"]
+    days = result["undefined_days"]
+    assert days["rule"] == "cash" and days["count"] >= 2
+    report = qb.strategy_report(
+        result, bootstrap_replications=100, mean_block_length=5.0, seed=1
+    )
+    assert report["identity"]["undefined_days"]["count"] == days["count"]
+    assert "sells everything" in report["identity"]["conventions"]["strategy"]

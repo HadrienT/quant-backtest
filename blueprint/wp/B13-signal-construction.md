@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | In progress (three pull requests, section 6; parts 1 and 2 done) |
+| **Status** | Delivered (issue #35; three pull requests, section 6) |
 | **Depends on** | B11 (the language reserves the operators of this package) |
 | **Blocks** | B12 parts 4 to 7 (WML, betting against beta, time-series momentum, carry) |
 | **Decision** | [ADR-015](../decisions.md#adr-015--linear-equality-constraints-in-the-optimizer-supersedes-the-limit-of-adr-010) |

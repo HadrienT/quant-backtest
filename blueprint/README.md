@@ -227,7 +227,7 @@ graph TD
 
 How to read it:
 
-- **B9, B10, B11, B14 and B15 are delivered; B12, B13 and B16 can start now.**
+- **B9, B10, B11, B13, B14 and B15 are delivered; B12 (parts 1 to 3 merged, parts 4 and 5 unblocked by B13) and B16 can go on.**
 - **B11 is the keystone** of the natural-language path. The assistant, the read-back, the
   promotion and the live decision all go through the script.
 - **B12 needs data that partly exists**: prices, `sec_fundamentals` with its `filed` date, and the
