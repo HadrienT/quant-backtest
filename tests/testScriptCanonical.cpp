@@ -69,8 +69,33 @@ namespace quantBacktest::script
         for (const CorpusEntry &e : corpus())
         {
             EXPECT_FALSE(e.sentence.empty());
-            EXPECT_EQ(fingerprintOf(e.script), e.fingerprint) << e.script;
+            CheckOptions options;
+            options.allow_short = e.allow_short;
+            const Validation v = validate(e.script, options);
+            EXPECT_TRUE(v.ok) << (v.errors.empty() ? "" : format(v.errors.front())) << "\n"
+                              << e.script;
+            EXPECT_EQ(v.fingerprint, e.fingerprint) << e.script;
         }
+    }
+
+    // Two neutralities are one set: their order in the script does not change
+    // the canonical form, and each kind changes it.
+    TEST(ScriptCanonical, TheOrderOfTheNeutralitiesDoesNotMatter)
+    {
+        CheckOptions shorts;
+        shorts.allow_short = true;
+        const std::string head = "strategy \"t\"\nuniverse all\nschedule rebalance monthly\nportfolio rank_weights(price())\n";
+        const auto print = [&](const std::string &overlays)
+        {
+            const Validation v = validate(head + overlays, shorts);
+            EXPECT_TRUE(v.ok) << overlays;
+            return v.fingerprint;
+        };
+        const std::string a = print("overlay neutral(dollar), neutral(sector, by=gics), neutral(beta, by=beta(factor(\"mkt\"), 252d))\n");
+        EXPECT_EQ(a, print("overlay neutral(beta, by=beta(factor(\"mkt\"), 252d)), neutral(sector, by=gics), neutral(dollar)\n"));
+        EXPECT_EQ(a, print("overlay neutral(sector, by=gics)\noverlay neutral(dollar), neutral(beta, by=beta(factor(\"mkt\"), 252d))\n"));
+        EXPECT_NE(a, print("overlay neutral(dollar), neutral(sector, by=gics)\n"));
+        EXPECT_NE(a, print("overlay neutral(dollar), neutral(sector, by=gics), neutral(beta, by=beta(factor(\"mkt\"), 126d))\n"));
     }
 
     TEST(ScriptCanonical, IgnoresWhatDoesNotChangeTheMeaning)
@@ -143,9 +168,11 @@ namespace quantBacktest::script
         {
             scripts.push_back(e.script);
         }
+        CheckOptions options;
+        options.allow_short = true;
         for (const std::string &text : scripts)
         {
-            const Validation v = validate(text);
+            const Validation v = validate(text, options);
             ASSERT_TRUE(v.ok) << text;
             const Program &p = *v.program;
             std::vector<std::string> expected{p.universe == "all" ? "every asset of the data" : p.universe};

@@ -247,3 +247,48 @@ def test_a_realized_scaling_holds_nothing_before_its_window():
             close,
             initial_capital=1e6,
         )
+
+
+NEUTRAL_LONG_SHORT = """strategy "Neutral momentum"
+universe all
+schedule rebalance monthly
+signal mom = momentum(lookback=3m, skip=5d)
+signal b = beta(factor("mkt_rf"), 63d)
+portfolio long_short(mom, long=top 25%, short=bottom 25%, weights=rank, window=21d)
+overlay neutral(beta, by=b), neutral(dollar), max_weight(40%)
+"""
+
+
+def test_a_neutral_long_short_portfolio_has_no_net_weight_and_no_beta():
+    dates, close, *_ = market(assets=24, seed=3)
+    rng = np.random.default_rng(4)
+    factor = rng.normal(0.0, 0.01, len(dates))
+    borrow = np.full(len(dates), 0.01 / 252.0)
+    with pytest.raises(qb.Error, match="must allow short selling"):
+        qb.run_strategy(
+            NEUTRAL_LONG_SHORT,
+            dates,
+            close,
+            initial_capital=1e6,
+            factors={"mkt_rf": factor},
+        )
+    result = qb.run_strategy(
+        NEUTRAL_LONG_SHORT,
+        dates,
+        close,
+        initial_capital=1e6,
+        factors={"mkt_rf": factor},
+        allow_short=True,
+        borrow_rate=borrow,
+    )
+    assert "Frazzini and Pedersen 2014" in result["read_back"]
+    assert (
+        "beta neutral" in result["read_back"]
+        or "Make the portfolio beta neutral" in result["read_back"]
+    )
+    weights = result["allocations"]["weights"]
+    assert len(weights) > 5
+    assert np.abs(weights.sum(axis=1)).max() < 1e-13
+    assert np.abs(np.abs(weights).sum(axis=1) - 2.0).max() < 1e-13
+    assert np.abs(weights).max() <= 0.4
+    assert (weights < 0.0).any() and (result["strategy"]["shares"] < 0.0).any()

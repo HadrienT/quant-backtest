@@ -340,11 +340,12 @@ namespace quantBacktest::script
                                 {
                                     continue;
                                 }
+                                // neutral may be given once for each of its kinds.
                                 const bool twice = std::any_of(into.begin(), into.end(), [&](const Node &o)
-                                                               { return o.text == n->text; });
+                                                               { return o.text == n->text && (o.text != "neutral" || o.argument("to").text == n->argument("to").text); });
                                 if (twice)
                                 {
-                                    error(item->at, "'" + n->text + "' is given twice");
+                                    error(item->at, "'" + n->text + (n->text == "neutral" ? "(" + n->argument("to").text + ")" : "") + "' is given twice");
                                     continue;
                                 }
                                 into.push_back(std::move(*n));
@@ -365,8 +366,15 @@ namespace quantBacktest::script
                             break;
                     }
                 }
+                // By name, then by kind for neutral: the canonical order.
                 const auto byName = [](const Node &a, const Node &b)
-                { return a.text < b.text; };
+                {
+                    if (a.text != b.text)
+                    {
+                        return a.text < b.text;
+                    }
+                    return a.text == "neutral" && a.argument("to").text < b.argument("to").text;
+                };
                 std::sort(program.overlays.begin(), program.overlays.end(), byName);
                 std::sort(program.costs.begin(), program.costs.end(), byName);
 
@@ -809,15 +817,45 @@ namespace quantBacktest::script
                 {
                     error(node.argument("max_gross").at, "a gross exposure above 100% borrows: the run must allow borrowing (allow_borrowing)");
                 }
-                if (op == "long_short")
+                if (op == "long_short" && !node.argument("short").is_none())
                 {
-                    if (!node.argument("short").is_none())
+                    const Node &longLeg = node.argument("long");
+                    const Node &shortLeg = node.argument("short");
+                    if (!options_.allow_short)
                     {
-                        error(node.argument("short").at, "a short leg is not available yet: it comes with B13 (issue #35); write short=none");
+                        error(shortLeg.at, "a short leg sells short: the run must allow short selling (allow_short)");
                     }
-                    if (node.argument("weights").text != "equal")
+                    if (longLeg.text == shortLeg.text)
                     {
-                        error(node.argument("weights").at, "weights=" + node.argument("weights").text + " is not available yet: it comes with B13 (issue #35); write weights=equal");
+                        error(shortLeg.at, "the legs are chosen at opposite ends of the score: with long=" + longLeg.text + ", write short=" +
+                                               (longLeg.text == "top" ? "bottom" : "top"));
+                    }
+                    const Node &a = longLeg.argument("size");
+                    const Node &b = shortLeg.argument("size");
+                    if (a.type == Type::Fraction && b.type == Type::Fraction && a.number + b.number > 1.0)
+                    {
+                        error(shortLeg.at, "the legs overlap: together they take more than 100% of the assets");
+                    }
+                }
+                if ((op == "rank_weights" || op == "proportional") && node.type == Type::Portfolio && !options_.allow_short)
+                {
+                    error(node.at, op + " holds a short leg: the run must allow short selling (allow_short)");
+                }
+                if (op == "neutral")
+                {
+                    const std::string &to = node.argument("to").text;
+                    const Node &by = node.argument("by");
+                    if (to == "dollar" && !by.is_none())
+                    {
+                        error(by.at, "neutral(dollar) takes no 'by': the net weight is the sum of the weights");
+                    }
+                    if (to == "beta" && (by.is_none() || by.type != Type::Cross))
+                    {
+                        error(by.is_none() ? node.at : by.at, "neutral(beta) needs the betas: neutral(beta, by=beta(factor(\"market\"), 252d))");
+                    }
+                    if (to == "sector" && (by.kind != Node::Kind::Group || by.text == "universe"))
+                    {
+                        error(by.is_none() ? node.at : by.at, "neutral(sector) needs the table of 'groups' of the sectors: neutral(sector, by=gics)");
                     }
                 }
             }
@@ -1301,6 +1339,29 @@ namespace quantBacktest::script
                     {
                         error(o.at, o.text + " measures the unscaled portfolio between its rebalancings: it needs a rebalancing calendar");
                     }
+                    if (o.text == "neutral")
+                    {
+                        const std::string &to = o.argument("to").text;
+                        const std::string &p = portfolio.text;
+                        const bool signal = p == "rank_weights" || p == "proportional" || (p == "long_short" && !portfolio.argument("short").is_none());
+                        if (p == "minimum_variance")
+                        {
+                            if (to != "beta")
+                            {
+                                error(o.at, "a minimum-variance portfolio invests 100%: it can be beta neutral, not " + to + " neutral");
+                            }
+                        }
+                        else if (p == "long_short" && portfolio.argument("short").is_none())
+                        {
+                            error(o.at, "a long leg alone cannot be neutral at its gross exposure: add a short leg");
+                        }
+                        else if (!signal)
+                        {
+                            error(o.at, p + " cannot be made neutral: only long_short with a short leg, rank_weights, proportional, or minimum_variance for "
+                                            "the beta");
+                        }
+                        continue;
+                    }
                     if (o.text == "max_weight")
                     {
                         if (portfolio.text == "risk_parity")
@@ -1329,8 +1390,10 @@ namespace quantBacktest::script
                         error(e.at, "the window of the estimator is longer than the estimation window of the portfolio (" +
                                         numberText(portfolio.argument("window").number) + "d)");
                     }
-                    if (o.text != "target_volatility" && (o.text == "risk_contribution_cap" || o.argument("action").text == "redistribute") &&
-                        (portfolio.text == "minimum_variance" || portfolio.text == "maximum_sharpe") && portfolio.argument("min_weight").number < 0.0)
+                    const bool shorts = ((portfolio.text == "minimum_variance" || portfolio.text == "maximum_sharpe") && portfolio.argument("min_weight").number < 0.0) ||
+                                        portfolio.text == "rank_weights" || portfolio.text == "proportional" ||
+                                        (portfolio.text == "long_short" && !portfolio.argument("short").is_none());
+                    if (o.text != "target_volatility" && (o.text == "risk_contribution_cap" || o.argument("action").text == "redistribute") && shorts)
                     {
                         error(o.at, "the risk-contribution cap and the redistribution of a capped weight apply to long portfolios only");
                     }

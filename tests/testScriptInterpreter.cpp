@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include "quantBacktest/construction/allocation_strategy.hpp"
+#include "quantBacktest/construction/signal_portfolio.hpp"
 #include "quantBacktest/core/error.hpp"
 #include "quantBacktest/costs/cost_model.hpp"
 #include "quantBacktest/script/interpreter.hpp"
@@ -528,40 +529,255 @@ namespace quantBacktest::script
         EXPECT_GE(std::chrono::sys_days{firstDay - std::chrono::months{3}}, std::chrono::sys_days{std::chrono::days{market.dates[0]}});
     }
 
+    namespace
+    {
+
+        // Runs a script that sells short, on a market with a borrow rate.
+        struct ShortRun
+        {
+            Program program;
+            std::vector<AllocationRecord> history;
+        };
+
+        ShortRun runShort(const testing::SyntheticMarket &market, const Tables &tables, const std::string &text)
+        {
+            CheckOptions options;
+            options.allow_short = true;
+            ShortRun out;
+            out.program = compiled(text, options);
+            MarketData data = market.data();
+            static const std::vector<Real> borrow(2000, 0.01 / 252.0);
+            data.borrow_rate = std::span<const Real>(borrow).first(market.days);
+            const ScriptPlan plan = script::plan(out.program, tables.data(), data.assets, data.dates, 252.0);
+            AllocationStrategy strategy(plan.allocation);
+            BacktestConfig config = backtest(nullptr);
+            config.allow_short = true;
+            run_backtest(data, strategy, config);
+            out.history = strategy.history();
+            return out;
+        }
+
+        Index dayOf(const testing::SyntheticMarket &market, Date date)
+        {
+            return static_cast<Index>(std::find(market.dates.begin(), market.dates.end(), date) - market.dates.begin());
+        }
+
+    } // namespace
+
+    // Acceptance criterion of B13: a quantile long-short portfolio on a
+    // signal sums to zero, at the gross exposure of its two legs, long the
+    // highest scores and short the lowest.
+    TEST(ScriptInterpreter, AQuantileLongShortIsDollarNeutralAtItsGross)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(400, 20, 31);
+        const Tables tables = makeTables(market, 32);
+        for (const char *weights : {"equal", "rank", "proportional"})
+        {
+            const ShortRun run = runShort(market, tables,
+                                          std::string("strategy \"t\"\nuniverse all\nschedule rebalance monthly\nsignal mom = momentum(3m, 5d)\n"
+                                                      "portfolio long_short(mom, long=top 20%, short=bottom 20%, weights=") +
+                                              weights + ", window=21d)\n");
+            ASSERT_GT(run.history.size(), 5u) << weights;
+            const MarketData data = market.data();
+            const EventIndex events(data);
+            for (const AllocationRecord &r : run.history)
+            {
+                const MarketView view(data, events, dayOf(market, r.date));
+                const std::vector<Real> mom = evaluate(run.program, "mom", view, {}, 252.0);
+                std::vector<Index> order(market.assets);
+                std::iota(order.begin(), order.end(), Index{0});
+                std::stable_sort(order.begin(), order.end(), [&](Index a, Index b)
+                                 { return mom[a] > mom[b]; });
+                Real net = 0.0;
+                Real gross = 0.0;
+                for (Index j = 0; j < market.assets; ++j)
+                {
+                    const Real w = r.weights[order[j]];
+                    net += w;
+                    gross += std::abs(w);
+                    // Four long, four short, nothing between.
+                    if (j < 4)
+                    {
+                        ASSERT_GE(w, 0.0) << weights;
+                    }
+                    else if (j >= 16)
+                    {
+                        ASSERT_LE(w, 0.0) << weights;
+                    }
+                    else
+                    {
+                        ASSERT_EQ(w, 0.0) << weights;
+                    }
+                    if (std::string(weights) == "equal")
+                    {
+                        ASSERT_EQ(std::abs(w), j < 4 || j >= 16 ? 0.25 : 0.0);
+                    }
+                    else if (j > 0 && j < 4)
+                    {
+                        // The more extreme, the heavier.
+                        ASSERT_LE(w, r.weights[order[j - 1]]) << weights;
+                    }
+                }
+                EXPECT_NEAR(net, 0.0, 1e-15) << weights;
+                EXPECT_NEAR(gross, 2.0, 1e-15) << weights;
+            }
+        }
+    }
+
+    // Acceptance criterion of B13: a neutral portfolio has no exposure left,
+    // to solver precision, on every rebalancing, keeps its legs and its
+    // gross exposure, and stays within the largest weight.
+    TEST(ScriptInterpreter, TheNeutralitiesHoldOnEveryRebalancing)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(400, 24, 41);
+        const Tables tables = makeTables(market, 42);
+        const ShortRun run = runShort(market, tables,
+                                      "strategy \"t\"\nuniverse all\nschedule rebalance monthly\nsignal mom = momentum(3m, 5d)\n"
+                                      "signal b = beta(factor(\"mkt_rf\"), 63d)\n"
+                                      "portfolio rank_weights(mom, window=21d)\n"
+                                      "overlay neutral(beta, by=b), neutral(dollar), neutral(sector, by=sector), max_weight(20%)\n");
+        ASSERT_GT(run.history.size(), 5u);
+        const MarketData data = market.data();
+        const EventIndex events(data);
+        // The rank weights alone are not neutral: the overlay did the work.
+        Real before = 0.0;
+        for (const AllocationRecord &r : run.history)
+        {
+            const MarketView view(data, events, dayOf(market, r.date));
+            const std::vector<Real> beta = evaluate(run.program, "b", view, tables.data(), 252.0);
+            const std::vector<Real> mom = evaluate(run.program, "mom", view, tables.data(), 252.0);
+            const std::vector<Real> plain = rank_weights(mom);
+            Real plainExposure = 0.0;
+            for (Index i = 0; i < market.assets; ++i)
+            {
+                plainExposure += beta[i] * plain[i];
+            }
+            before = std::max(before, std::abs(plainExposure));
+            Real net = 0.0;
+            Real exposure = 0.0;
+            Real gross = 0.0;
+            std::vector<Real> sectors(3, 0.0);
+            for (Index i = 0; i < market.assets; ++i)
+            {
+                const Real w = r.weights[i];
+                net += w;
+                gross += std::abs(w);
+                exposure += w == 0.0 ? 0.0 : beta[i] * w;
+                sectors[i % 3] += w;
+                ASSERT_LE(std::abs(w), 0.2);
+                ASSERT_GE(w * plain[i], 0.0); // on its side of the signal
+            }
+            EXPECT_LE(std::abs(net), 1e-13);
+            EXPECT_LE(std::abs(exposure), 1e-13);
+            for (const Real sector : sectors)
+            {
+                EXPECT_LE(std::abs(sector), 1e-13);
+            }
+            EXPECT_NEAR(gross, 2.0, 1e-13);
+        }
+        EXPECT_GT(before, 0.05);
+    }
+
+    // A minimum-variance portfolio takes a beta of zero as a constraint, and
+    // max_gross scales a portfolio down to its limit.
+    TEST(ScriptInterpreter, BetaNeutralMinimumVarianceAndMaximumGross)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(400, 12, 51);
+        const Tables tables = makeTables(market, 52);
+        const ShortRun mv = runShort(market, tables,
+                                     "strategy \"t\"\nuniverse all\nschedule rebalance monthly\nsignal b = beta(factor(\"mkt_rf\"), 63d)\n"
+                                     "portfolio minimum_variance(window=63d, min_weight=-50%, max_weight=50%)\noverlay neutral(beta, by=b)\n");
+        ASSERT_GT(mv.history.size(), 5u);
+        const MarketData data = market.data();
+        const EventIndex events(data);
+        for (const AllocationRecord &r : mv.history)
+        {
+            const MarketView view(data, events, dayOf(market, r.date));
+            const std::vector<Real> beta = evaluate(mv.program, "b", view, tables.data(), 252.0);
+            Real net = 0.0;
+            Real exposure = 0.0;
+            for (Index i = 0; i < market.assets; ++i)
+            {
+                net += r.weights[i];
+                exposure += r.weights[i] == 0.0 ? 0.0 : beta[i] * r.weights[i];
+            }
+            EXPECT_NEAR(net, 1.0, 1e-13);
+            EXPECT_LE(std::abs(exposure), 1e-13);
+        }
+        const ShortRun capped = runShort(market, tables,
+                                         "strategy \"t\"\nuniverse all\nschedule rebalance monthly\nsignal mom = momentum(3m, 5d)\n"
+                                         "portfolio proportional(mom, window=21d)\noverlay max_gross(120%)\n");
+        ASSERT_GT(capped.history.size(), 5u);
+        for (const AllocationRecord &r : capped.history)
+        {
+            Real gross = 0.0;
+            bool longLeg = false;
+            bool shortLeg = false;
+            for (const Real w : r.weights)
+            {
+                gross += std::abs(w);
+                longLeg = longLeg || w > 0.0;
+                shortLeg = shortLeg || w < 0.0;
+            }
+            EXPECT_NEAR(gross, longLeg && shortLeg ? 1.2 : 1.0, 1e-14);
+        }
+    }
+
     TEST(ScriptInterpreter, TheDecisionAtADateIgnoresTheDaysAfterIt)
     {
-        const testing::SyntheticMarket market = testing::makeMarket(300, 8, 21);
-        const Tables tables = makeTables(market, 22);
-        const std::string text = "strategy \"t\"\nuniverse half\nschedule rebalance weekly\nsignal v = volatility(21d)\n"
-                                 "signal liquid = min_price(50) and membership(\"half\")\n"
-                                 "score s = -zscore(v, within=sector)\n"
-                                 "portfolio long_short(s, long=top 50%, where=liquid, window=30d)\n";
-        const Program program = compiled(text);
-        const Index day = 230;
-        const auto decide = [&](const testing::SyntheticMarket &m, const Tables &t)
-        {
-            const ScriptData d = t.data();
-            const MarketData data = m.data();
-            ScriptPlan plan = script::plan(program, d, data.assets, data.dates, 252.0);
-            MarketData cut = data;
-            cut.dates = data.dates.first(day + 1);
-            cut.close = data.close.first_rows(day + 1);
-            cut.open = data.open.first_rows(day + 1);
-            cut.high = data.high.first_rows(day + 1);
-            cut.low = data.low.first_rows(day + 1);
-            cut.volume = data.volume.first_rows(day + 1);
-            cut.cash_rate = data.cash_rate.first(day + 1);
-            cut.universe = std::span<const std::uint8_t>(t.half).first((day + 1) * data.assets);
-            return decide_at(cut, plan.allocation, backtest(nullptr));
+        // A long leg on a mask, on 8 assets; and both legs made neutral
+        // (B13), whose betas read the factor, on 24.
+        const std::vector<std::string> texts = {
+            "strategy \"t\"\nuniverse half\nschedule rebalance weekly\nsignal v = volatility(21d)\n"
+            "signal liquid = min_price(50) and membership(\"half\")\n"
+            "score s = -zscore(v, within=sector)\n"
+            "portfolio long_short(s, long=top 50%, where=liquid, window=30d)\n",
+            "strategy \"t\"\nuniverse all\nschedule rebalance weekly\nsignal v = volatility(21d)\n"
+            "signal b = beta(factor(\"mkt_rf\"), 42d)\n"
+            "portfolio long_short(v, long=bottom 40%, short=top 40%, weights=rank, window=30d)\n"
+            "overlay neutral(beta, by=b), neutral(dollar), max_gross(150%)\n",
         };
-        const DecisionAt before = decide(market, tables);
-        testing::SyntheticMarket other = market;
-        Tables otherTables = tables;
-        scrambleAfter(other, otherTables, day, 99);
-        const DecisionAt after = decide(other, otherTables);
-        EXPECT_TRUE(identical(before.held, after.held));
-        EXPECT_EQ(before.rebalances, after.rebalances);
-        EXPECT_TRUE(identical(before.run.value, after.run.value));
+        for (const std::string &text : texts)
+        {
+            const testing::SyntheticMarket market = testing::makeMarket(300, text.find("neutral") == std::string::npos ? 8 : 24, 21);
+            const Tables tables = makeTables(market, 22);
+            const std::vector<Real> borrow(market.days, 0.01 / 252.0);
+            CheckOptions options;
+            options.allow_short = true;
+            const Program program = compiled(text, options);
+            const Index day = 230;
+            const auto decide = [&](const testing::SyntheticMarket &m, const Tables &t)
+            {
+                const ScriptData d = t.data();
+                const MarketData data = m.data();
+                ScriptPlan plan = script::plan(program, d, data.assets, data.dates, 252.0);
+                MarketData cut = data;
+                cut.dates = data.dates.first(day + 1);
+                cut.close = data.close.first_rows(day + 1);
+                cut.open = data.open.first_rows(day + 1);
+                cut.high = data.high.first_rows(day + 1);
+                cut.low = data.low.first_rows(day + 1);
+                cut.volume = data.volume.first_rows(day + 1);
+                cut.cash_rate = data.cash_rate.first(day + 1);
+                cut.borrow_rate = std::span<const Real>(borrow).first(day + 1);
+                if (plan.universe == "half")
+                {
+                    cut.universe = std::span<const std::uint8_t>(t.half).first((day + 1) * data.assets);
+                }
+                BacktestConfig config = backtest(nullptr);
+                config.allow_short = true;
+                return decide_at(cut, plan.allocation, config);
+            };
+            const DecisionAt before = decide(market, tables);
+            testing::SyntheticMarket other = market;
+            Tables otherTables = tables;
+            scrambleAfter(other, otherTables, day, 99);
+            const DecisionAt after = decide(other, otherTables);
+            EXPECT_TRUE(identical(before.held, after.held)) << text;
+            EXPECT_EQ(before.rebalances, after.rebalances);
+            EXPECT_TRUE(identical(before.run.value, after.run.value)) << text;
+            EXPECT_FALSE(before.run.value.empty());
+        }
     }
 
     TEST(ScriptInterpreter, ThePlanChecksTheDataItReads)

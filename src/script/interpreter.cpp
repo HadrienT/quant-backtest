@@ -1052,8 +1052,12 @@ namespace quantBacktest::script
         class ScriptSelection final : public AssetSelection
         {
           public:
-            ScriptSelection(Program program, Prepared data, Real periodsPerYear)
-                : program_(std::move(program)), data_(std::move(data)), ppy_(periodsPerYear) {}
+            // `legs`: select() keeps the long leg (long_short long only, in
+            // equal weights, which is the equal-weight portfolio of that leg);
+            // otherwise select() applies the mask only, and signal() gives the
+            // legs.
+            ScriptSelection(Program program, Prepared data, Real periodsPerYear, bool legs)
+                : program_(std::move(program)), data_(std::move(data)), ppy_(periodsPerYear), legs_(legs) {}
 
             bool ready(const MarketView &market) const override
             {
@@ -1067,7 +1071,69 @@ namespace quantBacktest::script
                         return false;
                     }
                 }
-                return true;
+                const Node *betas = this->betas();
+                return betas == nullptr || e.reach(*betas, t) >= 0;
+            }
+
+            void signal(const MarketView &market, std::span<const std::uint8_t> flags, SignalDay &day) const override
+            {
+                Evaluator e(program_, data_, market, ppy_);
+                const Index t = market.day();
+                const Index assets = flags.size();
+                std::vector<std::uint8_t> kept(flags.begin(), flags.end());
+                if (const Node *betas = this->betas())
+                {
+                    const Value beta = e.eval(*betas, t);
+                    day.beta = beta.values;
+                    for (Index i = 0; i < assets; ++i)
+                    {
+                        if (std::isnan(day.beta[i]))
+                        {
+                            kept[i] = 0;
+                        }
+                    }
+                }
+                const Node &portfolio = program_.portfolio;
+                const Node *scoreNode = find("score");
+                if (scoreNode == nullptr)
+                {
+                    return;
+                }
+                const Value score = e.eval(*scoreNode, t);
+                day.score.assign(assets, kNaN);
+                std::vector<Index> candidates;
+                for (Index i = 0; i < assets; ++i)
+                {
+                    if (kept[i] != 0 && !is_missing(score.values[i]))
+                    {
+                        day.score[i] = score.values[i];
+                        candidates.push_back(i);
+                    }
+                }
+                if (portfolio.text != "long_short")
+                {
+                    return;
+                }
+                day.side.assign(assets, 0);
+                const std::vector<Index> longLeg = leg(portfolio.argument("long"), candidates, score.values);
+                for (const Index i : longLeg)
+                {
+                    day.side[i] = 1;
+                }
+                const Node &shortNode = portfolio.argument("short");
+                if (shortNode.is_none())
+                {
+                    return;
+                }
+                for (const Index i : leg(shortNode, candidates, score.values))
+                {
+                    if (day.side[i] != 0)
+                    {
+                        throw Undefined("the legs overlap on " + format_date(market.date(t)) + ": " + std::to_string(candidates.size()) +
+                                        " assets have a score, too few for both legs");
+                    }
+                    day.side[i] = -1;
+                }
             }
 
             void select(const MarketView &market, std::span<std::uint8_t> flags) const override
@@ -1084,12 +1150,11 @@ namespace quantBacktest::script
                         flags[i] = flags[i] != 0 && keep.values[i] != 0.0 ? 1 : 0;
                     }
                 }
-                if (portfolio.text != "long_short")
+                if (!legs_)
                 {
                     return;
                 }
                 const Value score = e.eval(portfolio.argument("score"), t);
-                const Node &leg = portfolio.argument("long");
                 std::vector<Index> candidates;
                 for (Index i = 0; i < flags.size(); ++i)
                 {
@@ -1098,25 +1163,11 @@ namespace quantBacktest::script
                         candidates.push_back(i);
                     }
                 }
-                const bool top = leg.text == "top";
-                std::stable_sort(candidates.begin(), candidates.end(),
-                                 [&](Index a, Index b)
-                                 { return top ? score.values[a] > score.values[b] : score.values[a] < score.values[b]; });
-                const Node &size = leg.argument("size");
-                Index k = 0;
-                if (size.type == Type::Fraction)
-                {
-                    const auto rounded = static_cast<Index>(std::llround(size.number * static_cast<Real>(candidates.size())));
-                    k = candidates.empty() ? 0 : std::clamp<Index>(rounded, 1, candidates.size());
-                }
-                else
-                {
-                    k = std::min(static_cast<Index>(size.number), candidates.size());
-                }
+                const std::vector<Index> chosen = leg(portfolio.argument("long"), candidates, score.values);
                 std::fill(flags.begin(), flags.end(), std::uint8_t{0});
-                for (Index j = 0; j < k; ++j)
+                for (const Index i : chosen)
                 {
-                    flags[candidates[j]] = 1;
+                    flags[i] = 1;
                 }
             }
 
@@ -1127,12 +1178,54 @@ namespace quantBacktest::script
                 if (portfolio.text == "long_short")
                 {
                     const Node &size = portfolio.argument("long").argument("size");
-                    text += ": the " + std::string(portfolio.argument("long").text) + " " + words(size) + " by the score, ties broken by the order of the assets";
+                    text += ": long the " + std::string(portfolio.argument("long").text) + " " + words(size);
+                    const Node &shortNode = portfolio.argument("short");
+                    if (!shortNode.is_none())
+                    {
+                        text += ", short the " + std::string(shortNode.text) + " " + words(shortNode.argument("size"));
+                    }
+                    text += " by the score, ties broken by the order of the assets";
                 }
                 return text;
             }
 
           private:
+            // The assets of a leg: the first k candidates from its end of the
+            // score, ties in the order of the assets; a share of the
+            // candidates is rounded to the nearest count, at least one.
+            static std::vector<Index> leg(const Node &node, std::vector<Index> candidates, const std::vector<Real> &score)
+            {
+                const bool top = node.text == "top";
+                std::stable_sort(candidates.begin(), candidates.end(), [&](Index a, Index b)
+                                 { return top ? score[a] > score[b] : score[a] < score[b]; });
+                const Node &size = node.argument("size");
+                Index k = 0;
+                if (size.type == Type::Fraction)
+                {
+                    const auto rounded = static_cast<Index>(std::llround(size.number * static_cast<Real>(candidates.size())));
+                    k = candidates.empty() ? 0 : std::clamp<Index>(rounded, 1, candidates.size());
+                }
+                else
+                {
+                    k = std::min(static_cast<Index>(size.number), candidates.size());
+                }
+                candidates.resize(k);
+                return candidates;
+            }
+
+            // The betas of a beta neutrality, or null.
+            const Node *betas() const
+            {
+                for (const Node &o : program_.overlays)
+                {
+                    if (o.text == "neutral" && o.argument("to").text == "beta")
+                    {
+                        return &o.argument("by");
+                    }
+                }
+                return nullptr;
+            }
+
             const Node *find(const char *argument) const
             {
                 for (const auto &[name, value] : program_.portfolio.arguments)
@@ -1148,6 +1241,7 @@ namespace quantBacktest::script
             Program program_;
             Prepared data_;
             Real ppy_;
+            bool legs_ = false;
         };
 
         CapAction capAction(const Node &overlay)
@@ -1190,6 +1284,10 @@ namespace quantBacktest::script
             requireNames(d.expression, prepared, "", "");
         }
         requireNames(program.portfolio, prepared, "", "");
+        for (const Node &o : program.overlays)
+        {
+            requireNames(o, prepared, "", "");
+        }
 
         ScriptPlan out;
         out.universe = program.universe;
@@ -1206,6 +1304,24 @@ namespace quantBacktest::script
         else if (p.text == "risk_parity")
         {
             a.method = AllocationMethod::RiskParity;
+        }
+        else if (p.text == "rank_weights")
+        {
+            a.method = AllocationMethod::RankWeights;
+        }
+        else if (p.text == "proportional")
+        {
+            a.method = AllocationMethod::Proportional;
+        }
+        else if (p.text == "long_short" && (!p.argument("short").is_none() || p.argument("weights").text != "equal"))
+        {
+            // Long only in equal weights stays the equal-weight portfolio of
+            // the long leg, as in B11.
+            a.method = AllocationMethod::LongShort;
+            const std::string &weights = p.argument("weights").text;
+            a.leg_weighting = weights == "rank" ? LegWeighting::Rank : (weights == "proportional" ? LegWeighting::Proportional : LegWeighting::Equal);
+            a.short_leg = !p.argument("short").is_none();
+            a.long_at_top = p.argument("long").text == "top";
         }
         else
         {
@@ -1283,10 +1399,32 @@ namespace quantBacktest::script
                 policy.risk_contribution_cap = RiskContributionCap{o.argument("maximum").number, o.argument("band").number, capAction(o)};
                 policy.volatility = modelOf(o.argument("estimator"));
             }
+            else if (o.text == "neutral")
+            {
+                const std::string &to = o.argument("to").text;
+                if (to == "dollar")
+                {
+                    a.neutral.dollar = true;
+                }
+                else if (to == "beta")
+                {
+                    a.neutral.beta = true;
+                }
+                else
+                {
+                    const std::span<const std::int64_t> groups = prepared.groups.at(o.argument("by").text);
+                    a.neutral.sectors.assign(groups.begin(), groups.end());
+                }
+            }
+            else if (o.text == "max_gross")
+            {
+                a.max_gross = o.argument("maximum").number;
+            }
         }
-        if (p.text == "long_short" || !p.argument("where").is_none())
+        const bool legs = p.text == "long_short" && a.method == AllocationMethod::EqualWeight;
+        if (p.text == "long_short" || p.text == "rank_weights" || p.text == "proportional" || !p.argument("where").is_none() || a.neutral.beta)
         {
-            a.selection = std::make_shared<ScriptSelection>(program, std::move(prepared), periodsPerYear);
+            a.selection = std::make_shared<ScriptSelection>(program, std::move(prepared), periodsPerYear, legs);
         }
 
         const std::string &execute = schedule.argument("execute").text;

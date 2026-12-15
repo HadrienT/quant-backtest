@@ -59,6 +59,9 @@ namespace quantBacktest::script
         std::string sentence;
         std::string script;
         std::string fingerprint;
+        /// The script sells short: it is checked, and run, with short
+        /// selling allowed.
+        bool allow_short = false;
     };
 
     const std::vector<CorpusEntry> &corpus();

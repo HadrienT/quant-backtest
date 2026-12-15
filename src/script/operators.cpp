@@ -359,19 +359,24 @@ namespace quantBacktest::script
                     .with(params({where(), estimation(), covariance(), expanding()}))
                     .reference("Maillard, Roncalli and Teiletche (2010), Journal of Portfolio Management 36(4)"),
                 O("long_short", Context::Portfolio, "portfolio", Type::Portfolio,
-                  "a long leg and a short leg chosen on the score; in B11, the long leg only, in equal weights")
+                  "a long leg and, optionally, a short leg chosen on the score among the assets that can be held; each leg sums to 100%")
                     .with(params({P("score", Type::Cross, "the score the legs are chosen on"), P("long", Type::Selection, "the long leg, such as top 10%"),
                                   std::move(P("short", Type::Selection, "the short leg, such as bottom 10%, or none").choices({"none"}).otherwise("none")),
-                                  std::move(P("weights", 0, "how the assets of a leg are weighted").choices({"equal", "rank", "proportional"}).otherwise("equal")),
+                                  std::move(P("weights", 0,
+                                              "how the assets of a leg are weighted: equal; rank, by the distance of their rank from the mean rank; "
+                                              "proportional, by the distance of their score from the mean score")
+                                                .choices({"equal", "rank", "proportional"})
+                                                .otherwise("equal")),
                                   where(), estimation()}))
                     .reference("Jegadeesh and Titman (1993), Journal of Finance 48(1)"),
                 O("rank_weights", Context::Portfolio, "portfolio", Type::Portfolio, "weights proportional to the demeaned rank of the score, long and short")
                     .with(params({P("score", Type::Cross, "the score"), where(), estimation()}))
-                    .reference("Frazzini and Pedersen (2014), Journal of Financial Economics 111(1)")
-                    .later("B13", "#35"),
-                O("proportional", Context::Portfolio, "portfolio", Type::Portfolio, "weights proportional to the score")
+                    .reference("Frazzini and Pedersen (2014), Journal of Financial Economics 111(1), section 3.2")
+                    .delivered("B13"),
+                O("proportional", Context::Portfolio, "portfolio", Type::Portfolio,
+                  "the assets with a positive score long in proportion to it, those with a negative score short; each leg sums to 100%")
                     .with(params({P("score", Type::Cross, "the score"), where(), estimation()}))
-                    .later("B13", "#35"),
+                    .delivered("B13"),
 
                 // ---- Overlays ----
                 O("target_volatility", Context::Overlay, "overlay", Type::Overlay,
@@ -420,12 +425,18 @@ namespace quantBacktest::script
                     .reference("Maillard, Roncalli and Teiletche (2010), Journal of Portfolio Management 36(4), section 2"),
                 O("max_weight", Context::Overlay, "overlay", Type::Overlay, "the highest weight of an asset, held inside the construction")
                     .with(params({std::move(P("maximum", Type::Fraction, "the highest weight").above(0.0).atMost(2.0))})),
-                O("neutral", Context::Overlay, "overlay", Type::Overlay, "a portfolio with no net exposure to the market, to its beta, or to each sector")
-                    .with(params({P("to", 0, "what the portfolio is neutral to").choices({"dollar", "beta", "sector"})}))
-                    .later("B13", "#35"),
-                O("max_gross", Context::Overlay, "overlay", Type::Overlay, "the largest sum of absolute weights")
+                O("neutral", Context::Overlay, "overlay", Type::Overlay,
+                  "no net weight (dollar), no beta, or no net weight in each sector: a signal portfolio becomes the nearest one with the same legs "
+                  "and gross exposure, a minimum-variance portfolio takes a beta of zero as a constraint")
+                    .with(params({P("to", 0, "what the portfolio is neutral to").choices({"dollar", "beta", "sector"}),
+                                  std::move(P("by", Type::Group | Type::Cross, "the betas, such as beta(factor(\"market\"), 252d), or the table of 'groups' of the sectors; none for dollar")
+                                                .otherwise("none")
+                                                .choices({"none"}))}))
+                    .reference("Frazzini and Pedersen (2014), Journal of Financial Economics 111(1), section 3.2")
+                    .delivered("B13"),
+                O("max_gross", Context::Overlay, "overlay", Type::Overlay, "the largest sum of absolute weights: a portfolio above it is scaled down to it")
                     .with(params({std::move(P("maximum", Type::Fraction, "the largest gross exposure").above(0.0))}))
-                    .later("B13", "#35"),
+                    .delivered("B13"),
                 O("buy_hold_band", Context::Overlay, "overlay", Type::Overlay,
                   "buys an asset when it enters the buy band and sells it only when it leaves the hold band, which cuts turnover")
                     .with(params({std::move(P("buy", Type::Fraction, "the share of the ranking an asset must enter to be bought").above(0.0).atMost(1.0)),
