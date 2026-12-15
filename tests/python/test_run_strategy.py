@@ -1,0 +1,183 @@
+import numpy as np
+import pytest
+
+import quantbacktest as qb
+
+
+def market(days=320, assets=8, seed=0):
+    rng = np.random.default_rng(seed)
+    dates = np.arange("2020-01-01", "2023-01-01", dtype="datetime64[D]")
+    dates = dates[np.is_busday(dates)][:days]
+    volatility = rng.uniform(0.01, 0.03, assets)
+    returns = rng.normal(0.0004, volatility, (days, assets))
+    close = 100.0 * np.cumprod(1.0 + returns, axis=0)
+    open_ = close * (1.0 + rng.normal(0.0, 0.002, (days, assets)))
+    volume = rng.uniform(1e5, 1e6, (days, assets))
+    gap = np.diff(dates).astype("int64")
+    cash = np.concatenate([[0.0], 0.03 * gap / 360.0])
+    return dates, close, open_, volume, cash
+
+
+MINIMUM_VARIANCE = """strategy "Minimum variance"
+universe all
+schedule rebalance every(20d), execute next_close
+portfolio minimum_variance(window=60d, max_weight=30%)
+costs proportional(5bp)
+"""
+
+
+def test_a_script_runs_the_built_in_method_bit_for_bit():
+    dates, close, open_, _, cash = market()
+    scripted = qb.run_strategy(
+        MINIMUM_VARIANCE, dates, close, initial_capital=1e6, cash_rate=cash
+    )
+    built_in = qb.run_allocation(
+        dates,
+        close,
+        method="minimum_variance",
+        lookback=60,
+        rebalance=20,
+        initial_capital=1e6,
+        proportional_cost=0.0005,
+        max_weight=0.3,
+        cash_rate=cash,
+    )
+    for name in ("strategy", "equal_weight", "buy_and_hold", "gross"):
+        assert np.array_equal(scripted[name]["value"], built_in[name]["value"])
+    assert np.array_equal(
+        scripted["allocations"]["weights"], built_in["allocations"]["weights"]
+    )
+    assert (
+        scripted["fingerprint"] == qb.validate_strategy(MINIMUM_VARIANCE)["fingerprint"]
+    )
+    assert scripted["first_decision"] == built_in["allocations"]["dates"][0]
+    assert "minimum-variance portfolio" in scripted["read_back"]
+
+
+MOMENTUM = """strategy "Momentum"
+universe big
+schedule rebalance monthly, execute next_open
+signal mom = momentum(3m, 5d)
+portfolio long_short(mom, long=top 50%, window=21d)
+costs proportional(5bp), impact(sqrt, coefficient=0.1)
+"""
+
+
+def momentum_run(**overrides):
+    dates, close, open_, volume, cash = market()
+    big = np.ones(close.shape, dtype=bool)
+    big[:, 0] = False
+    kwargs = dict(
+        initial_capital=1e6,
+        open=open_,
+        volume=volume,
+        cash_rate=cash,
+        universes={"big": big},
+    )
+    kwargs.update(overrides)
+    return (dates, close, kwargs), qb.run_strategy(MOMENTUM, dates, close, **kwargs)
+
+
+def test_the_selection_holds_the_top_half_of_the_universe():
+    _, result = momentum_run()
+    weights = result["allocations"]["weights"]
+    assert (weights[:, 0] == 0).all()  # outside the universe
+    assert (result["allocations"]["eligible"] == 4).all()  # half of seven, rounded
+    assert np.allclose(np.sort(weights, axis=1)[:, -4:], 0.25)
+    # The script's costs and execution reached the engine.
+    assert "open" in result["conventions"]["execution"]
+    assert result["cost_summary"]["participation"] is not None
+    assert result["warm_up"]["months"] == 3
+
+
+def test_the_decision_at_a_date_is_the_backtest_on_that_day():
+    (dates, close, kwargs), result = momentum_run()
+    record = result["allocations"]
+    k = len(record["dates"]) // 2
+    as_of = record["dates"][k]
+    decision = qb.decide_strategy(MOMENTUM, dates, close, as_of=as_of, **kwargs)
+    assert decision["rebalances"]
+    assert np.array_equal(decision["weights"], record["weights"][k])
+    assert decision["fingerprint"] == result["fingerprint"]
+    # The rows after as_of do not reach the engine.
+    scrambled = close.copy()
+    day = int(np.searchsorted(dates, as_of))
+    scrambled[day + 1 :] *= 1.5
+    kwargs["universes"]["big"][day + 1 :, 1] = False
+    again = qb.decide_strategy(MOMENTUM, dates, scrambled, as_of=as_of, **kwargs)
+    assert np.array_equal(again["weights"], decision["weights"])
+
+
+def test_an_invalid_script_or_missing_data_is_a_located_error():
+    dates, close, *_ = market()
+    with pytest.raises(qb.Error, match="line 4, column 11: unknown portfolio"):
+        qb.run_strategy(
+            MINIMUM_VARIANCE.replace("minimum_variance", "minimal_variance"),
+            dates,
+            close,
+            initial_capital=1e6,
+        )
+    with pytest.raises(
+        qb.Error, match='line 2, column 10: the data hold no universe "big"'
+    ):
+        qb.run_strategy(MOMENTUM, dates, close, initial_capital=1e6)
+    with pytest.raises(qb.Error, match="needs 600 trading days"):
+        qb.run_strategy(
+            MINIMUM_VARIANCE.replace("window=60d", "window=600d"),
+            dates,
+            close,
+            initial_capital=1e6,
+        )
+
+
+VALUE = """strategy "Value within sectors, low beta"
+universe all
+schedule rebalance monthly
+signal bm = fundamental("book_equity") / price()
+signal b = beta(to=factor("mkt_rf"), window=60d)
+score s = rank(bm) within sector - rank(b)
+portfolio long_short(s, long=top 3, window=21d)
+"""
+
+
+def test_fundamentals_factors_and_groups_are_read_point_in_time():
+    dates, close, *_ = market()
+    assets = close.shape[1]
+    rng = np.random.default_rng(1)
+    filed = dates[::63]
+    which = np.repeat(np.arange(assets), len(filed))
+    when = np.tile(filed, assets)
+    book = rng.uniform(50.0, 150.0, len(which))
+    tables = dict(
+        factors={"mkt_rf": rng.normal(0.0, 0.01, len(dates))},
+        groups={"sector": np.arange(assets) % 3},
+        fundamentals={"book_equity": (which, when, book)},
+    )
+    result = qb.run_strategy(VALUE, dates, close, initial_capital=1e6, **tables)
+    assert (result["allocations"]["eligible"] == 3).all()
+    as_of = result["allocations"]["dates"][-2]
+    decision = qb.decide_strategy(
+        VALUE, dates, close, as_of=as_of, initial_capital=1e6, **tables
+    )
+    # Filings after as_of, and factor returns after it, change nothing.
+    later = when > as_of
+    tables["fundamentals"] = {
+        "book_equity": (which, when, np.where(later, book * 10.0, book))
+    }
+    day = int(np.searchsorted(dates, as_of))
+    tables["factors"]["mkt_rf"][day + 1 :] = 0.5
+    again = qb.decide_strategy(
+        VALUE, dates, close, as_of=as_of, initial_capital=1e6, **tables
+    )
+    assert np.array_equal(again["weights"], decision["weights"])
+    with pytest.raises(
+        qb.Error, match='line 4, column 25: the data hold no fundamentals "book_equity"'
+    ):
+        qb.run_strategy(
+            VALUE,
+            dates,
+            close,
+            initial_capital=1e6,
+            factors=tables["factors"],
+            groups=tables["groups"],
+        )

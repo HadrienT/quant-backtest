@@ -8,7 +8,10 @@
 #include "quantBacktest/engine/backtest.hpp"
 #include "quantBacktest/engine/strategy.hpp"
 
+#include <cstdint>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -27,6 +30,28 @@ namespace quantBacktest
     {
         Sample,
         LedoitWolf,
+    };
+
+    /// Which of the assets that can be held a strategy may hold on a day: the
+    /// masks and scores of a strategy script (B11). It reads the market
+    /// through the view of the decision day only, and holds no state: one
+    /// selection can be shared by runs on several threads.
+    class AssetSelection
+    {
+      public:
+        virtual ~AssetSelection() = default;
+
+        /// False while the selection would read before the first day of the
+        /// data (its warm-up): the strategy does not decide that day.
+        virtual bool ready(const MarketView &market) const = 0;
+
+        /// `flags` arrive set for the assets that can be held on the day (in
+        /// the universe, quoted over the estimation window); the selection
+        /// clears those the strategy may not hold.
+        virtual void select(const MarketView &market, std::span<std::uint8_t> flags) const = 0;
+
+        /// What it selects, in English.
+        virtual std::string describe() const = 0;
     };
 
     struct AllocationConfig
@@ -53,6 +78,9 @@ namespace quantBacktest
         Real max_weight = 1.0;
         /// Used to annualise the in-sample Sharpe ratio that is recorded.
         Real periods_per_year = 252.0;
+        /// Absent: every asset that can be held. Present: the method is
+        /// applied to the assets it selects on each estimation.
+        std::shared_ptr<const AssetSelection> selection;
     };
 
     /// What was decided on one rebalancing day.
@@ -165,7 +193,8 @@ namespace quantBacktest
     /// 13; companion, section 6.3), on the same assets, the same dates and
     /// the same costs:
     ///
-    /// - the equal-weight portfolio, rebalanced on the same days;
+    /// - the equal-weight portfolio, rebalanced on the same days, over every
+    ///   asset that can be held (the selection of a script left out);
     /// - buy and hold of the strategy's first weights.
     ///
     /// - the strategy itself without costs, when it has costs.

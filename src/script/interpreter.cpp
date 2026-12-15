@@ -1,0 +1,1303 @@
+#include "quantBacktest/script/interpreter.hpp"
+
+#include "quantBacktest/core/error.hpp"
+#include "quantBacktest/script/strategy_script.hpp"
+
+#include <Eigen/Dense>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <memory>
+#include <numeric>
+#include <set>
+
+namespace quantBacktest::script
+{
+
+    namespace
+    {
+
+        constexpr Real kNaN = std::numeric_limits<Real>::quiet_NaN();
+        constexpr std::int64_t kBefore = -1;
+
+        std::string located(Position at, const std::string &message)
+        {
+            return format(Diagnostic{at, message});
+        }
+
+        // The fundamentals of one name, sorted by asset then filing date.
+        struct Filings
+        {
+            std::string name;
+            // Per asset: the filing dates and values, in order.
+            std::vector<std::vector<Date>> filed;
+            std::vector<std::vector<Real>> value;
+        };
+
+        // The tables of `ScriptData`, checked and indexed once.
+        struct Prepared
+        {
+            Index assets = 0;
+            std::map<std::string, Filings> fundamentals;
+            std::map<std::string, std::span<const Real>> factors;
+            std::map<std::string, std::span<const std::int64_t>> groups;
+            std::map<std::string, std::span<const std::uint8_t>> universes;
+        };
+
+        template <class Table>
+        std::string namesOf(const std::map<std::string, Table> &tables)
+        {
+            std::string out;
+            for (const auto &[name, table] : tables)
+            {
+                out += (out.empty() ? "" : ", ") + ("\"" + name + "\"");
+            }
+            return out.empty() ? "none" : out;
+        }
+
+        // `days` is the length of the data, which the tables must have; absent,
+        // their length is not checked (an evaluation on one view).
+        Prepared prepare(const ScriptData &data, Index assets, std::optional<Index> days)
+        {
+            Prepared p;
+            p.assets = assets;
+            for (const FundamentalTable &t : data.fundamentals)
+            {
+                if (t.asset.size() != t.filed.size() || t.asset.size() != t.value.size())
+                {
+                    throw Error("the fundamentals \"" + t.name + "\" need as many assets, filing dates and values");
+                }
+                if (p.fundamentals.count(t.name) != 0)
+                {
+                    throw Error("the fundamentals \"" + t.name + "\" are given twice");
+                }
+                Filings f;
+                f.name = t.name;
+                f.filed.resize(assets);
+                f.value.resize(assets);
+                std::vector<Index> order(t.asset.size());
+                std::iota(order.begin(), order.end(), Index{0});
+                std::stable_sort(order.begin(), order.end(), [&](Index a, Index b)
+                                 { return t.asset[a] != t.asset[b] ? t.asset[a] < t.asset[b] : t.filed[a] < t.filed[b]; });
+                for (const Index k : order)
+                {
+                    const Index i = t.asset[k];
+                    if (i >= assets)
+                    {
+                        throw Error("the fundamentals \"" + t.name + "\" name asset " + std::to_string(i) + ", and the market holds " + std::to_string(assets));
+                    }
+                    if (!f.filed[i].empty() && f.filed[i].back() == t.filed[k])
+                    {
+                        // Two values filed the same day: which one was known
+                        // is not said, and none is chosen for the caller.
+                        throw Error("the fundamentals \"" + t.name + "\" hold two values for asset " + std::to_string(i) + " filed on " + format_date(t.filed[k]));
+                    }
+                    f.filed[i].push_back(t.filed[k]);
+                    f.value[i].push_back(t.value[k]);
+                }
+                p.fundamentals.emplace(t.name, std::move(f));
+            }
+            for (const FactorSeries &f : data.factors)
+            {
+                if (days && f.values.size() != *days)
+                {
+                    throw Error("the factor \"" + f.name + "\" holds " + std::to_string(f.values.size()) + " values for " + std::to_string(*days) + " dates");
+                }
+                if (!p.factors.emplace(f.name, f.values).second)
+                {
+                    throw Error("the factor \"" + f.name + "\" is given twice");
+                }
+            }
+            for (const GroupTable &g : data.groups)
+            {
+                if (g.group.size() != assets)
+                {
+                    throw Error("the groups \"" + g.name + "\" hold " + std::to_string(g.group.size()) + " values for " + std::to_string(assets) + " assets");
+                }
+                if (g.name == "universe" || !p.groups.emplace(g.name, g.group).second)
+                {
+                    throw Error("the groups \"" + g.name + "\" are given twice, or take the name universe");
+                }
+            }
+            for (const UniverseTable &u : data.universes)
+            {
+                if (days && u.members.size() != *days * assets)
+                {
+                    throw Error("the universe \"" + u.name + "\" must hold one flag per date and asset");
+                }
+                if (u.name == "all" || !p.universes.emplace(u.name, u.members).second)
+                {
+                    throw Error("the universe \"" + u.name + "\" is given twice, or takes the name all");
+                }
+            }
+            return p;
+        }
+
+        // Every name a program reads in the data, with where it is read.
+        void requireNames(const Node &node, const Prepared &data, const std::string &op, const std::string &parameter)
+        {
+            if (node.kind == Node::Kind::String && op == "fundamental" && data.fundamentals.count(node.text) == 0)
+            {
+                throw Error(located(node.at, "the data hold no fundamentals \"" + node.text + "\" (given: " + namesOf(data.fundamentals) + ")"));
+            }
+            if (node.kind == Node::Kind::String && (op == "factor" || op == "residual_volatility") && data.factors.count(node.text) == 0)
+            {
+                throw Error(located(node.at, "the data hold no factor \"" + node.text + "\" (given: " + namesOf(data.factors) + ")"));
+            }
+            if (node.kind == Node::Kind::String && op == "membership" && data.universes.count(node.text) == 0)
+            {
+                throw Error(located(node.at, "the data hold no universe \"" + node.text + "\" (given: " + namesOf(data.universes) + ")"));
+            }
+            if (node.kind == Node::Kind::Group && node.text != "universe" && data.groups.count(node.text) == 0)
+            {
+                throw Error(located(node.at, "the data hold no groups \"" + node.text + "\" (given: " + namesOf(data.groups) + ")"));
+            }
+            (void)parameter;
+            for (const auto &[name, value] : node.arguments)
+            {
+                requireNames(value, data, node.kind == Node::Kind::Call ? node.text : op, name);
+            }
+            for (const Node &item : node.items)
+            {
+                requireNames(item, data, op, parameter);
+            }
+        }
+
+        // A value of the evaluator: a number for a series, one per asset for
+        // a cross-section or a mask (1 or 0).
+        struct Value
+        {
+            bool scalar = false;
+            Real number = kNaN;
+            std::vector<Real> values;
+        };
+
+        // Evaluates the tree on the view of one day; built for one call, so
+        // that the selection holds no state between days.
+        class Evaluator
+        {
+          public:
+            Evaluator(const Program &program, const Prepared &data, const MarketView &market, Real periodsPerYear)
+                : program_(program), data_(data), market_(market), ppy_(periodsPerYear), assets_(market.assets()) {}
+
+            const Node &declared(std::string_view name) const
+            {
+                for (const std::vector<Declared> *table : {&program_.signals, &program_.scores})
+                {
+                    for (const Declared &d : *table)
+                    {
+                        if (d.name == name)
+                        {
+                            return d.expression;
+                        }
+                    }
+                }
+                throw Error("the script declares no signal or score '" + std::string(name) + "'");
+            }
+
+            Value eval(const Node &node, Index s)
+            {
+                if (node.kind == Node::Kind::Reference)
+                {
+                    const auto key = std::make_pair(node.text, s);
+                    const auto found = memo_.find(key);
+                    if (found != memo_.end())
+                    {
+                        return found->second;
+                    }
+                    Value v = eval(declared(node.text), s);
+                    memo_.emplace(key, v);
+                    return v;
+                }
+                switch (node.kind)
+                {
+                    case Node::Kind::Number:
+                        return scalar(node.number);
+                    case Node::Kind::Operator:
+                        return operation(node, s);
+                    case Node::Kind::Call:
+                        return call(node, s);
+                    default:
+                        throw Error(located(node.at, "internal: this value cannot be evaluated"));
+                }
+            }
+
+            // ---- The earliest day a node reads ----
+
+            std::int64_t reach(const Node &node, std::int64_t s)
+            {
+                if (s < 0)
+                {
+                    return kBefore;
+                }
+                const Index day = static_cast<Index>(s);
+                if (node.kind == Node::Kind::Reference)
+                {
+                    return reach(declared(node.text), s);
+                }
+                std::int64_t earliest = s;
+                const auto child = [&](const Node &n, std::int64_t at)
+                { earliest = std::min(earliest, reach(n, at)); };
+                if (node.kind == Node::Kind::Operator || node.kind == Node::Kind::List)
+                {
+                    for (const Node &item : node.items)
+                    {
+                        child(item, s);
+                    }
+                    return earliest;
+                }
+                if (node.kind != Node::Kind::Call)
+                {
+                    return earliest;
+                }
+                const std::string &op = node.text;
+                if (op == "total_return")
+                {
+                    return s - 1;
+                }
+                if (op == "return")
+                {
+                    return back(day, node.argument("window"));
+                }
+                if (op == "momentum")
+                {
+                    return back(day, node.argument("lookback"));
+                }
+                if (op == "volatility" || op == "ewma_volatility" || op == "residual_volatility")
+                {
+                    return s - static_cast<std::int64_t>(node.argument("window").number);
+                }
+                if (op == "beta")
+                {
+                    const std::int64_t w = static_cast<std::int64_t>(node.argument("window").number);
+                    return std::min(s - w, reach(node.argument("to"), s - w + 1));
+                }
+                if (op == "moving_average")
+                {
+                    const std::int64_t first = windowStart(day, node.argument("window"));
+                    return first < 0 ? kBefore : reach(node.argument("x"), first);
+                }
+                if (op == "lag")
+                {
+                    const std::int64_t at = back(day, node.argument("by"));
+                    return at < 0 ? kBefore : reach(node.argument("x"), at);
+                }
+                if (op == "min_dollar_volume")
+                {
+                    return s - static_cast<std::int64_t>(node.argument("window").number) + 1;
+                }
+                for (const auto &[name, value] : node.arguments)
+                {
+                    child(value, s);
+                }
+                return earliest;
+            }
+
+          private:
+            static Value scalar(Real x)
+            {
+                Value v;
+                v.scalar = true;
+                v.number = x;
+                return v;
+            }
+
+            Value cross() const
+            {
+                Value v;
+                v.values.assign(assets_, kNaN);
+                return v;
+            }
+
+            Value mask() const
+            {
+                Value v;
+                v.values.assign(assets_, 0.0);
+                return v;
+            }
+
+            // The day `duration` before day s: trading days counted on the
+            // rows, months on the calendar (the last trading day on or before
+            // the same day of the month, months earlier). Negative when it is
+            // before the first day of the data.
+            std::int64_t back(Index s, const Node &duration) const
+            {
+                const auto n = static_cast<std::int64_t>(duration.number);
+                if (duration.type == Type::Days)
+                {
+                    return static_cast<std::int64_t>(s) - n;
+                }
+                using namespace std::chrono;
+                const year_month_day ymd{sys_days{days{market_.date(s)}}};
+                const year_month target = year_month{ymd.year(), ymd.month()} - months{n};
+                const year_month_day_last last{target.year(), month_day_last{target.month()}};
+                const day d = std::min(ymd.day(), last.day());
+                const Date limit = static_cast<Date>(sys_days{target.year() / target.month() / d}.time_since_epoch().count());
+                const std::span<const Date> dates = market_.dates().first(s + 1);
+                const auto it = std::upper_bound(dates.begin(), dates.end(), limit);
+                return it == dates.begin() ? kBefore : static_cast<std::int64_t>(it - dates.begin()) - 1;
+            }
+
+            // The first day of the window that ends on day s: `63d` holds 63
+            // days, `3m` the days after the day three months earlier.
+            std::int64_t windowStart(Index s, const Node &window) const
+            {
+                if (window.type == Type::Days)
+                {
+                    return static_cast<std::int64_t>(s) - static_cast<std::int64_t>(window.number) + 1;
+                }
+                const std::int64_t before = back(s, window);
+                return before < 0 ? kBefore : before + 1;
+            }
+
+            Real dailyReturn(Index k, Index i) const
+            {
+                if (k == 0)
+                {
+                    return kNaN;
+                }
+                const Real previous = market_.close(k - 1, i);
+                const Real now = market_.close(k, i);
+                if (is_missing(previous) || is_missing(now))
+                {
+                    return kNaN;
+                }
+                return market_.split_ratio(k, i) * (now + market_.dividend(k, i)) / previous - 1.0;
+            }
+
+            // The compounded total return from the close of day a to the close
+            // of day b, a <= b.
+            Real growth(Index a, Index b, Index i) const
+            {
+                Real g = 1.0;
+                for (Index k = a + 1; k <= b; ++k)
+                {
+                    g *= 1.0 + dailyReturn(k, i);
+                }
+                return g - 1.0;
+            }
+
+            // The daily total returns of the window that ends on day s.
+            bool window(Index s, Index length, Index i, std::vector<Real> &out) const
+            {
+                out.clear();
+                if (s < length)
+                {
+                    return false;
+                }
+                for (Index k = s - length + 1; k <= s; ++k)
+                {
+                    const Real r = dailyReturn(k, i);
+                    if (is_missing(r))
+                    {
+                        return false;
+                    }
+                    out.push_back(r);
+                }
+                return true;
+            }
+
+            std::vector<std::int64_t> groupsOf(const Node &group) const
+            {
+                if (group.text == "universe")
+                {
+                    return std::vector<std::int64_t>(assets_, 0);
+                }
+                const std::span<const std::int64_t> table = data_.groups.at(group.text);
+                return {table.begin(), table.end()};
+            }
+
+            // The assets of each group that take part in a cross-section on
+            // day s: in the universe, in a group, with a defined value.
+            std::map<std::int64_t, std::vector<Index>> members(const std::vector<Real> &x, const Node &group, Index s) const
+            {
+                const std::vector<std::int64_t> ids = groupsOf(group);
+                std::map<std::int64_t, std::vector<Index>> out;
+                for (Index i = 0; i < assets_; ++i)
+                {
+                    if (ids[i] >= 0 && !is_missing(x[i]) && market_.in_universe(s, i))
+                    {
+                        out[ids[i]].push_back(i);
+                    }
+                }
+                return out;
+            }
+
+            // The assets ordered by value, lowest first, ties by index.
+            static void ascending(std::vector<Index> &assets, const std::vector<Real> &x)
+            {
+                std::stable_sort(assets.begin(), assets.end(), [&](Index a, Index b)
+                                 { return x[a] < x[b]; });
+            }
+
+            static Index howMany(const Node &size, Index n)
+            {
+                if (size.type == Type::Fraction)
+                {
+                    const auto k = static_cast<Index>(std::llround(size.number * static_cast<Real>(n)));
+                    return n == 0 ? 0 : std::clamp<Index>(k, 1, n);
+                }
+                return std::min(static_cast<Index>(size.number), n);
+            }
+
+            Value select(const std::vector<Real> &x, const Node &size, bool top, const Node &group, Index s) const
+            {
+                Value out = mask();
+                for (auto &[id, assets] : members(x, group, s))
+                {
+                    ascending(assets, x);
+                    if (top)
+                    {
+                        std::stable_sort(assets.begin(), assets.end(), [&](Index a, Index b)
+                                         { return x[a] > x[b]; });
+                    }
+                    const Index k = howMany(size, assets.size());
+                    for (Index j = 0; j < k; ++j)
+                    {
+                        out.values[assets[j]] = 1.0;
+                    }
+                }
+                return out;
+            }
+
+            Value crossSection(const Node &n, Index s)
+            {
+                const std::string &op = n.text;
+                const std::vector<Real> x = eval(n.argument("x"), s).values;
+                Value out = cross();
+                if (op == "neutralize" && n.argument("by").kind != Node::Kind::Group)
+                {
+                    const std::vector<Real> by = eval(n.argument("by"), s).values;
+                    std::vector<Index> used;
+                    for (Index i = 0; i < assets_; ++i)
+                    {
+                        if (!is_missing(x[i]) && !is_missing(by[i]) && market_.in_universe(s, i))
+                        {
+                            used.push_back(i);
+                        }
+                    }
+                    if (used.size() < 3)
+                    {
+                        return out;
+                    }
+                    // Least squares of x on a constant and `by`, across the
+                    // assets; the residual is what is left.
+                    Real mx = 0.0, mb = 0.0;
+                    for (const Index i : used)
+                    {
+                        mx += x[i];
+                        mb += by[i];
+                    }
+                    mx /= static_cast<Real>(used.size());
+                    mb /= static_cast<Real>(used.size());
+                    Real sxy = 0.0, sxx = 0.0;
+                    for (const Index i : used)
+                    {
+                        sxy += (by[i] - mb) * (x[i] - mx);
+                        sxx += (by[i] - mb) * (by[i] - mb);
+                    }
+                    const Real slope = sxx > 0.0 ? sxy / sxx : 0.0;
+                    for (const Index i : used)
+                    {
+                        out.values[i] = x[i] - mx - slope * (by[i] - mb);
+                    }
+                    return out;
+                }
+                const Node &group = n.argument(op == "neutralize" ? "by" : "within");
+                for (auto &[id, assets] : members(x, group, s))
+                {
+                    const auto m = static_cast<Real>(assets.size());
+                    Real mean = 0.0;
+                    for (const Index i : assets)
+                    {
+                        mean += x[i] / m;
+                    }
+                    if (op == "demean" || op == "neutralize")
+                    {
+                        for (const Index i : assets)
+                        {
+                            out.values[i] = x[i] - mean;
+                        }
+                    }
+                    else if (op == "zscore")
+                    {
+                        Real squares = 0.0;
+                        for (const Index i : assets)
+                        {
+                            squares += (x[i] - mean) * (x[i] - mean);
+                        }
+                        const Real sd = assets.size() > 1 ? std::sqrt(squares / (m - 1.0)) : 0.0;
+                        for (const Index i : assets)
+                        {
+                            out.values[i] = sd > 0.0 ? (x[i] - mean) / sd : kNaN;
+                        }
+                    }
+                    else if (op == "rank")
+                    {
+                        ascending(assets, x);
+                        // Ties share their mean rank.
+                        for (Index a = 0; a < assets.size();)
+                        {
+                            Index b = a;
+                            while (b + 1 < assets.size() && x[assets[b + 1]] == x[assets[a]])
+                            {
+                                ++b;
+                            }
+                            const Real rank = 0.5 * static_cast<Real>(a + b);
+                            for (Index j = a; j <= b; ++j)
+                            {
+                                out.values[assets[j]] = assets.size() > 1 ? rank / (m - 1.0) : 0.5;
+                            }
+                            a = b + 1;
+                        }
+                    }
+                    else if (op == "winsorize")
+                    {
+                        // The p-quantile is the value of rank ceil(p n) among
+                        // the n sorted values (the inverse of the empirical
+                        // distribution): a value of the data, never an
+                        // interpolation.
+                        std::vector<Real> sorted;
+                        for (const Index i : assets)
+                        {
+                            sorted.push_back(x[i]);
+                        }
+                        std::sort(sorted.begin(), sorted.end());
+                        const Real p = n.argument("p").number;
+                        const auto lowRank = static_cast<Index>(std::max<Real>(1.0, std::ceil(p * m)));
+                        const Real low = sorted[std::min(lowRank, assets.size()) - 1];
+                        const Real high = sorted[assets.size() - std::min(lowRank, assets.size())];
+                        for (const Index i : assets)
+                        {
+                            out.values[i] = std::clamp(x[i], low, high);
+                        }
+                    }
+                }
+                return out;
+            }
+
+            Value call(const Node &n, Index s)
+            {
+                const std::string &op = n.text;
+                Value out = cross();
+                std::vector<Real> r;
+                if (op == "price" || op == "volume" || op == "dollar_volume")
+                {
+                    for (Index i = 0; i < assets_; ++i)
+                    {
+                        const Real close = market_.close(s, i);
+                        out.values[i] = op == "price" ? close : (op == "volume" ? market_.volume(s, i) : close * market_.volume(s, i));
+                    }
+                    return out;
+                }
+                if (op == "total_return")
+                {
+                    for (Index i = 0; i < assets_; ++i)
+                    {
+                        out.values[i] = dailyReturn(s, i);
+                    }
+                    return out;
+                }
+                if (op == "return" || op == "momentum")
+                {
+                    const std::int64_t from = back(s, n.argument(op == "return" ? "window" : "lookback"));
+                    const std::int64_t to = op == "return" ? static_cast<std::int64_t>(s) : back(s, n.argument("skip"));
+                    if (from < 0 || to < from)
+                    {
+                        return out;
+                    }
+                    for (Index i = 0; i < assets_; ++i)
+                    {
+                        out.values[i] = growth(static_cast<Index>(from), static_cast<Index>(to), i);
+                    }
+                    return out;
+                }
+                if (op == "volatility" || op == "ewma_volatility")
+                {
+                    const auto length = static_cast<Index>(n.argument("window").number);
+                    std::vector<Real> weights;
+                    if (op == "ewma_volatility")
+                    {
+                        // RiskMetrics: zero mean, weights decaying by
+                        // lambda = 2^(-1 / half-life) per day back, normalised
+                        // over the window.
+                        const Real lambda = std::pow(0.5, 1.0 / n.argument("halflife").number);
+                        Real total = 0.0;
+                        for (Index j = 0; j < length; ++j)
+                        {
+                            weights.push_back(std::pow(lambda, static_cast<Real>(length - 1 - j)));
+                            total += weights.back();
+                        }
+                        for (Real &x : weights)
+                        {
+                            x /= total;
+                        }
+                    }
+                    for (Index i = 0; i < assets_; ++i)
+                    {
+                        if (!window(s, length, i, r))
+                        {
+                            continue;
+                        }
+                        Real variance = 0.0;
+                        if (op == "volatility")
+                        {
+                            const Real mean = std::accumulate(r.begin(), r.end(), 0.0) / static_cast<Real>(length);
+                            for (const Real x : r)
+                            {
+                                variance += (x - mean) * (x - mean);
+                            }
+                            variance /= static_cast<Real>(length - 1);
+                        }
+                        else
+                        {
+                            for (Index j = 0; j < length; ++j)
+                            {
+                                variance += weights[j] * r[j] * r[j];
+                            }
+                        }
+                        out.values[i] = std::sqrt(variance * ppy_);
+                    }
+                    return out;
+                }
+                if (op == "beta" || op == "residual_volatility")
+                {
+                    return regression(n, s);
+                }
+                if (op == "moving_average")
+                {
+                    const std::int64_t first = windowStart(s, n.argument("window"));
+                    const Node &x = n.argument("x");
+                    if (first < 0)
+                    {
+                        return x.type == Type::Series ? scalar(kNaN) : out;
+                    }
+                    Value sum = eval(x, static_cast<Index>(first));
+                    const auto count = static_cast<Real>(s - static_cast<Index>(first) + 1);
+                    for (Index k = static_cast<Index>(first) + 1; k <= s; ++k)
+                    {
+                        const Value v = eval(x, k);
+                        sum.number += v.number;
+                        for (Index i = 0; i < sum.values.size(); ++i)
+                        {
+                            sum.values[i] += v.values[i];
+                        }
+                    }
+                    sum.number /= count;
+                    for (Real &v : sum.values)
+                    {
+                        v /= count;
+                    }
+                    return sum;
+                }
+                if (op == "lag")
+                {
+                    const std::int64_t at = back(s, n.argument("by"));
+                    const Node &x = n.argument("x");
+                    if (at < 0)
+                    {
+                        return x.type == Type::Series ? scalar(kNaN) : (x.type == Type::Mask ? mask() : out);
+                    }
+                    return eval(x, static_cast<Index>(at));
+                }
+                if (op == "rank" || op == "zscore" || op == "demean" || op == "winsorize" || op == "neutralize")
+                {
+                    return crossSection(n, s);
+                }
+                if (op == "top" || op == "bottom")
+                {
+                    return select(eval(n.argument("x"), s).values, n.argument("size"), op == "top", n.argument("within"), s);
+                }
+                if (op == "quantile")
+                {
+                    const std::vector<Real> x = eval(n.argument("x"), s).values;
+                    const auto k = static_cast<Index>(n.argument("k").number);
+                    const auto of = static_cast<Index>(n.argument("of").number);
+                    Value m = mask();
+                    for (auto &[id, assets] : members(x, n.argument("within"), s))
+                    {
+                        ascending(assets, x);
+                        for (Index j = 0; j < assets.size(); ++j)
+                        {
+                            if (j * of / assets.size() + 1 == k)
+                            {
+                                m.values[assets[j]] = 1.0;
+                            }
+                        }
+                    }
+                    return m;
+                }
+                if (op == "where")
+                {
+                    const std::vector<Real> x = eval(n.argument("x"), s).values;
+                    const std::vector<Real> keep = eval(n.argument("mask"), s).values;
+                    for (Index i = 0; i < assets_; ++i)
+                    {
+                        out.values[i] = keep[i] != 0.0 ? x[i] : kNaN;
+                    }
+                    return out;
+                }
+                if (op == "min_price")
+                {
+                    Value m = mask();
+                    for (Index i = 0; i < assets_; ++i)
+                    {
+                        m.values[i] = market_.close(s, i) >= n.argument("minimum").number ? 1.0 : 0.0;
+                    }
+                    return m;
+                }
+                if (op == "min_dollar_volume")
+                {
+                    Value m = mask();
+                    const auto length = static_cast<Index>(n.argument("window").number);
+                    if (s + 1 < length)
+                    {
+                        return m;
+                    }
+                    for (Index i = 0; i < assets_; ++i)
+                    {
+                        Real total = 0.0;
+                        for (Index k = s + 1 - length; k <= s; ++k)
+                        {
+                            total += market_.close(k, i) * market_.volume(k, i);
+                        }
+                        m.values[i] = total / static_cast<Real>(length) >= n.argument("minimum").number ? 1.0 : 0.0;
+                    }
+                    return m;
+                }
+                if (op == "fundamental")
+                {
+                    const Filings &f = data_.fundamentals.at(n.argument("name").text);
+                    const Date today = market_.date(s);
+                    for (Index i = 0; i < assets_; ++i)
+                    {
+                        const std::vector<Date> &filed = f.filed[i];
+                        // The latest filing on or before the day: one made
+                        // after it is not known yet.
+                        const auto it = std::upper_bound(filed.begin(), filed.end(), today);
+                        if (it != filed.begin())
+                        {
+                            out.values[i] = f.value[i][static_cast<Index>(it - filed.begin()) - 1];
+                        }
+                    }
+                    return out;
+                }
+                if (op == "factor")
+                {
+                    (void)market_.date(s); // through the view: never after the day
+                    return scalar(data_.factors.at(n.argument("name").text)[s]);
+                }
+                if (op == "membership")
+                {
+                    const std::span<const std::uint8_t> members = data_.universes.at(n.argument("name").text);
+                    Value m = mask();
+                    (void)market_.date(s); // through the view: never after the day
+                    for (Index i = 0; i < assets_; ++i)
+                    {
+                        m.values[i] = members[s * assets_ + i] != 0 ? 1.0 : 0.0;
+                    }
+                    return m;
+                }
+                throw Error(located(n.at, op + " cannot be evaluated"));
+            }
+
+            // Least squares of the daily excess total returns of each asset on
+            // the factors (beta: one series, its slope; residual volatility:
+            // the annualised standard deviation of the residuals).
+            Value regression(const Node &n, Index s)
+            {
+                Value out = cross();
+                const auto length = static_cast<Index>(n.argument("window").number);
+                if (s < length)
+                {
+                    return out;
+                }
+                std::vector<std::vector<Real>> factors;
+                if (n.text == "beta")
+                {
+                    factors.emplace_back();
+                    for (Index k = s - length + 1; k <= s; ++k)
+                    {
+                        factors.back().push_back(eval(n.argument("to"), k).number);
+                    }
+                }
+                else
+                {
+                    for (const Node &name : n.argument("factors").items)
+                    {
+                        factors.emplace_back();
+                        const std::span<const Real> series = data_.factors.at(name.text);
+                        for (Index k = s - length + 1; k <= s; ++k)
+                        {
+                            (void)market_.date(k); // through the view: never after the day
+                            factors.back().push_back(series[k]);
+                        }
+                    }
+                }
+                const Index f = factors.size();
+                for (const std::vector<Real> &series : factors)
+                {
+                    if (std::any_of(series.begin(), series.end(), [](Real x)
+                                    { return is_missing(x); }))
+                    {
+                        return out;
+                    }
+                }
+                Eigen::MatrixXd design(static_cast<Eigen::Index>(length), static_cast<Eigen::Index>(f + 1));
+                for (Index k = 0; k < length; ++k)
+                {
+                    design(static_cast<Eigen::Index>(k), 0) = 1.0;
+                    for (Index j = 0; j < f; ++j)
+                    {
+                        design(static_cast<Eigen::Index>(k), static_cast<Eigen::Index>(j + 1)) = factors[j][k];
+                    }
+                }
+                const Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(design);
+                if (qr.rank() < static_cast<Eigen::Index>(f + 1) || length <= f + 1)
+                {
+                    return out;
+                }
+                Eigen::VectorXd y(static_cast<Eigen::Index>(length));
+                for (Index i = 0; i < assets_; ++i)
+                {
+                    if (!window(s, length, i, r_))
+                    {
+                        continue;
+                    }
+                    for (Index k = 0; k < length; ++k)
+                    {
+                        y(static_cast<Eigen::Index>(k)) = r_[k] - market_.cash_rate(s - length + 1 + k);
+                    }
+                    const Eigen::VectorXd coefficients = qr.solve(y);
+                    if (n.text == "beta")
+                    {
+                        out.values[i] = coefficients(1);
+                        continue;
+                    }
+                    const Eigen::VectorXd residual = y - design * coefficients;
+                    out.values[i] = std::sqrt(residual.squaredNorm() / static_cast<Real>(length - f - 1) * ppy_);
+                }
+                return out;
+            }
+
+            Value operation(const Node &n, Index s)
+            {
+                const std::string &op = n.text;
+                std::vector<Value> operands;
+                for (const Node &item : n.items)
+                {
+                    operands.push_back(eval(item, s));
+                }
+                if (op == "not")
+                {
+                    Value v = operands[0];
+                    for (Real &x : v.values)
+                    {
+                        x = x != 0.0 ? 0.0 : 1.0;
+                    }
+                    return v;
+                }
+                if (op == "neg")
+                {
+                    Value v = operands[0];
+                    v.number = -v.number;
+                    for (Real &x : v.values)
+                    {
+                        x = -x;
+                    }
+                    return v;
+                }
+                const bool anyCross = std::any_of(operands.begin(), operands.end(), [](const Value &v)
+                                                  { return !v.scalar; });
+                const auto at = [&](const Value &v, Index i)
+                { return v.scalar ? v.number : v.values[i]; };
+                const auto combine = [&](Real a, Real b) -> Real
+                {
+                    if (op == "+")
+                    {
+                        return a + b;
+                    }
+                    if (op == "*")
+                    {
+                        return a * b;
+                    }
+                    if (op == "-")
+                    {
+                        return a - b;
+                    }
+                    if (op == "/")
+                    {
+                        return b != 0.0 ? a / b : kNaN;
+                    }
+                    if (op == "and")
+                    {
+                        return a != 0.0 && b != 0.0 ? 1.0 : 0.0;
+                    }
+                    if (op == "or")
+                    {
+                        return a != 0.0 || b != 0.0 ? 1.0 : 0.0;
+                    }
+                    // A comparison with an undefined value is false.
+                    if (is_missing(a) || is_missing(b))
+                    {
+                        return 0.0;
+                    }
+                    if (op == "<")
+                    {
+                        return a < b ? 1.0 : 0.0;
+                    }
+                    if (op == "<=")
+                    {
+                        return a <= b ? 1.0 : 0.0;
+                    }
+                    if (op == ">")
+                    {
+                        return a > b ? 1.0 : 0.0;
+                    }
+                    return a >= b ? 1.0 : 0.0;
+                };
+                if (!anyCross)
+                {
+                    Real x = operands[0].number;
+                    for (Index k = 1; k < operands.size(); ++k)
+                    {
+                        x = combine(x, operands[k].number);
+                    }
+                    return scalar(x);
+                }
+                Value out = cross();
+                for (Index i = 0; i < assets_; ++i)
+                {
+                    Real x = at(operands[0], i);
+                    for (Index k = 1; k < operands.size(); ++k)
+                    {
+                        x = combine(x, at(operands[k], i));
+                    }
+                    out.values[i] = x;
+                }
+                return out;
+            }
+
+            const Program &program_;
+            const Prepared &data_;
+            const MarketView &market_;
+            Real ppy_;
+            Index assets_;
+            std::map<std::pair<std::string, Index>, Value> memo_;
+            std::vector<Real> r_;
+        };
+
+        // The selection of a script: the mask `where` of its portfolio, and
+        // for long_short the leg chosen on the score among what remains.
+        class ScriptSelection final : public AssetSelection
+        {
+          public:
+            ScriptSelection(Program program, Prepared data, Real periodsPerYear)
+                : program_(std::move(program)), data_(std::move(data)), ppy_(periodsPerYear) {}
+
+            bool ready(const MarketView &market) const override
+            {
+                Evaluator e(program_, data_, market, ppy_);
+                const auto t = static_cast<std::int64_t>(market.day());
+                for (const char *argument : {"where", "score"})
+                {
+                    const Node *node = find(argument);
+                    if (node != nullptr && !node->is_none() && e.reach(*node, t) < 0)
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            void select(const MarketView &market, std::span<std::uint8_t> flags) const override
+            {
+                Evaluator e(program_, data_, market, ppy_);
+                const Index t = market.day();
+                const Node &portfolio = program_.portfolio;
+                const Node &where = portfolio.argument("where");
+                if (!where.is_none())
+                {
+                    const Value keep = e.eval(where, t);
+                    for (Index i = 0; i < flags.size(); ++i)
+                    {
+                        flags[i] = flags[i] != 0 && keep.values[i] != 0.0 ? 1 : 0;
+                    }
+                }
+                if (portfolio.text != "long_short")
+                {
+                    return;
+                }
+                const Value score = e.eval(portfolio.argument("score"), t);
+                const Node &leg = portfolio.argument("long");
+                std::vector<Index> candidates;
+                for (Index i = 0; i < flags.size(); ++i)
+                {
+                    if (flags[i] != 0 && !is_missing(score.values[i]))
+                    {
+                        candidates.push_back(i);
+                    }
+                }
+                const bool top = leg.text == "top";
+                std::stable_sort(candidates.begin(), candidates.end(),
+                                 [&](Index a, Index b)
+                                 { return top ? score.values[a] > score.values[b] : score.values[a] < score.values[b]; });
+                const Node &size = leg.argument("size");
+                Index k = 0;
+                if (size.type == Type::Fraction)
+                {
+                    const auto rounded = static_cast<Index>(std::llround(size.number * static_cast<Real>(candidates.size())));
+                    k = candidates.empty() ? 0 : std::clamp<Index>(rounded, 1, candidates.size());
+                }
+                else
+                {
+                    k = std::min(static_cast<Index>(size.number), candidates.size());
+                }
+                std::fill(flags.begin(), flags.end(), std::uint8_t{0});
+                for (Index j = 0; j < k; ++j)
+                {
+                    flags[candidates[j]] = 1;
+                }
+            }
+
+            std::string describe() const override
+            {
+                const Node &portfolio = program_.portfolio;
+                std::string text = "selected by the script (fingerprint " + fingerprint(program_).substr(0, 12) + ")";
+                if (portfolio.text == "long_short")
+                {
+                    const Node &size = portfolio.argument("long").argument("size");
+                    text += ": the " + std::string(portfolio.argument("long").text) + " " + words(size) + " by the score, ties broken by the order of the assets";
+                }
+                return text;
+            }
+
+          private:
+            const Node *find(const char *argument) const
+            {
+                for (const auto &[name, value] : program_.portfolio.arguments)
+                {
+                    if (name == argument)
+                    {
+                        return &value;
+                    }
+                }
+                return nullptr;
+            }
+
+            Program program_;
+            Prepared data_;
+            Real ppy_;
+        };
+
+        CapAction capAction(const Node &overlay)
+        {
+            return overlay.argument("action").text == "to_cash" ? CapAction::ToCash : CapAction::Redistribute;
+        }
+
+        VolatilityModel modelOf(const Node &estimator)
+        {
+            VolatilityModel model;
+            model.window = static_cast<Index>(estimator.argument("window").number);
+            if (estimator.text == "ewma")
+            {
+                model.estimator = VolatilityEstimator::Ewma;
+                model.decay = estimator.argument("decay").number;
+            }
+            return model;
+        }
+
+        Index whole(const Node &n)
+        {
+            return static_cast<Index>(n.number);
+        }
+
+    } // namespace
+
+    ScriptPlan plan(const Program &program, const ScriptData &data, Index assets, std::span<const Date> dates, Real periodsPerYear)
+    {
+        Prepared prepared = prepare(data, assets, dates.size());
+        if (program.universe != "all" && prepared.universes.count(program.universe) == 0)
+        {
+            throw Error(located(program.universe_at, "the data hold no universe \"" + program.universe + "\" (given: " + namesOf(prepared.universes) + ")"));
+        }
+        for (const Declared &d : program.signals)
+        {
+            requireNames(d.expression, prepared, "", "");
+        }
+        for (const Declared &d : program.scores)
+        {
+            requireNames(d.expression, prepared, "", "");
+        }
+        requireNames(program.portfolio, prepared, "", "");
+
+        ScriptPlan out;
+        out.universe = program.universe;
+        AllocationConfig &a = out.allocation;
+        const Node &p = program.portfolio;
+        if (p.text == "minimum_variance")
+        {
+            a.method = AllocationMethod::MinimumVariance;
+        }
+        else if (p.text == "maximum_sharpe")
+        {
+            a.method = AllocationMethod::MaximumSharpe;
+        }
+        else if (p.text == "risk_parity")
+        {
+            a.method = AllocationMethod::RiskParity;
+        }
+        else
+        {
+            a.method = AllocationMethod::EqualWeight;
+        }
+        a.lookback = whole(p.argument("window"));
+        if (p.text == "minimum_variance" || p.text == "maximum_sharpe" || p.text == "risk_parity")
+        {
+            a.covariance = p.argument("covariance").text == "sample" ? CovarianceEstimator::Sample : CovarianceEstimator::LedoitWolf;
+            a.expanding = p.argument("expanding").text == "true";
+        }
+        if (p.text == "minimum_variance" || p.text == "maximum_sharpe")
+        {
+            a.min_weight = p.argument("min_weight").number;
+            a.max_weight = p.argument("max_weight").number;
+        }
+        a.periods_per_year = periodsPerYear;
+
+        RebalancePolicy &policy = a.rebalancing;
+        policy = RebalancePolicy{};
+        const Node &schedule = program.schedule;
+        const Node &rebalance = schedule.argument("rebalance");
+        if (rebalance.kind == Node::Kind::Call)
+        {
+            policy.calendar.rule = CalendarRule::EveryNDays;
+            policy.calendar.every = whole(rebalance.argument("days"));
+            if (!rebalance.argument("anchor").is_none())
+            {
+                policy.calendar.anchor = *parse_date(rebalance.argument("anchor").text);
+            }
+        }
+        else
+        {
+            const std::string &rule = rebalance.text;
+            policy.calendar.rule = rule == "weekly"      ? CalendarRule::FirstDayOfWeek
+                                   : rule == "monthly"   ? CalendarRule::FirstDayOfMonth
+                                   : rule == "quarterly" ? CalendarRule::FirstDayOfQuarter
+                                                         : CalendarRule::None;
+        }
+        const Node &drift = schedule.argument("drift");
+        if (!drift.is_none())
+        {
+            DriftBand band;
+            band.absolute = drift.argument("absolute").is_none() ? kNaN : drift.argument("absolute").number;
+            band.relative = drift.argument("relative").is_none() ? kNaN : drift.argument("relative").number;
+            const std::string &action = drift.argument("action").text;
+            band.action = action == "to_band_edge" ? DriftAction::ToBandEdge : (action == "reestimate" ? DriftAction::Reestimate : DriftAction::ToTarget);
+            policy.drift = band;
+        }
+        policy.cooldown = whole(schedule.argument("cooldown"));
+        policy.min_trade = schedule.argument("min_trade").number;
+        for (const Node &o : program.overlays)
+        {
+            if (o.text == "max_weight")
+            {
+                a.max_weight = o.argument("maximum").number;
+            }
+            else if (o.text == "target_volatility")
+            {
+                policy.volatility_target = VolatilityTarget{o.argument("target").number, o.argument("band").number, o.argument("max_gross").number};
+                policy.volatility = modelOf(o.argument("estimator"));
+            }
+            else if (o.text == "volatility_cap")
+            {
+                policy.volatility_cap = VolatilityCap{o.argument("maximum").number, o.argument("band").number, capAction(o)};
+                policy.volatility = modelOf(o.argument("estimator"));
+            }
+            else if (o.text == "risk_contribution_cap")
+            {
+                policy.risk_contribution_cap = RiskContributionCap{o.argument("maximum").number, o.argument("band").number, capAction(o)};
+                policy.volatility = modelOf(o.argument("estimator"));
+            }
+        }
+        if (p.text == "long_short" || !p.argument("where").is_none())
+        {
+            a.selection = std::make_shared<ScriptSelection>(program, std::move(prepared), periodsPerYear);
+        }
+
+        const std::string &execute = schedule.argument("execute").text;
+        out.timing = execute == "next_open" ? ExecutionTiming::NextOpen : (execute == "same_close" ? ExecutionTiming::SameClose : ExecutionTiming::NextClose);
+        out.extra_lag_days = whole(schedule.argument("lag"));
+        for (const Node &c : program.costs)
+        {
+            if (c.text == "proportional")
+            {
+                out.proportional_cost = c.argument("rate").number;
+            }
+            else if (c.text == "spread")
+            {
+                out.spread = c.argument("estimator").text == "abdi_ranaldo" ? SpreadEstimator::AbdiRanaldo : SpreadEstimator::CorwinSchultz;
+                out.spread_window = whole(c.argument("window"));
+                out.spread_min_pairs = whole(c.argument("min_pairs"));
+            }
+            else if (c.text == "impact")
+            {
+                out.impact_coefficient = c.argument("coefficient").number;
+                out.impact_window = whole(c.argument("window"));
+            }
+        }
+
+        // The warm-up must end inside the data.
+        if (!dates.empty())
+        {
+            const Lookback warm = program.warm_up;
+            using namespace std::chrono;
+            const year_month_day last{sys_days{days{dates.back()}}};
+            const year_month target = year_month{last.year(), last.month()} - months{warm.months};
+            const year_month_day_last end{target.year(), month_day_last{target.month()}};
+            const Date limit = static_cast<Date>(sys_days{target.year() / target.month() / std::min(last.day(), end.day())}.time_since_epoch().count());
+            const auto it = std::upper_bound(dates.begin(), dates.end(), limit);
+            const std::int64_t available = it == dates.begin() ? -1 : static_cast<std::int64_t>(it - dates.begin()) - 1;
+            if (available < warm.days)
+            {
+                throw Error("the script needs " + describe(warm) + " of data before its first decision, and the data run from " + format_date(dates.front()) +
+                            " to " + format_date(dates.back()));
+            }
+        }
+        return out;
+    }
+
+    namespace
+    {
+
+        Prepared prepared(const ScriptData &data, const MarketView &market)
+        {
+            return prepare(data, market.assets(), std::nullopt);
+        }
+
+    } // namespace
+
+    std::vector<Real> evaluate(const Program &program, std::string_view name, const MarketView &market, const ScriptData &data, Real periodsPerYear)
+    {
+        const Prepared p = prepared(data, market);
+        Evaluator e(program, p, market, periodsPerYear);
+        return e.eval(e.declared(name), market.day()).values;
+    }
+
+    Real evaluate_series(const Program &program, std::string_view name, const MarketView &market, const ScriptData &data, Real periodsPerYear)
+    {
+        const Prepared p = prepared(data, market);
+        Evaluator e(program, p, market, periodsPerYear);
+        return e.eval(e.declared(name), market.day()).number;
+    }
+
+    std::int64_t reach(const Program &program, std::string_view name, const MarketView &market, const ScriptData &data)
+    {
+        const Prepared p = prepared(data, market);
+        Evaluator e(program, p, market, 252.0);
+        return e.reach(e.declared(name), static_cast<std::int64_t>(market.day()));
+    }
+
+} // namespace quantBacktest::script

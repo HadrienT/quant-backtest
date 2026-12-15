@@ -23,6 +23,7 @@ add_executable(quantBacktest_tests
   testScriptSyntax.cpp
   testScriptChecker.cpp
   testScriptCanonical.cpp
+  testScriptInterpreter.cpp
   testScriptFuzz.cpp
 )
 target_link_libraries(quantBacktest_tests
