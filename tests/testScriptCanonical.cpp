@@ -1,0 +1,213 @@
+#include <gtest/gtest.h>
+
+#include "quantBacktest/script/strategy_script.hpp"
+
+#include "support/script_fuzz.hpp"
+
+#include <string>
+#include <vector>
+
+namespace quantBacktest::script
+{
+
+    namespace
+    {
+
+        std::string fingerprintOf(const std::string &text)
+        {
+            const Validation v = validate(text);
+            EXPECT_TRUE(v.ok) << (v.errors.empty() ? "" : format(v.errors.front())) << "\n"
+                              << text;
+            return v.fingerprint;
+        }
+
+        const std::string kMomentum = "strategy \"Momentum\"\n"
+                                      "universe sp500\n"
+                                      "schedule rebalance monthly, execute next_close\n"
+                                      "signal mom = momentum(lookback=12m, skip=1m)\n"
+                                      "signal vol = volatility(63d)\n"
+                                      "score s = rank(mom) within universe\n"
+                                      "portfolio long_short(s, long=top 10%, where=vol < 40% and price() > 5)\n"
+                                      "overlay target_volatility(10%, estimator=realized(126d)), max_weight(5%)\n"
+                                      "costs proportional(5bp), impact(sqrt, coefficient=0.1)\n";
+
+        // Every value of the canonical tree, as the read-back must write it.
+        void collect(const Node &node, const std::string &op, const std::string &parameter, std::vector<std::string> &out)
+        {
+            switch (node.kind)
+            {
+                case Node::Kind::Number:
+                case Node::Kind::String:
+                case Node::Kind::Group:
+                case Node::Kind::Keyword:
+                    out.push_back(words(node, op, parameter));
+                    return;
+                case Node::Kind::Reference:
+                    out.push_back(node.text);
+                    return;
+                case Node::Kind::Call:
+                    for (const auto &[name, value] : node.arguments)
+                    {
+                        collect(value, node.text, name, out);
+                    }
+                    return;
+                case Node::Kind::Operator:
+                case Node::Kind::List:
+                    for (const Node &item : node.items)
+                    {
+                        collect(item, op, parameter, out);
+                    }
+                    return;
+            }
+        }
+
+    } // namespace
+
+    TEST(ScriptCanonical, TheCorpusValidatesWithItsPinnedFingerprints)
+    {
+        ASSERT_GE(corpus().size(), 10u);
+        for (const CorpusEntry &e : corpus())
+        {
+            EXPECT_FALSE(e.sentence.empty());
+            EXPECT_EQ(fingerprintOf(e.script), e.fingerprint) << e.script;
+        }
+    }
+
+    TEST(ScriptCanonical, IgnoresWhatDoesNotChangeTheMeaning)
+    {
+        const std::string reference = fingerprintOf(kMomentum);
+        const std::vector<std::string> same{
+            // Spacing, comments, line breaks inside parentheses and after
+            // commas, blank lines.
+            "# a comment\nstrategy \"Momentum\"\n\nuniverse   sp500  # point in time\n"
+            "schedule rebalance monthly,\n    execute next_close\n"
+            "signal mom = momentum(\n  lookback = 12m,\n  skip = 1m\n)\n"
+            "signal vol = volatility(63d)\n"
+            "score s = rank(mom) within universe\n"
+            "portfolio long_short(s, long=top 10%, where=vol < 40% and price() > 5)\n"
+            "overlay target_volatility(10%, estimator=realized(126d)), max_weight(5%)\n"
+            "costs proportional(5bp), impact(sqrt, coefficient=0.1)\n",
+            // The title, the order of named arguments, positional against
+            // named, `within` as an argument, the defaults written out, the
+            // order of the schedule items, of the overlays, of the costs, of
+            // the operands of `and`, of independent signals; a year for 12
+            // months, 0.05% for 5bp.
+            "strategy \"Another title\"\n"
+            "universe sp500\n"
+            "schedule execute next_close, rebalance monthly, lag 0d\n"
+            "signal vol = volatility(window=63d)\n"
+            "signal mom = momentum(skip=1m, lookback=1y)\n"
+            "score s = rank(x=mom, within=universe)\n"
+            "portfolio long_short(s, long=top 10%, short=none, weights=equal, where=price() > 5 and vol < 40%)\n"
+            "overlay max_weight(5%)\n"
+            "overlay target_volatility(estimator=realized(126d), target=10%, band=10%)\n"
+            "costs impact(sqrt, coefficient=0.1), proportional(0.05%)\n"
+            "on_undefined fail\n",
+        };
+        for (const std::string &text : same)
+        {
+            EXPECT_EQ(fingerprintOf(text), reference) << text;
+        }
+    }
+
+    TEST(ScriptCanonical, ChangesWithAnySemanticChange)
+    {
+        const std::string reference = fingerprintOf(kMomentum);
+        const std::vector<std::pair<std::string, std::string>> changes{
+            {"lookback=12m", "lookback=11m"},
+            {"top 10%", "top 20%"},
+            {"monthly", "weekly"},
+            {"proportional(5bp)", "proportional(6bp)"},
+            {"universe sp500", "universe sp400"},
+            {"vol < 40%", "vol < 45%"},
+            {"next_close", "next_open"},
+            {"coefficient=0.1", "coefficient=0.2"},
+            {"max_weight(5%)", "max_weight(6%)"},
+            {"rank(mom)", "zscore(mom)"},
+            {"within universe", "within sector"},
+            {"price() > 5", "5 > price()"},
+        };
+        for (const auto &[from, to] : changes)
+        {
+            std::string text = kMomentum;
+            text.replace(text.find(from), from.size(), to);
+            EXPECT_NE(fingerprintOf(text), reference) << from << " -> " << to;
+        }
+    }
+
+    TEST(ScriptCanonical, TheReadBackNamesEveryParameter)
+    {
+        std::vector<std::string> scripts = testing::seed_scripts();
+        scripts.push_back(kMomentum);
+        for (const CorpusEntry &e : corpus())
+        {
+            scripts.push_back(e.script);
+        }
+        for (const std::string &text : scripts)
+        {
+            const Validation v = validate(text);
+            ASSERT_TRUE(v.ok) << text;
+            const Program &p = *v.program;
+            std::vector<std::string> expected{p.universe == "all" ? "every asset of the data" : p.universe};
+            collect(p.schedule, "schedule", "", expected);
+            collect(p.portfolio, "", "", expected);
+            for (const Declared &d : p.signals)
+            {
+                expected.push_back("Signal " + d.name + ":");
+                collect(d.expression, "", "", expected);
+            }
+            for (const Declared &d : p.scores)
+            {
+                expected.push_back("Score " + d.name + ":");
+                collect(d.expression, "", "", expected);
+            }
+            for (const std::vector<Node> *list : {&p.overlays, &p.costs})
+            {
+                for (const Node &n : *list)
+                {
+                    collect(n, "", "", expected);
+                }
+            }
+            for (const std::string &piece : expected)
+            {
+                EXPECT_NE(v.read_back.find(piece), std::string::npos) << "'" << piece << "' is missing from the read-back of\n"
+                                                                      << text << "\n"
+                                                                      << v.read_back;
+            }
+        }
+    }
+
+    TEST(ScriptCanonical, WritesTheCanonicalForm)
+    {
+        const Validation v = validate("strategy \"t\"\nuniverse all\nschedule rebalance monthly\nsignal a = 2 * price()\nportfolio equal_weight(where=a > 10)\n");
+        ASSERT_TRUE(v.ok);
+        EXPECT_EQ(v.canonical,
+                  "{\"costs\":[],\"language\":1,\"on_undefined\":\"fail\",\"overlays\":[],"
+                  "\"portfolio\":{\"args\":{\"where\":{\"op\":\">\",\"operands\":[{\"ref\":\"a\"},{\"number\":10}]},\"window\":{\"days\":252}},\"call\":\"equal_weight\"},"
+                  "\"schedule\":{\"args\":{\"cooldown\":{\"days\":0},\"drift\":{\"keyword\":\"none\"},"
+                  "\"execute\":{\"keyword\":\"next_close\"},\"lag\":{\"days\":0},\"min_trade\":{\"fraction\":0},\"rebalance\":{\"keyword\":\"monthly\"}},"
+                  "\"call\":\"schedule\"},\"scores\":[],"
+                  "\"signals\":[{\"expression\":{\"op\":\"*\",\"operands\":[{\"args\":{},\"call\":\"price\"},{\"number\":2}]},\"name\":\"a\"}],"
+                  "\"title\":\"t\",\"universe\":\"all\"}");
+        EXPECT_EQ(v.fingerprint.size(), 64u);
+    }
+
+    TEST(ScriptCanonical, AnInvalidScriptHasNoCanonicalForm)
+    {
+        const Validation v = validate("strategy \"t\"\nuniverse all\nschedule rebalance monthly\nportfolio nothing()\n");
+        EXPECT_FALSE(v.ok);
+        EXPECT_FALSE(v.errors.empty());
+        EXPECT_TRUE(v.canonical.empty());
+        EXPECT_TRUE(v.fingerprint.empty());
+        EXPECT_TRUE(v.read_back.empty());
+    }
+
+    TEST(ScriptCanonical, TheGrammarNamesEveryDeclaration)
+    {
+        for (const char *word : {"strategy", "universe", "schedule", "signal", "score", "portfolio", "overlay", "costs", "on_undefined", "within", "top", "bottom"})
+        {
+            EXPECT_NE(grammar_ebnf().find(std::string("\"") + word + "\""), std::string::npos) << word;
+        }
+    }
+
+} // namespace quantBacktest::script

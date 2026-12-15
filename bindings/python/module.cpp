@@ -20,6 +20,8 @@
 #include "quantBacktest/report/strategy_report.hpp"
 #include "quantBacktest/risk_models/pla_test.hpp"
 #include "quantBacktest/risk_models/var_backtest.hpp"
+#include "quantBacktest/script/operators.hpp"
+#include "quantBacktest/script/strategy_script.hpp"
 #include "quantBacktest/validation/cpcv.hpp"
 #include "quantBacktest/validation/effective_trials.hpp"
 #include "quantBacktest/validation/multiple_testing.hpp"
@@ -2174,6 +2176,159 @@ namespace
         return out;
     }
 
+    // ---- The strategy language (B11) ----
+
+    namespace qs = quantBacktest::script;
+
+    py::list toErrors(const std::vector<qs::Diagnostic> &errors)
+    {
+        py::list out;
+        for (const qs::Diagnostic &d : errors)
+        {
+            py::dict e;
+            e["line"] = d.at.line;
+            e["column"] = d.at.column;
+            e["message"] = d.message;
+            out.append(e);
+        }
+        return out;
+    }
+
+    py::dict toWarmUp(const qs::Lookback &lookback)
+    {
+        py::dict out;
+        out["months"] = lookback.months;
+        out["days"] = lookback.days;
+        out["text"] = qs::describe(lookback);
+        return out;
+    }
+
+    py::dict validateStrategy(const std::string &script, bool allowShort, bool allowBorrowing)
+    {
+        qs::CheckOptions options;
+        options.allow_short = allowShort;
+        options.allow_borrowing = allowBorrowing;
+        const qs::Validation v = qs::validate(script, options);
+        py::dict out;
+        out["ok"] = v.ok;
+        out["errors"] = toErrors(v.errors);
+        out["canonical"] = v.ok ? py::object(py::str(v.canonical)) : py::object(py::none());
+        out["fingerprint"] = v.ok ? py::object(py::str(v.fingerprint)) : py::object(py::none());
+        out["warm_up"] = v.ok ? py::object(toWarmUp(v.program->warm_up)) : py::object(py::none());
+        out["read_back"] = v.ok ? py::object(py::str(v.read_back)) : py::object(py::none());
+        return out;
+    }
+
+    // The errors of an invalid script, as one message an Error carries.
+    [[noreturn]] void refuse(const std::vector<qs::Diagnostic> &errors)
+    {
+        std::string message = "the script is not valid:";
+        for (const qs::Diagnostic &d : errors)
+        {
+            message += "\n" + qs::format(d);
+        }
+        throw qb::Error(message);
+    }
+
+    std::string describeStrategy(const std::string &script)
+    {
+        const qs::Validation v = qs::validate(script, {});
+        if (!v.ok)
+        {
+            refuse(v.errors);
+        }
+        return v.read_back;
+    }
+
+    py::list typeList(qs::TypeSet types)
+    {
+        static const std::pair<qs::Type, const char *> names[] = {
+            {qs::Type::Number, "number"},
+            {qs::Type::Fraction, "fraction"},
+            {qs::Type::Days, "days"},
+            {qs::Type::Months, "months"},
+            {qs::Type::String, "string"},
+            {qs::Type::Keyword, "keyword"},
+            {qs::Type::Group, "group"},
+            {qs::Type::Series, "series"},
+            {qs::Type::Cross, "cross_section"},
+            {qs::Type::Mask, "mask"},
+            {qs::Type::Selection, "selection"},
+            {qs::Type::StringList, "string_list"},
+            {qs::Type::Estimator, "estimator"},
+            {qs::Type::Calendar, "calendar"},
+            {qs::Type::Drift, "drift"},
+            {qs::Type::Portfolio, "portfolio"},
+            {qs::Type::Overlay, "overlay"},
+            {qs::Type::Cost, "cost"},
+            {qs::Type::Schedule, "schedule"},
+        };
+        py::list out;
+        for (const auto &[type, name] : names)
+        {
+            if (qs::accepts(types, type))
+            {
+                out.append(name);
+            }
+        }
+        return out;
+    }
+
+    py::dict strategyGrammar()
+    {
+        py::list operators;
+        for (const qs::OperatorSpec &o : qs::operators())
+        {
+            py::list parameters;
+            for (const qs::Parameter &p : o.parameters)
+            {
+                py::dict d;
+                d["name"] = p.name;
+                d["types"] = typeList(p.accepts);
+                d["choices"] = p.choices;
+                d["default"] = p.default_value ? py::object(py::str(*p.default_value)) : py::object(py::none());
+                d["required"] = !p.default_value.has_value();
+                d["minimum"] = std::isfinite(p.low) ? py::object(py::float_(p.low)) : py::object(py::none());
+                d["minimum_excluded"] = p.low_open;
+                d["maximum"] = std::isfinite(p.high) ? py::object(py::float_(p.high)) : py::object(py::none());
+                d["maximum_excluded"] = p.high_open;
+                d["whole"] = p.integer;
+                d["description"] = p.description;
+                parameters.append(d);
+            }
+            py::dict d;
+            d["name"] = o.name;
+            d["context"] = qs::context_name(o.context);
+            d["family"] = o.family;
+            d["parameters"] = parameters;
+            d["returns"] = o.result_follows_x ? py::object(py::str("the type of x")) : py::object(typeList(static_cast<qs::TypeSet>(o.result))[0]);
+            d["summary"] = o.summary;
+            d["reference"] = o.reference.empty() ? py::object(py::none()) : py::object(py::str(o.reference));
+            d["runs_in"] = o.runs_in;
+            d["issue"] = o.issue.empty() ? py::object(py::none()) : py::object(py::str(o.issue));
+            operators.append(d);
+        }
+        py::dict out;
+        out["version"] = qs::kLanguageVersion;
+        out["ebnf"] = qs::grammar_ebnf();
+        out["operators"] = operators;
+        return out;
+    }
+
+    py::list strategyCorpus()
+    {
+        py::list out;
+        for (const qs::CorpusEntry &e : qs::corpus())
+        {
+            py::dict d;
+            d["sentence"] = e.sentence;
+            d["script"] = e.script;
+            d["fingerprint"] = e.fingerprint;
+            out.append(d);
+        }
+        return out;
+    }
+
 } // namespace
 
 PYBIND11_MODULE(quantbacktest, m)
@@ -2200,6 +2355,29 @@ PYBIND11_MODULE(quantbacktest, m)
         },
         "What to record to replay a run: the version of the engine, the commit it was\n"
         "built from, and the commit of quantModeling the hedging module prices with.");
+
+    m.def("validate_strategy", &validateStrategy,
+          py::arg("script"),
+          py::kw_only(),
+          py::arg("allow_short") = false, py::arg("allow_borrowing") = false,
+          "Parses and checks a strategy script (blueprint/wp/B11-strategy-language.md). Never\n"
+          "raises on the script: returns {ok, errors: [{line, column, message}], canonical,\n"
+          "fingerprint, warm_up: {months, days, text}, read_back}. The fingerprint is the\n"
+          "SHA-256 of the canonical form without the title: the identity of the strategy.\n"
+          "The read-back says in plain words what will run; it is generated by the engine.");
+
+    m.def("describe_strategy", &describeStrategy,
+          py::arg("script"),
+          "The read-back of a valid script; raises Error with every located error otherwise.");
+
+    m.def("strategy_grammar", &strategyGrammar,
+          "The strategy language as data, for the assistant that writes scripts: {version,\n"
+          "ebnf, operators: [{name, context, family, parameters, returns, summary, reference,\n"
+          "runs_in, issue}]}, read from the registry the type checker uses.");
+
+    m.def("strategy_corpus", &strategyCorpus,
+          "The evaluation set of the assistant: [{sentence, script, fingerprint}]. A\n"
+          "translation of the sentence is right when its fingerprint is the one given.");
 
     m.def("fingerprint", &fingerprint,
           "SHA-256 of the given numpy arrays (type, shape and bytes, in order), as 64\n"

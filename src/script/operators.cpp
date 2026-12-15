@@ -358,7 +358,8 @@ namespace quantBacktest::script
 
                 // ---- Schedule ----
                 O("every", Context::Calendar, "schedule", Type::Calendar, "every n trading days of the data")
-                    .with(params({std::move(P("days", Type::Days, "the number of trading days").atLeast(1).whole())})),
+                    .with(params({std::move(P("days", Type::Days, "the number of trading days").atLeast(1).whole()),
+                                  std::move(P("anchor", Type::String, "the first rebalancing date, as \"YYYY-MM-DD\"; none for the first date of the data").choices({"none"}).otherwise("none"))})),
                 O("drift", Context::Drift, "schedule", Type::Drift, "rebalances when a weight leaves its tolerance band around its target")
                     .with(params({std::move(P("absolute", Type::Fraction, "the band in weight, such as 5%").choices({"none"}).otherwise("none").above(0.0)),
                                   std::move(P("relative", Type::Fraction, "the band as a share of the target, such as 25%").choices({"none"}).otherwise("none").above(0.0)),
@@ -367,7 +368,6 @@ namespace quantBacktest::script
                 O("schedule", Context::Schedule, "schedule", Type::Schedule, "when the portfolio is rebalanced and how the decisions are executed")
                     .with(params({std::move(P("rebalance", Type::Calendar, "the calendar: weekly, monthly, quarterly, every(21d), or none (triggers only)")
                                                 .choices({"weekly", "monthly", "quarterly", "none"})),
-                                  std::move(P("anchor", Type::String, "the first rebalancing date of every(...), as \"YYYY-MM-DD\"").choices({"none"}).otherwise("none")),
                                   std::move(P("execute", 0, "when a decision taken after the close is executed").choices({"next_close", "next_open", "same_close"}).otherwise("next_close")),
                                   std::move(P("lag", Type::Days, "days added to the execution, to check that the strategy does not depend on its instant").otherwise("0d").atLeast(0).whole()),
                                   std::move(P("cooldown", Type::Days, "days after a rebalancing during which no trigger fires").otherwise("0d").atLeast(0).whole()),

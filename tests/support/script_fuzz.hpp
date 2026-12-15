@@ -139,7 +139,7 @@ namespace quantBacktest::testing
                 case 4:
                     return "lag " + quantity();
                 case 5:
-                    return "anchor \"" + pick({"2020-01-02", "2020-13-40", "x"}) + "\"";
+                    return "rebalance every(21d, anchor=\"" + pick({"2020-01-02", "2020-13-40", "x"}) + "\")";
                 default:
                     return "drift(absolute=" + quantity() + ", action=" + pick({"to_target", "to_band_edge", "reestimate", "x"}) + ")";
             }

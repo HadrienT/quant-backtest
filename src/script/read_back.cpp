@@ -1,0 +1,509 @@
+#include "quantBacktest/script/operators.hpp"
+#include "quantBacktest/script/strategy_script.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <map>
+#include <utility>
+
+namespace quantBacktest::script
+{
+
+    namespace
+    {
+
+        std::string plain(double value)
+        {
+            char buffer[64];
+            std::snprintf(buffer, sizeof(buffer), "%.12g", value);
+            return buffer;
+        }
+
+        std::string count(double value, const char *one, const char *many)
+        {
+            return plain(value) + " " + (value == 1.0 ? one : many);
+        }
+
+        // The words of a keyword, by operator and parameter; a keyword that
+        // is not listed is written as it is.
+        const std::map<std::string, std::string> &keywordWords()
+        {
+            static const std::map<std::string, std::string> table{
+                {"schedule.rebalance.weekly", "each week"},
+                {"schedule.rebalance.monthly", "each month"},
+                {"schedule.rebalance.quarterly", "each quarter"},
+                {"schedule.rebalance.none", "no rebalancing calendar"},
+                {"every.anchor.none", "from the first date of the data"},
+                {"schedule.execute.next_close", "at the next close"},
+                {"schedule.execute.next_open", "at the next open"},
+                {"schedule.execute.same_close", "at the close of the decision day, by on-close orders"},
+                {"schedule.drift.none", "no drift band"},
+                {"drift.absolute.none", "no absolute band"},
+                {"drift.relative.none", "no relative band"},
+                {"drift.action.to_target", "back to the target"},
+                {"drift.action.to_band_edge", "back to the edge of its band"},
+                {"drift.action.reestimate", "by estimating the portfolio again"},
+                {"covariance.ledoit_wolf", "a Ledoit-Wolf (2004) shrunk covariance"},
+                {"covariance.sample", "the sample covariance"},
+                {"expanding.false", "a sliding window"},
+                {"expanding.true", "an expanding window"},
+                {"where.none", "no other condition"},
+                {"long_short.short.none", "no short leg"},
+                {"long_short.weights.equal", "in equal weights"},
+                {"long_short.weights.rank", "in rank weights"},
+                {"long_short.weights.proportional", "in weights proportional to the score"},
+                {"action.redistribute", "to the other assets, in proportion to their weights"},
+                {"action.to_cash", "to cash"},
+                {"fundamental.as_of.filed", "as of its latest filing on or before the day"},
+                {"spread.estimator.corwin_schultz", "the Corwin-Schultz (2012) estimator"},
+                {"spread.estimator.abdi_ranaldo", "the Abdi-Ranaldo (2017) estimator"},
+                {"impact.model.sqrt", "a square-root"},
+                {"neutral.to.dollar", "dollar neutral"},
+                {"neutral.to.beta", "beta neutral"},
+                {"neutral.to.sector", "neutral within each sector"},
+            };
+            return table;
+        }
+
+        std::string sentenceCase(std::string text)
+        {
+            if (!text.empty() && text[0] >= 'a' && text[0] <= 'z')
+            {
+                text[0] = static_cast<char>(text[0] - 'a' + 'A');
+            }
+            return text;
+        }
+
+        class Reader
+        {
+          public:
+            explicit Reader(const Program &program)
+                : program_(program) {}
+
+            std::string run()
+            {
+                std::vector<std::string> lines;
+                lines.push_back("Strategy \"" + program_.title + "\".");
+                lines.push_back(program_.universe == "all" ? "Universe: every asset of the data, as the universe table says on each day."
+                                                           : "Universe: the members of \"" + program_.universe + "\" on each day.");
+                for (const Declared &d : program_.signals)
+                {
+                    lines.push_back("Signal " + d.name + ": " + phrase(d.expression) + ".");
+                }
+                for (const Declared &d : program_.scores)
+                {
+                    lines.push_back("Score " + d.name + ": " + phrase(d.expression) + ".");
+                }
+                lines.push_back(portfolio(program_.portfolio));
+                lines.push_back(schedule(program_.schedule));
+                for (const Node &o : program_.overlays)
+                {
+                    lines.push_back(overlay(o));
+                }
+                lines.push_back(costs());
+                lines.push_back("If no portfolio can be formed on a rebalancing day, the run stops with an error (on_undefined " + program_.on_undefined + ").");
+                lines.push_back("The first decision needs " + describe(program_.warm_up) + " of data before it.");
+                std::string out;
+                for (const std::string &line : lines)
+                {
+                    out += line + "\n";
+                }
+                return out;
+            }
+
+          private:
+            static std::string w(const Node &call, const char *parameter) { return words(call.argument(parameter), call.text, parameter); }
+
+            // An operand inside a longer phrase.
+            std::string inner(const Node &node)
+            {
+                const std::string text = phrase(node);
+                return node.kind == Node::Kind::Operator ? "(" + text + ")" : text;
+            }
+
+            std::string within(const Node &call)
+            {
+                const Node &group = call.argument("within");
+                return group.text == "universe" ? " across " + words(group) : " within " + words(group);
+            }
+
+            std::string selection(const Node &call, const std::string &score)
+            {
+                const Node &size = call.argument("size");
+                const bool top = call.text == "top";
+                if (size.type == Type::Fraction)
+                {
+                    return std::string(top ? "the top " : "the bottom ") + words(size) + " of the assets by " + score;
+                }
+                return "the " + words(size) + " assets with the " + (top ? "highest " : "lowest ") + score;
+            }
+
+            std::string phrase(const Node &node)
+            {
+                switch (node.kind)
+                {
+                    case Node::Kind::Reference:
+                        return node.text;
+                    case Node::Kind::Number:
+                    case Node::Kind::String:
+                    case Node::Kind::Group:
+                    case Node::Kind::Keyword:
+                        return words(node);
+                    case Node::Kind::List:
+                    {
+                        std::string out;
+                        for (std::size_t k = 0; k < node.items.size(); ++k)
+                        {
+                            out += (k == 0 ? "" : (k + 1 == node.items.size() ? " and " : ", ")) + words(node.items[k]);
+                        }
+                        return out;
+                    }
+                    case Node::Kind::Operator:
+                        return operation(node);
+                    case Node::Kind::Call:
+                        return call(node);
+                }
+                return "";
+            }
+
+            std::string operation(const Node &node)
+            {
+                static const std::map<std::string, std::string> joins{{"+", " plus "}, {"*", " times "}, {"-", " minus "}, {"/", " divided by "}, {"<", " below "}, {"<=", " at most "}, {">", " above "}, {">=", " at least "}, {"and", " and "}, {"or", " or "}};
+                if (node.text == "neg")
+                {
+                    return "minus " + inner(node.items[0]);
+                }
+                if (node.text == "not")
+                {
+                    return "not " + inner(node.items[0]);
+                }
+                std::string out;
+                for (std::size_t k = 0; k < node.items.size(); ++k)
+                {
+                    out += (k == 0 ? "" : joins.at(node.text)) + inner(node.items[k]);
+                }
+                return out;
+            }
+
+            std::string call(const Node &n)
+            {
+                const std::string &op = n.text;
+                if (op == "price")
+                {
+                    return "the close of the day";
+                }
+                if (op == "total_return")
+                {
+                    return "the total return of the day, dividends and splits included";
+                }
+                if (op == "volume")
+                {
+                    return "the number of shares traded on the day";
+                }
+                if (op == "dollar_volume")
+                {
+                    return "the amount traded on the day (close times volume)";
+                }
+                if (op == "fundamental")
+                {
+                    return "the accounting figure " + w(n, "name") + ", " + w(n, "as_of");
+                }
+                if (op == "factor")
+                {
+                    return "the daily return of the factor " + w(n, "name");
+                }
+                if (op == "membership")
+                {
+                    return "membership of " + w(n, "name") + " on the day";
+                }
+                if (op == "return")
+                {
+                    return "the total return over the last " + w(n, "window");
+                }
+                if (op == "momentum")
+                {
+                    return "the total return from " + w(n, "lookback") + " ago to " + w(n, "skip") + " ago (momentum, Jegadeesh and Titman 1993)";
+                }
+                if (op == "volatility")
+                {
+                    return "the annualised volatility of the daily total returns over the last " + w(n, "window");
+                }
+                if (op == "ewma_volatility")
+                {
+                    return "the annualised exponentially weighted volatility of the daily total returns, with a half-life of " + w(n, "halflife") + " over the last " +
+                           w(n, "window") + " (RiskMetrics 1996)";
+                }
+                if (op == "beta")
+                {
+                    return "the beta of the daily excess total returns to " + inner(n.argument("to")) + " over the last " + w(n, "window");
+                }
+                if (op == "residual_volatility")
+                {
+                    return "the annualised volatility of the residuals of the daily excess total returns on the factors " + phrase(n.argument("factors")) +
+                           " over the last " + w(n, "window") + " (Ang, Hodrick, Xing and Zhang 2006)";
+                }
+                if (op == "moving_average")
+                {
+                    return "the average over the last " + w(n, "window") + " of " + inner(n.argument("x"));
+                }
+                if (op == "lag")
+                {
+                    return inner(n.argument("x")) + " as it was " + w(n, "by") + " earlier";
+                }
+                if (op == "rank")
+                {
+                    return "the rank, from 0 to 1, of " + inner(n.argument("x")) + within(n);
+                }
+                if (op == "zscore")
+                {
+                    return "the z-score of " + inner(n.argument("x")) + within(n);
+                }
+                if (op == "demean")
+                {
+                    return inner(n.argument("x")) + " minus its mean" + within(n);
+                }
+                if (op == "winsorize")
+                {
+                    return inner(n.argument("x")) + " winsorised at " + w(n, "p") + " on each side" + within(n);
+                }
+                if (op == "neutralize")
+                {
+                    const Node &by = n.argument("by");
+                    return inner(n.argument("x")) + (by.kind == Node::Kind::Group ? " minus its mean within " + words(by) : " neutralised to " + inner(by));
+                }
+                if (op == "top" || op == "bottom")
+                {
+                    if (n.type == Type::Selection)
+                    {
+                        return selection(n, "the score");
+                    }
+                    return selection(n, inner(n.argument("x"))) + within(n);
+                }
+                if (op == "quantile")
+                {
+                    return "the assets in quantile " + w(n, "k") + " of " + w(n, "of") + " of " + inner(n.argument("x")) + " (1 holds the lowest)" + within(n);
+                }
+                if (op == "where")
+                {
+                    return inner(n.argument("x")) + " where " + inner(n.argument("mask"));
+                }
+                if (op == "min_price")
+                {
+                    return "a close of at least " + w(n, "minimum");
+                }
+                if (op == "min_dollar_volume")
+                {
+                    return "an average amount traded of at least " + w(n, "minimum") + " over the last " + w(n, "window");
+                }
+                return op;
+            }
+
+            std::string condition(const Node &call)
+            {
+                const Node &where = call.argument("where");
+                return where.is_none() ? words(where, call.text, "where") : "the condition: " + phrase(where);
+            }
+
+            std::string bounds(const Node &call)
+            {
+                return ", each weight between " + w(call, "min_weight") + " and " + w(call, "max_weight");
+            }
+
+            std::string estimation(const Node &call)
+            {
+                return ", estimated with " + w(call, "covariance") + " over the last " + w(call, "window") + " of daily returns, on " + w(call, "expanding");
+            }
+
+            std::string portfolio(const Node &p)
+            {
+                std::string text;
+                if (p.text == "equal_weight")
+                {
+                    text = "Portfolio: equal weights in every asset that can be held, with " + condition(p) + ".";
+                }
+                else if (p.text == "minimum_variance")
+                {
+                    text = "Portfolio: the minimum-variance portfolio of the assets that can be held, with " + condition(p) + estimation(p) + bounds(p) + ".";
+                }
+                else if (p.text == "maximum_sharpe")
+                {
+                    text = "Portfolio: the portfolio of highest Sharpe ratio among the assets that can be held, with " + condition(p) + estimation(p) +
+                           ", expected excess returns equal to their mean over the window" + bounds(p) + ".";
+                }
+                else if (p.text == "risk_parity")
+                {
+                    text = "Portfolio: the long portfolio whose assets contribute equally to its variance (Maillard, Roncalli and Teiletche 2010), over the assets "
+                           "that can be held, with " +
+                           condition(p) + estimation(p) + ".";
+                }
+                else if (p.text == "long_short")
+                {
+                    text = "Portfolio: buy " + selection(p.argument("long"), p.argument("score").kind == Node::Kind::Reference ? p.argument("score").text : inner(p.argument("score"))) +
+                           " among the assets that can be held, " + w(p, "weights") + ", with " + w(p, "short") + ", and with " + condition(p) + ".";
+                }
+                else
+                {
+                    text = "Portfolio: " + p.text + ", with " + condition(p) + ".";
+                }
+                return text + " An asset can be held when it is in the universe on the day and quoted on each of the last " + w(p, "window") + ".";
+            }
+
+            std::string schedule(const Node &s)
+            {
+                std::string text;
+                const Node &rebalance = s.argument("rebalance");
+                if (rebalance.kind == Node::Kind::Call)
+                {
+                    text = "Rebalance every " + w(rebalance, "days") + " of the data, counted " +
+                           (rebalance.argument("anchor").is_none() ? w(rebalance, "anchor") : "from the date " + w(rebalance, "anchor")) + ", after the close.";
+                }
+                else if (rebalance.is_none())
+                {
+                    text = "There is " + w(s, "rebalance") + ": the portfolio is built once, then changed by its triggers only.";
+                }
+                else
+                {
+                    text = "Rebalance " + w(s, "rebalance") + ", after the close of its first trading day.";
+                }
+                text += " Orders are executed " + w(s, "execute") + ", with " + w(s, "lag") + " of extra delay.";
+                const Node &drift = s.argument("drift");
+                if (drift.is_none())
+                {
+                    text += " There is " + w(s, "drift") + ".";
+                }
+                else
+                {
+                    std::vector<std::string> parts;
+                    const Node &absolute = drift.argument("absolute");
+                    const Node &relative = drift.argument("relative");
+                    parts.push_back(absolute.is_none() ? w(drift, "absolute") : "further than " + words(absolute) + " in weight");
+                    parts.push_back(relative.is_none() ? w(drift, "relative") : "further than " + words(relative) + " of its target");
+                    text += " A weight is brought " + w(drift, "action") + " when it drifts from its target (" + parts[0] + "; " + parts[1] +
+                            ") (Whalley and Wilmott 1997).";
+                }
+                text += " No trigger fires within " + w(s, "cooldown") + " of a rebalancing, and a change of weight smaller than " + w(s, "min_trade") + " is not traded.";
+                return text;
+            }
+
+            std::string estimator(const Node &e)
+            {
+                if (e.text == "ewma")
+                {
+                    return "an exponentially weighted covariance with decay " + w(e, "decay") + " over the last " + w(e, "window") + " of daily returns (RiskMetrics 1996)";
+                }
+                return "the sample covariance of the last " + w(e, "window") + " of daily returns";
+            }
+
+            std::string overlay(const Node &o)
+            {
+                if (o.text == "target_volatility")
+                {
+                    return "Scale the portfolio so that its volatility, estimated by " + estimator(o.argument("estimator")) + ", is " + w(o, "target") +
+                           " a year, and rebalance when it moves further than " + w(o, "band") + " of the target from it; the sum of the absolute weights stays at or below " +
+                           w(o, "max_gross") + ".";
+                }
+                if (o.text == "volatility_cap")
+                {
+                    return "Scale down the weight of an asset whose volatility, estimated by " + estimator(o.argument("estimator")) + ", is above " + w(o, "maximum") +
+                           " a year, the weight taken away going " + w(o, "action") + "; this triggers when a volatility goes " + w(o, "band") +
+                           " above the cap and above its level when the weight was sized (Moskowitz, Ooi and Pedersen 2012).";
+                }
+                if (o.text == "risk_contribution_cap")
+                {
+                    return "No asset carries more than " + w(o, "maximum") + " of the portfolio variance, estimated by " + estimator(o.argument("estimator")) +
+                           ", the weight taken away going " + w(o, "action") + "; this triggers when a share goes " + w(o, "band") + " above the cap.";
+                }
+                if (o.text == "max_weight")
+                {
+                    return "No asset weighs more than " + w(o, "maximum") + ".";
+                }
+                std::string text = sentenceCase(o.text) + ":";
+                for (const auto &[name, value] : o.arguments)
+                {
+                    text += " " + name + " " + words(value, o.text, name);
+                }
+                return text + ".";
+            }
+
+            std::string costs()
+            {
+                if (program_.costs.empty())
+                {
+                    return "No transaction cost is charged.";
+                }
+                std::string text = "Costs: ";
+                for (std::size_t k = 0; k < program_.costs.size(); ++k)
+                {
+                    const Node &c = program_.costs[k];
+                    text += k == 0 ? "" : "; plus ";
+                    if (c.text == "proportional")
+                    {
+                        text += w(c, "rate") + " of the amount traded";
+                    }
+                    else if (c.text == "spread")
+                    {
+                        text += "half the bid-ask spread estimated by " + w(c, "estimator") + " over the " + w(c, "window") + " before the execution, with at least " +
+                                w(c, "min_pairs") + " valid pairs of days";
+                    }
+                    else if (c.text == "impact")
+                    {
+                        text += w(c, "model") + " market impact with coefficient " + w(c, "coefficient") + ", volatility and volume estimated over the last " +
+                                w(c, "window") + " (Almgren et al. 2005)";
+                    }
+                }
+                return text + ".";
+            }
+
+            const Program &program_;
+        };
+
+    } // namespace
+
+    std::string words(const Node &value, std::string_view op, std::string_view parameter)
+    {
+        switch (value.kind)
+        {
+            case Node::Kind::Number:
+                switch (value.type)
+                {
+                    case Type::Fraction:
+                        if (value.number != 0.0 && std::abs(value.number) < 0.01)
+                        {
+                            return plain(value.number * 1e4) + " bp";
+                        }
+                        return plain(value.number * 100.0) + "%";
+                    case Type::Days:
+                        return count(value.number, "trading day", "trading days");
+                    case Type::Months:
+                        return count(value.number, "month", "months");
+                    default:
+                        return plain(value.number);
+                }
+            case Node::Kind::String:
+                return "\"" + value.text + "\"";
+            case Node::Kind::Group:
+                return value.text == "universe" ? "the universe" : "each group of \"" + value.text + "\"";
+            case Node::Kind::Keyword:
+            {
+                const std::map<std::string, std::string> &table = keywordWords();
+                for (const std::string &key : {std::string(op) + "." + std::string(parameter) + "." + value.text, std::string(parameter) + "." + value.text})
+                {
+                    const auto found = table.find(key);
+                    if (found != table.end())
+                    {
+                        return found->second;
+                    }
+                }
+                return value.text;
+            }
+            default:
+                return "";
+        }
+    }
+
+    std::string read_back(const Program &program)
+    {
+        return Reader(program).run();
+    }
+
+} // namespace quantBacktest::script

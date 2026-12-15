@@ -1,4 +1,9 @@
 #include "quantBacktest/script/program.hpp"
+#include "quantBacktest/script/strategy_script.hpp"
+
+#include "quantBacktest/core/fingerprint.hpp"
+
+#include <algorithm>
 
 #include <charconv>
 #include <cstdio>
@@ -155,6 +160,101 @@ namespace quantBacktest::script
     {
         std::string out;
         write(out, node);
+        return out;
+    }
+
+    namespace
+    {
+
+        void declarations(std::string &out, std::vector<Declared> list)
+        {
+            // Declarations are definitions: their order in the script does
+            // not change what the script means.
+            std::sort(list.begin(), list.end(), [](const Declared &a, const Declared &b)
+                      { return a.name < b.name; });
+            out += '[';
+            for (std::size_t k = 0; k < list.size(); ++k)
+            {
+                out += k == 0 ? "{\"expression\":" : ",{\"expression\":";
+                write(out, list[k].expression);
+                out += ",\"name\":";
+                quote(out, list[k].name);
+                out += '}';
+            }
+            out += ']';
+        }
+
+        void nodes(std::string &out, const std::vector<Node> &list)
+        {
+            out += '[';
+            for (std::size_t k = 0; k < list.size(); ++k)
+            {
+                if (k > 0)
+                {
+                    out += ',';
+                }
+                write(out, list[k]);
+            }
+            out += ']';
+        }
+
+        std::string canonicalText(const Program &program, bool title)
+        {
+            std::string out = "{\"costs\":";
+            nodes(out, program.costs);
+            out += ",\"language\":" + std::to_string(kLanguageVersion);
+            out += ",\"on_undefined\":";
+            quote(out, program.on_undefined);
+            out += ",\"overlays\":";
+            nodes(out, program.overlays);
+            out += ",\"portfolio\":";
+            write(out, program.portfolio);
+            out += ",\"schedule\":";
+            write(out, program.schedule);
+            out += ",\"scores\":";
+            declarations(out, program.scores);
+            out += ",\"signals\":";
+            declarations(out, program.signals);
+            if (title)
+            {
+                out += ",\"title\":";
+                quote(out, program.title);
+            }
+            out += ",\"universe\":";
+            quote(out, program.universe);
+            out += '}';
+            return out;
+        }
+
+    } // namespace
+
+    std::string canonical(const Program &program)
+    {
+        return canonicalText(program, true);
+    }
+
+    std::string fingerprint(const Program &program)
+    {
+        const std::string text = canonicalText(program, false);
+        Fingerprint hash;
+        hash.update(text.data(), text.size());
+        return hash.hex();
+    }
+
+    Validation validate(std::string_view text, const CheckOptions &options)
+    {
+        Validation out;
+        CheckResult checked = compile(text, options);
+        out.errors = std::move(checked.errors);
+        if (!checked.program)
+        {
+            return out;
+        }
+        out.ok = true;
+        out.canonical = canonical(*checked.program);
+        out.fingerprint = fingerprint(*checked.program);
+        out.read_back = read_back(*checked.program);
+        out.program = std::move(checked.program);
         return out;
     }
 

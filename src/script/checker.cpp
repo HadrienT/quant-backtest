@@ -517,18 +517,6 @@ namespace quantBacktest::script
                 }
                 std::sort(node.arguments.begin(), node.arguments.end(), [](const auto &a, const auto &b)
                           { return a.first < b.first; });
-                const Node &anchor = node.argument("anchor");
-                if (!anchor.is_none())
-                {
-                    if (!parse_date(anchor.text))
-                    {
-                        error(anchor.at, "the anchor \"" + anchor.text + "\" is not a date: write it \"YYYY-MM-DD\"");
-                    }
-                    if (node.argument("rebalance").kind != Node::Kind::Call)
-                    {
-                        error(anchor.at, "an anchor applies to a calendar of every(n) days only");
-                    }
-                }
                 return node;
             }
 
@@ -772,6 +760,10 @@ namespace quantBacktest::script
                 if ((op == "top" || op == "bottom") && node.arguments.size() > 0)
                 {
                     sizeRule(node.argument("size"));
+                }
+                if (op == "every" && !node.argument("anchor").is_none() && !parse_date(node.argument("anchor").text))
+                {
+                    error(node.argument("anchor").at, "the anchor \"" + node.argument("anchor").text + "\" is not a date: write it \"YYYY-MM-DD\"");
                 }
                 if (op == "drift" && node.argument("absolute").is_none() && node.argument("relative").is_none())
                 {

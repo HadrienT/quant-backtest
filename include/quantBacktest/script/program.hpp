@@ -136,7 +136,7 @@ namespace quantBacktest::script
         std::string title;
         std::string universe;
         Position universe_at;
-        /// The call `schedule(rebalance, anchor, execute, lag, cooldown,
+        /// The call `schedule(rebalance, execute, lag, cooldown,
         /// min_trade, drift)`.
         Node schedule;
         std::vector<Declared> signals;
