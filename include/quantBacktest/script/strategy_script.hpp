@@ -13,7 +13,7 @@ namespace quantBacktest::script
 
     /// The version of the language, written in the canonical form: a change of
     /// the canonical form of an existing script is a new version.
-    inline constexpr int kLanguageVersion = 1;
+    inline constexpr int kLanguageVersion = 2;
 
     /// The program in canonical JSON (section 5 of the specification), its
     /// title included.

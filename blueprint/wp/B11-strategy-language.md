@@ -131,7 +131,7 @@ from the dates, before anything is decided.
 | Family | Operators | Runs in |
 |---|---|---|
 | Data | `price()`, `total_return()`, `volume()`, `dollar_volume()`, `fundamental(name, as_of=filed)`, `factor(name)` (series), `membership(name)` (mask) | B11 |
-| Time series | `return(window)`, `momentum(lookback, skip)`, `volatility(window)`, `ewma_volatility(halflife, window)`, `beta(to, window)`, `residual_volatility(factors, window)`, `moving_average(x, window)`, `lag(x, by)` | B11 |
+| Time series | `return(window)`, `volatility(window)`, `ewma_volatility(halflife, window)`, `beta(to, window)`, `residual_volatility(factors, window)`, `moving_average(x, window)`, `lag(x, by)` | B11 |
 | Cross-section | `rank`, `zscore`, `winsorize(x, p)`, `demean`, each `within` a group; `neutralize(x, by)`; `+ - * /` | B11 |
 | Selection | `top`, `bottom`, `quantile(x, k, of)`, `where(x, mask)`, `min_price(p)`, `min_dollar_volume(v, window)`, comparisons, `and`, `or`, `not` | B11 |
 | Portfolio | `equal_weight`, `minimum_variance`, `maximum_sharpe`, `risk_parity`, each over an optional mask; `long_short` long only in equal weights | B11 |
@@ -142,7 +142,7 @@ from the dates, before anything is decided.
 | Costs | `proportional(rate)`, `spread(estimator, window, min_pairs)`, `impact(sqrt, coefficient, window)` | B11 |
 | `on_undefined` | `fail` | B11 |
 | `on_undefined` | `hold`, `cash` | B13 |
-| Named signals | the B12 library, written with the operators above | B12 |
+| Named signals | the B12 library, written with the operators above: `momentum(lookback, skip)` (in language version 1 a time series with defaults), `reversal(horizon)`, `low_volatility(window)`, `low_idiosyncratic_volatility(factors, window)`, and the others of [`B12-reference-signals.md`](B12-reference-signals.md) | B12 |
 
 An operator that runs in a later work package **parses and type checks** now, so that its canonical
 form and fingerprint are fixed; the domain checker refuses it, with its position and the work

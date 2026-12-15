@@ -182,7 +182,7 @@ namespace quantBacktest::script
         const Validation v = validate("strategy \"t\"\nuniverse all\nschedule rebalance monthly\nsignal a = 2 * price()\nportfolio equal_weight(where=a > 10)\n");
         ASSERT_TRUE(v.ok);
         EXPECT_EQ(v.canonical,
-                  "{\"costs\":[],\"language\":1,\"on_undefined\":\"fail\",\"overlays\":[],"
+                  "{\"costs\":[],\"language\":2,\"on_undefined\":\"fail\",\"overlays\":[],"
                   "\"portfolio\":{\"args\":{\"where\":{\"op\":\">\",\"operands\":[{\"ref\":\"a\"},{\"number\":10}]},\"window\":{\"days\":252}},\"call\":\"equal_weight\"},"
                   "\"schedule\":{\"args\":{\"cooldown\":{\"days\":0},\"drift\":{\"keyword\":\"none\"},"
                   "\"execute\":{\"keyword\":\"next_close\"},\"lag\":{\"days\":0},\"min_trade\":{\"fraction\":0},\"rebalance\":{\"keyword\":\"monthly\"}},"

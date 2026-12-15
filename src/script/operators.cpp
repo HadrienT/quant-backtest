@@ -98,6 +98,11 @@ namespace quantBacktest::script
                 p.integer = true;
                 return std::move(*this);
             }
+            P &&paper(std::string text) &&
+            {
+                p.paper = std::move(text);
+                return std::move(*this);
+            }
             operator Parameter() && { return std::move(p); }
         };
 
@@ -127,6 +132,11 @@ namespace quantBacktest::script
             {
                 o.runs_in = std::move(package);
                 o.issue = std::move(issue);
+                return std::move(*this);
+            }
+            O &&delivered(std::string package) &&
+            {
+                o.runs_in = std::move(package);
                 return std::move(*this);
             }
             O &&followsX() &&
@@ -223,10 +233,6 @@ namespace quantBacktest::script
                 // ---- Time series ----
                 O("return", Context::Expression, "time series", Type::Cross, "the total return over the window that ends on the day")
                     .with(params({duration("window", "how far back the return starts")})),
-                O("momentum", Context::Expression, "time series", Type::Cross, "the total return from `lookback` ago to `skip` ago")
-                    .with(params({std::move(duration("lookback", "when the return starts").otherwise("12m")),
-                                  std::move(P("skip", Type::Days | Type::Months, "when the return ends: the most recent period is skipped").otherwise("1m").atLeast(0.0).whole())}))
-                    .reference("Jegadeesh and Titman (1993), Journal of Finance 48(1)"),
                 O("volatility", Context::Expression, "time series", Type::Cross, "the annualised standard deviation of the daily total returns over the window")
                     .with(params({std::move(P("window", Type::Days, "the daily returns used").otherwise("63d").atLeast(2).whole())})),
                 O("ewma_volatility", Context::Expression, "time series", Type::Cross,
@@ -249,6 +255,45 @@ namespace quantBacktest::script
                 O("lag", Context::Expression, "time series", Type::Cross, "the value of `x` that long before the day")
                     .with(params({P("x", Type::Cross | Type::Series | Type::Mask, "what is read in the past"), duration("by", "how far back")}))
                     .followsX(),
+
+                // ---- Named signals (B12, ADR-013) ----
+                // Each follows its paper; what the paper chose has no default.
+                // Oriented so that the leg the paper buys has the highest
+                // values.
+                O("momentum", Context::Expression, "signal", Type::Cross,
+                  "the momentum of Jegadeesh and Titman: the compounded total return from `lookback` ago to `skip` ago; the winners have the highest values")
+                    .with(params({std::move(duration("lookback", "when the return starts: the formation period J")
+                                                .paper("Jegadeesh and Titman form on 3, 6, 9 or 12 months; the Fama-French UMD factor on 12 months")),
+                                  std::move(P("skip", Type::Days | Type::Months, "when the return ends: the most recent period, skipped")
+                                                .atLeast(0.0)
+                                                .whole()
+                                                .paper("Jegadeesh and Titman skip nothing or one week (5d); the Fama-French UMD factor skips 1 month"))}))
+                    .reference("Jegadeesh and Titman (1993), Journal of Finance 48(1); the (J, S, K) notation of Korajczyk and Sadka (2004), section I")
+                    .delivered("B12"),
+                O("reversal", Context::Expression, "signal", Type::Cross,
+                  "short-term reversal: minus the total return over the horizon; the losers have the highest values")
+                    .with(params({std::move(duration("horizon", "the period of the past return").paper("Jegadeesh (1990): 1 month (1m); Lehmann (1990): 1 week (5d)"))}))
+                    .reference("Jegadeesh (1990), Journal of Finance 45(3); Lehmann (1990), Quarterly Journal of Economics 105(1)")
+                    .delivered("B12"),
+                O("low_volatility", Context::Expression, "signal", Type::Cross,
+                  "minus the annualised volatility of the daily total returns over the window; the least volatile have the highest values")
+                    .with(params({std::move(P("window", Type::Days, "the daily returns used")
+                                                .atLeast(2)
+                                                .whole()
+                                                .paper("Ang, Hodrick, Xing and Zhang: the daily returns of the previous month (21d)"))}))
+                    .reference("Ang, Hodrick, Xing and Zhang (2006), Journal of Finance 61(1); the variants of Hou, Xue and Zhang (2020), appendix A.6.3")
+                    .delivered("B12"),
+                O("low_idiosyncratic_volatility", Context::Expression, "signal", Type::Cross,
+                  "minus the annualised volatility of the residuals of the daily excess total returns regressed on the factors over the window; the "
+                  "least idiosyncratic have the highest values")
+                    .with(params({std::move(P("factors", Type::StringList, "the names of the factors of the 'factors' tables")
+                                                .paper("Ang, Hodrick, Xing and Zhang: the three factors of Fama and French, [\"mkt_rf\", \"smb\", \"hml\"]")),
+                                  std::move(P("window", Type::Days, "the daily returns used")
+                                                .atLeast(3)
+                                                .whole()
+                                                .paper("Ang, Hodrick, Xing and Zhang: the daily returns of the previous month (21d)"))}))
+                    .reference("Ang, Hodrick, Xing and Zhang (2006), Journal of Finance 61(1), section II")
+                    .delivered("B12"),
 
                 // ---- Cross-section ----
                 O("rank", Context::Expression, "cross-section", Type::Cross, "the rank of each asset, from 0 (lowest) to 1 (highest), ties at their mean rank")

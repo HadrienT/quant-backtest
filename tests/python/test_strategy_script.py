@@ -20,7 +20,7 @@ def test_a_valid_script_has_its_canonical_form_fingerprint_and_read_back():
     assert v["ok"]
     assert v["errors"] == []
     canonical = json.loads(v["canonical"])
-    assert canonical["language"] == 1
+    assert canonical["language"] == 2
     assert canonical["universe"] == "sp500_members"
     assert canonical["signals"][0]["name"] == "mom"
     assert len(v["fingerprint"]) == 64
@@ -70,7 +70,7 @@ def test_what_the_run_allows_is_checked():
 
 def test_the_grammar_is_exported_from_the_registry():
     g = qb.strategy_grammar()
-    assert g["version"] == 1
+    assert g["version"] == 2
     assert 'selection  = ( "top" | "bottom" )' in g["ebnf"]
     by_name = {(o["name"], o["context"]): o for o in g["operators"]}
     momentum = by_name[("momentum", "expression")]
@@ -79,8 +79,14 @@ def test_the_grammar_is_exported_from_the_registry():
     lookback = momentum["parameters"][0]
     assert lookback["name"] == "lookback"
     assert lookback["types"] == ["days", "months"]
-    assert lookback["default"] == "12m"
+    # A named signal (B12): what the paper chose has no default, and is said.
+    assert momentum["family"] == "signal"
+    assert lookback["default"] is None and lookback["required"]
+    assert "Jegadeesh and Titman" in lookback["paper"]
+    assert momentum["available"]
+    assert by_name[("reversal", "expression")]["runs_in"] == "B12"
     assert by_name[("rank_weights", "portfolio")]["runs_in"] == "B13"
+    assert not by_name[("rank_weights", "portfolio")]["available"]
     assert by_name[("lag", "expression")]["returns"] == "the type of x"
 
 

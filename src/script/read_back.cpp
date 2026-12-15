@@ -222,7 +222,24 @@ namespace quantBacktest::script
                 }
                 if (op == "momentum")
                 {
-                    return "the total return from " + w(n, "lookback") + " ago to " + w(n, "skip") + " ago (momentum, Jegadeesh and Titman 1993)";
+                    return "the momentum of Jegadeesh and Titman (1993): the total return from " + w(n, "lookback") + " ago to " + w(n, "skip") +
+                           " ago, the winners highest";
+                }
+                if (op == "reversal")
+                {
+                    return "the short-term reversal of Jegadeesh (1990) and Lehmann (1990): minus the total return over the last " + w(n, "horizon") +
+                           ", the losers highest";
+                }
+                if (op == "low_volatility")
+                {
+                    return "the low volatility of Ang, Hodrick, Xing and Zhang (2006): minus the annualised volatility of the daily total returns over the last " +
+                           w(n, "window") + ", the least volatile highest";
+                }
+                if (op == "low_idiosyncratic_volatility")
+                {
+                    return "the low idiosyncratic volatility of Ang, Hodrick, Xing and Zhang (2006): minus the annualised volatility of the residuals of the "
+                           "daily excess total returns on the factors " +
+                           phrase(n.argument("factors")) + " over the last " + w(n, "window") + ", the least idiosyncratic highest";
                 }
                 if (op == "volatility")
                 {

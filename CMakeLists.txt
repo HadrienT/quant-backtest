@@ -78,6 +78,7 @@ add_library(quantBacktest
   src/script/lexer.cpp
   src/script/parser.cpp
   src/script/operators.cpp
+  src/script/signals.cpp
   src/script/checker.cpp
   src/script/canonical.cpp
   src/script/read_back.cpp

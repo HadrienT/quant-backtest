@@ -172,6 +172,9 @@ namespace quantBacktest::script
                 {"membership", {"membership(\"half\")", Type::Mask}},
                 {"return", {"return(1m)", Type::Cross}},
                 {"momentum", {"momentum(3m, 5d)", Type::Cross}},
+                {"reversal", {"reversal(1m)", Type::Cross}},
+                {"low_volatility", {"low_volatility(21d)", Type::Cross}},
+                {"low_idiosyncratic_volatility", {"low_idiosyncratic_volatility([\"mkt_rf\", \"smb\"], 30d)", Type::Cross}},
                 {"volatility", {"volatility(21d)", Type::Cross}},
                 {"ewma_volatility", {"ewma_volatility(10d, 40d)", Type::Cross}},
                 {"beta", {"beta(to=factor(\"mkt_rf\"), window=40d)", Type::Cross}},
@@ -230,7 +233,7 @@ namespace quantBacktest::script
         // A new operator cannot be merged without its use here.
         for (const OperatorSpec &o : operators())
         {
-            if (o.context == Context::Expression && o.runs_in == "B11")
+            if (o.context == Context::Expression && o.available())
             {
                 EXPECT_EQ(uses().count(o.name), 1u) << o.name << " has no no-future test";
             }
@@ -255,6 +258,34 @@ namespace quantBacktest::script
                 }
                 EXPECT_TRUE(defined) << name << " on day " << day;
             }
+        }
+    }
+
+    TEST(ScriptInterpreter, ANamedSignalIsItsExpansion)
+    {
+        // A named signal (B12) is written with the operators of B11: it gives,
+        // bit for bit, the same values as its construction written by hand, on
+        // every day, and the same warm-up.
+        const testing::SyntheticMarket m = testing::makeMarket(200, 6, 11);
+        const Tables t = makeTables(m, 12);
+        const std::vector<std::pair<std::string, std::string>> pairs{
+            {"reversal(1m)", "-return(1m)"},
+            {"reversal(5d)", "-return(5d)"},
+            {"low_volatility(21d)", "-volatility(21d)"},
+            {"low_idiosyncratic_volatility([\"mkt_rf\", \"smb\"], 21d)", "-residual_volatility([\"mkt_rf\", \"smb\"], 21d)"},
+        };
+        for (const auto &[named, written] : pairs)
+        {
+            const Program a = compiled(scriptFor({named.c_str(), Type::Cross}));
+            const Program b = compiled(scriptFor({written.c_str(), Type::Cross}));
+            EXPECT_EQ(describe(a.warm_up), describe(b.warm_up)) << named;
+            for (const Index day : {Index{0}, Index{20}, Index{21}, Index{22}, Index{150}, Index{199}})
+            {
+                EXPECT_TRUE(identical(valuesAt(a, m, t, day, Type::Cross), valuesAt(b, m, t, day, Type::Cross))) << named << " on day " << day;
+            }
+            // The canonical form keeps the name: the fingerprint says which
+            // construction was asked for.
+            EXPECT_NE(canonical(a), canonical(b)) << named;
         }
     }
 

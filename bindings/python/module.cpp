@@ -2309,6 +2309,7 @@ namespace
                 d["maximum_excluded"] = p.high_open;
                 d["whole"] = p.integer;
                 d["description"] = p.description;
+                d["paper"] = p.paper.empty() ? py::object(py::none()) : py::object(py::str(p.paper));
                 parameters.append(d);
             }
             py::dict d;
@@ -2320,6 +2321,7 @@ namespace
             d["summary"] = o.summary;
             d["reference"] = o.reference.empty() ? py::object(py::none()) : py::object(py::str(o.reference));
             d["runs_in"] = o.runs_in;
+            d["available"] = o.available();
             d["issue"] = o.issue.empty() ? py::object(py::none()) : py::object(py::str(o.issue));
             operators.append(d);
         }
@@ -2642,7 +2644,7 @@ PYBIND11_MODULE(quantbacktest, m)
     m.def("strategy_grammar", &strategyGrammar,
           "The strategy language as data, for the assistant that writes scripts: {version,\n"
           "ebnf, operators: [{name, context, family, parameters, returns, summary, reference,\n"
-          "runs_in, issue}]}, read from the registry the type checker uses.");
+          "runs_in, available, issue}]}, read from the registry the type checker uses.");
 
     m.def("strategy_corpus", &strategyCorpus,
           "The evaluation set of the assistant: [{sentence, script, fingerprint}]. A\n"
