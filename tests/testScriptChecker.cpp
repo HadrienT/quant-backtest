@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <cstdio>
+
 #include "quantBacktest/script/operators.hpp"
 #include "quantBacktest/script/program.hpp"
 
@@ -193,14 +195,47 @@ namespace quantBacktest::script
 
     TEST(ScriptChecker, RefusesWhatComesInALaterWorkPackage)
     {
-        EXPECT_EQ(errorsOf(kHead + "portfolio rank_weights(price())\n"), "line 4, column 11: rank_weights is not available yet: it comes with B13 (issue #35)\n");
-        EXPECT_EQ(errorsOf(kHead + "portfolio long_short(price(), long=top 10%, short=bottom 10%)\n"),
-                  "line 4, column 51: a short leg is not available yet: it comes with B13 (issue #35); write short=none\n");
         EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\noverlay buy_hold_band(20%, 40%)\n"),
                   "line 5, column 9: buy_hold_band is not available yet: it comes with B16 (issue #38)\n");
         EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\non_undefined hold\n"),
                   "line 5, column 14: on_undefined hold is not available yet: it comes with B13 (issue #35); until then a day without a portfolio "
                   "stops the run (fail)\n");
+    }
+
+    TEST(ScriptChecker, ChecksTheSignalPortfolios)
+    {
+        CheckOptions shorts;
+        shorts.allow_short = true;
+        const std::string ls = "portfolio long_short(price(), long=top 10%, short=bottom 10%)\n";
+        EXPECT_EQ(errorsOf(kHead + ls), "line 4, column 51: a short leg sells short: the run must allow short selling (allow_short)\n");
+        EXPECT_EQ(errorsOf(kHead + ls, shorts), "");
+        EXPECT_EQ(errorsOf(kHead + "portfolio rank_weights(price())\n"),
+                  "line 4, column 11: rank_weights holds a short leg: the run must allow short selling (allow_short)\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio long_short(price(), long=top 10%, short=top 10%)\n", shorts),
+                  "line 4, column 51: the legs are chosen at opposite ends of the score: with long=top, write short=bottom\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio long_short(price(), long=top 60%, short=bottom 50%)\n", shorts),
+                  "line 4, column 51: the legs overlap: together they take more than 100% of the assets\n");
+        // Each neutrality with what it needs, on a portfolio that can take it.
+        EXPECT_EQ(errorsOf(kHead + ls + "overlay neutral(dollar, by=gics)\n", shorts), "line 5, column 28: neutral(dollar) takes no 'by': the net weight is the sum of the weights\n");
+        EXPECT_EQ(errorsOf(kHead + ls + "overlay neutral(beta)\n", shorts),
+                  "line 5, column 9: neutral(beta) needs the betas: neutral(beta, by=beta(factor(\"market\"), 252d))\n");
+        EXPECT_EQ(errorsOf(kHead + ls + "overlay neutral(sector, by=universe)\n", shorts),
+                  "line 5, column 28: neutral(sector) needs the table of 'groups' of the sectors: neutral(sector, by=gics)\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio long_short(price(), long=top 10%)\noverlay neutral(dollar)\n", shorts),
+                  "line 5, column 9: a long leg alone cannot be neutral at its gross exposure: add a short leg\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio minimum_variance(min_weight=-20%)\noverlay neutral(dollar)\n", shorts),
+                  "line 5, column 9: a minimum-variance portfolio invests 100%: it can be beta neutral, not dollar neutral\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\noverlay neutral(dollar)\n", shorts),
+                  "line 5, column 9: equal_weight cannot be made neutral: only long_short with a short leg, rank_weights, proportional, or minimum_variance "
+                  "for the beta\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio rank_weights(price())\noverlay neutral(dollar), neutral(dollar)\n", shorts),
+                  "line 5, column 26: 'neutral(dollar)' is given twice\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio rank_weights(price())\noverlay neutral(beta, by=beta(factor(\"mkt\"), 252d)), neutral(dollar), "
+                                   "neutral(sector, by=gics), max_gross(150%)\n",
+                           shorts),
+                  "");
+        EXPECT_EQ(errorsOf(kHead + "portfolio rank_weights(price())\noverlay risk_contribution_cap(20%)\n", shorts),
+                  "line 5, column 9: the risk-contribution cap and the redistribution of a capped weight apply to long portfolios only\n");
     }
 
     TEST(ScriptChecker, ChecksWhatTheRunAllows)

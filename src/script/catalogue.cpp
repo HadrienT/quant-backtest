@@ -150,6 +150,26 @@ quantity   = NUMBER , [ "%" | "bp" | "d" | "m" | "y" ] ;
              "signal trend = moving_average(price(), 50d) > moving_average(price(), 200d)\n"
              "portfolio equal_weight(where=trend)\n",
              "e00d1cf7478684d20f5821b2fb3194e83054968b3119b1f4d4152062c4991e79"},
+            {"Each month, buy the decile of stocks with the best 12-month return skipping the last month and sell short the worst decile, "
+             "in equal weights, a dollar in each leg.",
+             "strategy \"Momentum 12-1, long-short deciles\"\n"
+             "universe all\n"
+             "schedule rebalance monthly\n"
+             "signal mom = momentum(lookback=12m, skip=1m)\n"
+             "portfolio long_short(mom, long=top 10%, short=bottom 10%)\n",
+             "aac08b5f1d1c121190811117d77204646e647abaf98af67ca4a0afd458314ad2",
+             true},
+            {"Each month, weight every stock by the rank of its 6-month return minus the mean rank, long the winners and short the losers, "
+             "and make the portfolio neutral to its beta to the market over the last year and within each sector.",
+             "strategy \"Rank-weighted momentum, beta and sector neutral\"\n"
+             "universe all\n"
+             "schedule rebalance monthly\n"
+             "signal mom = momentum(lookback=6m, skip=0d)\n"
+             "signal b = beta(to=factor(\"mkt_rf\"), window=252d)\n"
+             "portfolio rank_weights(mom)\n"
+             "overlay neutral(beta, by=b), neutral(sector, by=sector)\n",
+             "7a61ae81fbc07606bc01ce53aa0193a1e84f618113fd48886e71cea5e7bb6d3a",
+             true},
         };
         return entries;
     }

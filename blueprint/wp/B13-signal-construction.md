@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | In progress (three pull requests, section 6) |
+| **Status** | In progress (three pull requests, section 6; parts 1 and 2 done) |
 | **Depends on** | B11 (the language reserves the operators of this package) |
 | **Blocks** | B12 parts 4 to 7 (WML, betting against beta, time-series momentum, carry) |
 | **Decision** | [ADR-015](../decisions.md#adr-015--linear-equality-constraints-in-the-optimizer-supersedes-the-limit-of-adr-010) |
@@ -41,7 +41,7 @@ to $-1$; the gross exposure is the sum of the legs.
 
 | Operator | Weights | Reference |
 |---|---|---|
-| `long_short(score, long, short, weights)` | The legs are chosen on the score among the assets that can be held (`top 10%`, `bottom 10%`, `bottom 50`). The two legs may not overlap. `weights=equal`: $1/k$ in each leg. `weights=rank`: in proportion to the rank inside the leg, the most extreme asset weighing $k$ and the least extreme 1. `weights=proportional`: in proportion to the absolute score, where an asset whose score has the sign of the other leg weighs zero | Jegadeesh & Titman (1993) |
+| `long_short(score, long, short, weights)` | The legs are chosen on the score among the assets that can be held (`top 10%`, `bottom 10%`, `bottom 50`). The two legs may not overlap. `weights=equal`: $1/k$ in each leg. `weights=rank`: in proportion to the distance of the rank of the score from the mean rank of the candidates (the rank weights of Frazzini and Pedersen inside the legs). `weights=proportional`: in proportion to the distance of the score from the mean score of the candidates. With rank or proportional weights, an asset of a leg on the other side of the mean weighs zero | Jegadeesh & Titman (1993) |
 | `rank_weights(score)` | $w_i = \kappa\,(z_i - \bar z)$ where $z_i$ is the rank of the score among the assets that can be held (ties take their average rank) and $\kappa$ makes each leg sum to one in absolute value | Frazzini & Pedersen (2014, §3.2, eq. 16, p. 10) |
 | `proportional(score)` | The assets with a positive score form the long leg in proportion to it, those with a negative score form the short leg; each leg sums to one in absolute value | — |
 

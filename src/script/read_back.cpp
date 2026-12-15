@@ -49,9 +49,10 @@ namespace quantBacktest::script
                 {"expanding.true", "an expanding window"},
                 {"where.none", "no other condition"},
                 {"long_short.short.none", "no short leg"},
-                {"long_short.weights.equal", "in equal weights"},
-                {"long_short.weights.rank", "in rank weights"},
-                {"long_short.weights.proportional", "in weights proportional to the score"},
+                {"long_short.weights.equal", "in equal weights, each leg summing to 100%"},
+                {"long_short.weights.rank",
+                 "each asset of a leg in proportion to the distance of its rank from the mean rank (Frazzini and Pedersen 2014), each leg summing to 100%"},
+                {"long_short.weights.proportional", "each asset of a leg in proportion to the distance of its score from the mean score, each leg summing to 100%"},
                 {"action.redistribute", "to the other assets, in proportion to their weights"},
                 {"action.to_cash", "to cash"},
                 {"fundamental.as_of.filed", "as of its latest filing on or before the day"},
@@ -372,8 +373,22 @@ namespace quantBacktest::script
                 }
                 else if (p.text == "long_short")
                 {
-                    text = "Portfolio: buy " + selection(p.argument("long"), p.argument("score").kind == Node::Kind::Reference ? p.argument("score").text : inner(p.argument("score"))) +
-                           " among the assets that can be held, " + w(p, "weights") + ", with " + w(p, "short") + ", and with " + condition(p) + ".";
+                    const std::string score = p.argument("score").kind == Node::Kind::Reference ? p.argument("score").text : inner(p.argument("score"));
+                    const Node &shortLeg = p.argument("short");
+                    text = "Portfolio: buy " + selection(p.argument("long"), score) + " among the assets that can be held, " +
+                           (shortLeg.is_none() ? w(p, "weights") + ", with " + w(p, "short") : "and sell short " + selection(shortLeg, score) + ", " + w(p, "weights")) +
+                           ", and with " + condition(p) + " (Jegadeesh and Titman 1993).";
+                }
+                else if (p.text == "rank_weights")
+                {
+                    text = "Portfolio: the rank weights of Frazzini and Pedersen (2014, section 3.2): each asset that can be held weighs the distance of its rank by " +
+                           inner(p.argument("score")) + " from the mean rank, long above the mean and short below, each leg summing to 100%, with " +
+                           condition(p) + ".";
+                }
+                else if (p.text == "proportional")
+                {
+                    text = "Portfolio: long the assets that can be held with a positive " + inner(p.argument("score")) +
+                           ", in proportion to it, and short those with a negative one, each leg summing to 100%, with " + condition(p) + ".";
                 }
                 else
                 {
@@ -464,6 +479,27 @@ namespace quantBacktest::script
                 if (o.text == "max_weight")
                 {
                     return "No asset weighs more than " + w(o, "maximum") + ".";
+                }
+                if (o.text == "neutral")
+                {
+                    const std::string &to = o.argument("to").text;
+                    const std::string how = program_.portfolio.text == "minimum_variance"
+                                                ? " as a constraint of the optimisation (ADR-015)"
+                                                : ", by taking the nearest portfolio with the same legs, signs and gross exposure (ADR-015)";
+                    if (to == "dollar")
+                    {
+                        return "Make the portfolio dollar neutral, its weights summing to zero" + how + ".";
+                    }
+                    if (to == "beta")
+                    {
+                        return "Make the portfolio beta neutral, its weights times " + inner(o.argument("by")) + " summing to zero" + how +
+                               "; an asset whose beta is not known is not held.";
+                    }
+                    return "Make the portfolio neutral within each sector of " + w(o, "by") + ", its weights summing to zero in each" + how + ".";
+                }
+                if (o.text == "max_gross")
+                {
+                    return "Scale the portfolio down when the sum of its absolute weights is above " + w(o, "maximum") + ".";
                 }
                 std::string text = sentenceCase(o.text) + ":";
                 for (const auto &[name, value] : o.arguments)

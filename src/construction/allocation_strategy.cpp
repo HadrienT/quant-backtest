@@ -4,6 +4,7 @@
 #include "quantBacktest/construction/optimizer.hpp"
 #include "quantBacktest/costs/cost_model.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <cstdio>
@@ -27,11 +28,46 @@ namespace quantBacktest
                     return "maximum Sharpe ratio";
                 case AllocationMethod::RiskParity:
                     return "risk parity (equal risk contribution)";
+                case AllocationMethod::LongShort:
+                    return "legs chosen on a score (Jegadeesh and Titman 1993)";
+                case AllocationMethod::RankWeights:
+                    return "rank weights of the score (Frazzini and Pedersen 2014, section 3.2)";
+                case AllocationMethod::Proportional:
+                    return "weights proportional to the score";
+            }
+            return "";
+        }
+
+        bool isSignal(AllocationMethod method)
+        {
+            return method == AllocationMethod::LongShort || method == AllocationMethod::RankWeights || method == AllocationMethod::Proportional;
+        }
+
+        const char *weightingName(LegWeighting weighting)
+        {
+            switch (weighting)
+            {
+                case LegWeighting::Equal:
+                    return "equal weights in each leg";
+                case LegWeighting::Rank:
+                    return "weights in each leg in proportion to the distance of the rank from the mean rank";
+                case LegWeighting::Proportional:
+                    return "weights in each leg in proportion to the distance of the score from the mean score";
             }
             return "";
         }
 
         constexpr Real kNaN = std::numeric_limits<Real>::quiet_NaN();
+
+        // Throws the same kind of error, with where it happened.
+        [[noreturn]] void rethrow(const Error &error, const std::string &where)
+        {
+            if (dynamic_cast<const Undefined *>(&error) != nullptr)
+            {
+                throw Undefined(std::string(error.what()) + where);
+            }
+            throw Error(std::string(error.what()) + where);
+        }
 
         // Forwards the first decision of a strategy, then nothing: buy and
         // hold of its first weights.
@@ -57,8 +93,25 @@ namespace quantBacktest
 
     } // namespace
 
+    void AssetSelection::signal(const MarketView &, std::span<const std::uint8_t>, SignalDay &) const
+    {
+        throw Error("this selection gives no score: a signal portfolio or a beta neutrality needs a strategy script");
+    }
+
+    bool AllocationConfig::sells_short() const noexcept
+    {
+        return min_weight < 0.0 || method == AllocationMethod::RankWeights || method == AllocationMethod::Proportional ||
+               (method == AllocationMethod::LongShort && short_leg);
+    }
+
     void check_against(const AllocationConfig &allocation, const BacktestConfig &backtest)
     {
+        // A negative minimum weight is refused by the engine at the first
+        // short order, as in B4.
+        if (isSignal(allocation.method) && allocation.sells_short() && !backtest.allow_short)
+        {
+            throw Error("a portfolio with a short leg sells short: the run must allow short selling");
+        }
         const std::optional<VolatilityTarget> &target = allocation.rebalancing.volatility_target;
         if (target && target->max_gross > 1.0 && !backtest.allow_borrowing)
         {
@@ -107,11 +160,46 @@ namespace quantBacktest
         {
             throw Error("the number of periods per year must be positive");
         }
+        if (isSignal(config.method) && !config.selection)
+        {
+            throw Error("a signal portfolio needs the scores of a strategy script");
+        }
+        if (isSignal(config.method) && config.min_weight != 0.0)
+        {
+            throw Error("a signal portfolio takes no minimum weight: its legs give the signs");
+        }
+        if (config.max_gross && !(*config.max_gross > 0.0))
+        {
+            throw Error("the largest gross exposure must be positive");
+        }
+        const Neutrality &neutral = config.neutral;
+        if (neutral.any())
+        {
+            if (config.method == AllocationMethod::MinimumVariance)
+            {
+                if (neutral.dollar || !neutral.sectors.empty())
+                {
+                    throw Error("a minimum-variance portfolio invests 100 %: it cannot be dollar or sector neutral, only beta neutral");
+                }
+            }
+            else if (!isSignal(config.method))
+            {
+                throw Error(std::string("a ") + methodName(config.method) + " portfolio cannot be made neutral: only a signal portfolio or a minimum-variance one");
+            }
+            else if (config.method == AllocationMethod::LongShort && !config.short_leg)
+            {
+                throw Error("a long leg alone cannot be neutral at its gross exposure: add a short leg");
+            }
+            if (neutral.beta && !config.selection)
+            {
+                throw Error("a beta neutrality needs the betas of a strategy script");
+            }
+        }
         const RebalancePolicy &policy = config.rebalancing;
         validate(policy, config.lookback);
         const bool redistributes = (policy.volatility_cap && policy.volatility_cap->action == CapAction::Redistribute) ||
                                    (policy.risk_contribution_cap && policy.risk_contribution_cap->action == CapAction::Redistribute);
-        if (config.min_weight < 0.0 && (redistributes || policy.risk_contribution_cap))
+        if (config.sells_short() && (redistributes || policy.risk_contribution_cap))
         {
             throw Error("the risk-contribution cap and the redistribution of a capped weight apply to long portfolios only: the minimum weight must be zero or more");
         }
@@ -133,9 +221,45 @@ namespace quantBacktest
         text += config_.expanding
                     ? ", estimated on every daily return up to the decision day (at least " + std::to_string(config_.lookback) + ")"
                     : ", estimated on the " + std::to_string(config_.lookback) + " daily returns that end on the decision day";
-        if (config_.method != AllocationMethod::RiskParity)
+        if (config_.method == AllocationMethod::LongShort)
+        {
+            text += std::string(", ") + (config_.short_leg ? "long and short legs" : "a long leg") + ", " + weightingName(config_.leg_weighting);
+        }
+        if (isSignal(config_.method))
+        {
+            char cap[64];
+            std::snprintf(cap, sizeof(cap), ", each weight at most %g %%", 100.0 * config_.max_weight);
+            text += cap;
+        }
+        else if (config_.method != AllocationMethod::RiskParity)
         {
             text += std::string(", ") + bounds;
+        }
+        if (config_.neutral.any())
+        {
+            std::string what;
+            const auto append = [&](const char *name)
+            { what += (what.empty() ? "" : ", ") + std::string(name); };
+            if (config_.neutral.dollar)
+            {
+                append("dollar");
+            }
+            if (config_.neutral.beta)
+            {
+                append("beta");
+            }
+            if (!config_.neutral.sectors.empty())
+            {
+                append("sector");
+            }
+            text += isSignal(config_.method) ? ", made " + what + " neutral by the nearest portfolio with the same legs and gross exposure"
+                                             : ", " + what + " neutral as a constraint of the optimisation";
+        }
+        if (config_.max_gross)
+        {
+            char cap[64];
+            std::snprintf(cap, sizeof(cap), ", gross exposure at most %g %%", 100.0 * *config_.max_gross);
+            text += cap;
         }
         text += ", " + quantBacktest::describe(config_.rebalancing);
         text += "; held: the assets quoted on every day of the window and in the universe on the decision day";
@@ -273,6 +397,23 @@ namespace quantBacktest
             }
             eligible = std::move(selected);
         }
+        // The scores, legs and betas of a script, on the assets that remain.
+        SignalDay day;
+        if (isSignal(config_.method) || config_.neutral.beta)
+        {
+            std::vector<std::uint8_t> flags(assets, 0);
+            for (const Index i : eligible)
+            {
+                flags[i] = 1;
+            }
+            config_.selection->signal(market, flags, day);
+            if (config_.neutral.beta)
+            {
+                // An asset whose beta is not known is not held.
+                std::erase_if(eligible, [&](Index i)
+                              { return std::isnan(day.beta[i]); });
+            }
+        }
         const Index n = eligible.size();
         if (n == 0)
         {
@@ -300,7 +441,18 @@ namespace quantBacktest
 
         std::vector<Real> weights;
         Real shrinkage = 0.0;
-        if (config_.method == AllocationMethod::EqualWeight)
+        if (isSignal(config_.method))
+        {
+            try
+            {
+                weights = signalWeights(day, eligible);
+            }
+            catch (const Error &error)
+            {
+                rethrow(error, " (" + std::to_string(n) + " assets on " + format_date(market.date(t)) + ")");
+            }
+        }
+        else if (config_.method == AllocationMethod::EqualWeight)
         {
             weights = equal_weights(n);
             if (weights.front() > config_.max_weight + 1e-12 || weights.front() < config_.min_weight - 1e-12)
@@ -318,7 +470,19 @@ namespace quantBacktest
                 switch (config_.method)
                 {
                     case AllocationMethod::MinimumVariance:
-                        weights = minimum_variance(covariance.view(), lower, upper);
+                        if (config_.neutral.beta)
+                        {
+                            std::vector<Real> beta(n);
+                            for (Index j = 0; j < n; ++j)
+                            {
+                                beta[j] = day.beta[eligible[j]];
+                            }
+                            weights = minimum_variance(covariance.view(), lower, upper, {beta.data(), 1, n}, std::vector<Real>{0.0});
+                        }
+                        else
+                        {
+                            weights = minimum_variance(covariance.view(), lower, upper);
+                        }
                         break;
                     case AllocationMethod::MaximumSharpe:
                         weights = maximum_sharpe(covariance.view(), mean_returns({excess.data(), window, n}), lower, upper);
@@ -330,7 +494,23 @@ namespace quantBacktest
             }
             catch (const Error &error)
             {
-                throw Error(std::string(error.what()) + " (" + std::to_string(n) + " assets on " + format_date(market.date(t)) + ")");
+                rethrow(error, " (" + std::to_string(n) + " assets on " + format_date(market.date(t)) + ")");
+            }
+        }
+        if (config_.max_gross)
+        {
+            Real gross = 0.0;
+            for (const Real w : weights)
+            {
+                gross += std::abs(w);
+            }
+            if (gross > *config_.max_gross)
+            {
+                const Real scale = *config_.max_gross / gross;
+                for (Real &w : weights)
+                {
+                    w *= scale;
+                }
             }
         }
 
@@ -391,6 +571,97 @@ namespace quantBacktest
         }
         target_ = target;
         emit(market, decision, std::move(target), false, std::move(reasons), sharpe, shrinkage, n);
+    }
+
+    std::vector<Real> AllocationStrategy::signalWeights(const SignalDay &day, std::span<const Index> eligible) const
+    {
+        const Index n = eligible.size();
+        std::vector<Real> score(n);
+        std::vector<std::int8_t> side(n, 0);
+        for (Index j = 0; j < n; ++j)
+        {
+            score[j] = day.score[eligible[j]];
+            if (!day.side.empty())
+            {
+                side[j] = day.side[eligible[j]];
+            }
+        }
+        std::vector<Real> w;
+        switch (config_.method)
+        {
+            case AllocationMethod::LongShort:
+                w = leg_weights(score, side, config_.leg_weighting, config_.long_at_top);
+                break;
+            case AllocationMethod::RankWeights:
+                w = rank_weights(score);
+                break;
+            default:
+                w = proportional_weights(score);
+                break;
+        }
+        // The neutralities, and the largest weight, by the nearest portfolio
+        // with the same legs and gross exposure (B13, section 3).
+        const Neutrality &neutral = config_.neutral;
+        bool longLeg = false;
+        bool shortLeg = false;
+        bool capped = false;
+        for (const Real x : w)
+        {
+            longLeg = longLeg || x > 0.0;
+            shortLeg = shortLeg || x < 0.0;
+            capped = capped || std::abs(x) > config_.max_weight;
+        }
+        if (!neutral.any() && !capped)
+        {
+            return w;
+        }
+        std::vector<Real> rows;
+        Index count = 0;
+        const auto row = [&](auto &&value)
+        {
+            for (Index j = 0; j < n; ++j)
+            {
+                rows.push_back(value(j));
+            }
+            ++count;
+        };
+        // Without a neutrality, capping keeps two legs balanced.
+        if (neutral.dollar || (!neutral.any() && longLeg && shortLeg))
+        {
+            row([](Index)
+                { return 1.0; });
+        }
+        if (neutral.beta)
+        {
+            for (Index j = 0; j < n; ++j)
+            {
+                if (w[j] != 0.0 && std::isnan(day.beta[eligible[j]]))
+                {
+                    throw Error("the beta of an asset of a leg is not known");
+                }
+            }
+            row([&](Index j)
+                { return w[j] != 0.0 ? day.beta[eligible[j]] : 0.0; });
+        }
+        if (!neutral.sectors.empty())
+        {
+            std::vector<std::int64_t> groups;
+            for (Index j = 0; j < n; ++j)
+            {
+                const std::int64_t g = neutral.sectors[eligible[j]];
+                if (g >= 0 && w[j] != 0.0 && std::find(groups.begin(), groups.end(), g) == groups.end())
+                {
+                    groups.push_back(g);
+                }
+            }
+            std::sort(groups.begin(), groups.end());
+            for (const std::int64_t g : groups)
+            {
+                row([&](Index j)
+                    { return neutral.sectors[eligible[j]] == g ? 1.0 : 0.0; });
+            }
+        }
+        return neutralize(w, count == 0 ? MatrixView{} : MatrixView{rows.data(), count, n}, config_.max_weight);
     }
 
     void AllocationStrategy::sizeFull(std::span<Real> weights, std::span<const Real> covariance, std::span<const Index> assets,
@@ -770,6 +1041,9 @@ namespace quantBacktest
         equal.min_weight = 0.0;
         equal.max_weight = 1.0;
         equal.selection.reset();
+        equal.short_leg = false;
+        equal.neutral = Neutrality{};
+        equal.max_gross.reset();
         AllocationStrategy equalWeight(equal);
         out.equal_weight = run_strategy(market, equalWeight, roots.get(), again, share(control, 1.0 / runs, 1.0 / runs));
 

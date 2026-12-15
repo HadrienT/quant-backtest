@@ -2341,6 +2341,7 @@ namespace
             d["sentence"] = e.sentence;
             d["script"] = e.script;
             d["fingerprint"] = e.fingerprint;
+            d["allow_short"] = e.allow_short;
             out.append(d);
         }
         return out;

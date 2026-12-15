@@ -3,6 +3,7 @@
 
 #include "quantBacktest/construction/futures_roots.hpp"
 #include "quantBacktest/construction/rebalance_policy.hpp"
+#include "quantBacktest/construction/signal_portfolio.hpp"
 #include "quantBacktest/core/run_control.hpp"
 #include "quantBacktest/core/types.hpp"
 #include "quantBacktest/engine/backtest.hpp"
@@ -24,6 +25,39 @@ namespace quantBacktest
         MinimumVariance,
         MaximumSharpe,
         RiskParity,
+        /// The portfolios of a signal (B13): legs chosen on a score, the
+        /// rank weights of Frazzini and Pedersen, weights proportional to the
+        /// score. They need the scores of a strategy script.
+        LongShort,
+        RankWeights,
+        Proportional,
+    };
+
+    /// What a strategy script gives a signal portfolio on one day.
+    struct SignalDay
+    {
+        /// One per asset, NaN for an asset that is not a candidate.
+        std::vector<Real> score;
+        /// For long_short: +1 in the long leg, -1 in the short leg, else 0.
+        std::vector<std::int8_t> side;
+        /// For a beta-neutral portfolio: the beta of each asset, NaN where it
+        /// is not known (such an asset is not held).
+        std::vector<Real> beta;
+    };
+
+    /// The neutralities of a portfolio (B13, section 3). A signal portfolio
+    /// is made neutral by the nearest portfolio with its legs and gross
+    /// exposure; a minimum-variance portfolio takes a beta of zero as one
+    /// more equality of its problem (ADR-015).
+    struct Neutrality
+    {
+        bool dollar = false;
+        bool beta = false;
+        /// One group per asset (negative: none): the net weight of each group
+        /// is zero. Empty: no sector neutrality.
+        std::vector<std::int64_t> sectors;
+
+        bool any() const noexcept { return dollar || beta || !sectors.empty(); }
     };
 
     enum class CovarianceEstimator
@@ -52,6 +86,11 @@ namespace quantBacktest
 
         /// What it selects, in English.
         virtual std::string describe() const = 0;
+
+        /// For a signal portfolio or a beta neutrality: the score, the legs
+        /// among the assets whose `flags` are set, and the betas on the day.
+        /// The default gives none and throws.
+        virtual void signal(const MarketView &market, std::span<const std::uint8_t> flags, SignalDay &day) const;
     };
 
     struct AllocationConfig
@@ -81,6 +120,19 @@ namespace quantBacktest
         /// Absent: every asset that can be held. Present: the method is
         /// applied to the assets it selects on each estimation.
         std::shared_ptr<const AssetSelection> selection;
+        /// For long_short: how the assets of a leg are weighted, whether it
+        /// has a short leg, and whether its long leg is chosen among the
+        /// highest scores.
+        LegWeighting leg_weighting = LegWeighting::Equal;
+        bool short_leg = false;
+        bool long_at_top = true;
+        Neutrality neutral;
+        /// The largest sum of absolute weights: a portfolio above it is
+        /// scaled down to it.
+        std::optional<Real> max_gross;
+
+        /// True when the portfolio may hold short positions.
+        bool sells_short() const noexcept;
     };
 
     /// What was decided on one rebalancing day.
@@ -136,6 +188,7 @@ namespace quantBacktest
       private:
         void estimate(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
         void checkTriggers(const MarketView &market, Decision &decision);
+        std::vector<Real> signalWeights(const SignalDay &day, std::span<const Index> eligible) const;
         void sizeFull(std::span<Real> weights, std::span<const Real> covariance, std::span<const Index> assets, std::vector<RebalanceReason> &reasons);
         bool emit(const MarketView &market, Decision &decision, std::vector<Real> weights, bool partial, std::vector<RebalanceReason> reasons, Real sharpe,
                   Real shrinkage, Index eligible);

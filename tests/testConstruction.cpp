@@ -3,6 +3,7 @@
 #include "quantBacktest/construction/allocation_strategy.hpp"
 #include "quantBacktest/construction/covariance.hpp"
 #include "quantBacktest/construction/optimizer.hpp"
+#include "quantBacktest/construction/signal_portfolio.hpp"
 #include "quantBacktest/core/error.hpp"
 #include "quantBacktest/core/random.hpp"
 #include "quantBacktest/metrics/cost_report.hpp"
@@ -679,6 +680,97 @@ namespace quantBacktest
         // A long leg alone cannot be dollar neutral at the same gross.
         const std::vector<Real> longOnly = {0.5, 0.5, 0.0, 0.0};
         EXPECT_THROW(neutralize(longOnly, {ones.data(), 1, 4}, 1.0), Undefined);
+    }
+
+    // ---- Signal portfolios (B13) ----
+
+    // Frazzini and Pedersen (2014), equation 16, by hand: four candidates
+    // with ranks 1 to 4 around a mean of 2.5.
+    TEST(RankWeights, FollowFrazziniAndPedersen)
+    {
+        const Real nan = std::numeric_limits<Real>::quiet_NaN();
+        const std::vector<Real> w = rank_weights(std::vector<Real>{3.0, 1.0, 2.0, nan, 5.0});
+        EXPECT_EQ(w, (std::vector<Real>{0.25, -0.75, -0.25, 0.0, 0.75}));
+        // Ties take their average rank: 1.5, 1.5, 3.5, 3.5.
+        EXPECT_EQ(rank_weights(std::vector<Real>{1.0, 1.0, 2.0, 2.0}), (std::vector<Real>{-0.5, -0.5, 0.5, 0.5}));
+        // Nothing to rank, or no dispersion: no portfolio that day.
+        EXPECT_THROW(rank_weights(std::vector<Real>{1.0, nan}), Undefined);
+        EXPECT_THROW(rank_weights(std::vector<Real>{2.0, 2.0, 2.0}), Undefined);
+    }
+
+    // The weights sum to zero, each leg to one, and only the order of the
+    // scores matters: a monotone transform gives the same weights, bit for bit.
+    TEST(RankWeights, AreInvariantToAMonotoneTransformOfTheScore)
+    {
+        std::mt19937_64 rng(23);
+        std::normal_distribution<Real> normal(0.0, 1.0);
+        for (const Index n : {Index{2}, Index{7}, Index{100}, Index{501}})
+        {
+            std::vector<Real> score(n);
+            std::vector<Real> transformed(n);
+            for (Index i = 0; i < n; ++i)
+            {
+                score[i] = std::round(4.0 * normal(rng)) / 4.0; // with ties
+                transformed[i] = std::exp(score[i]) * 3.0 - 7.0;
+            }
+            const std::vector<Real> w = rank_weights(score);
+            EXPECT_EQ(w, rank_weights(transformed)) << n;
+            Real longLeg = 0.0;
+            Real shortLeg = 0.0;
+            for (const Real x : w)
+            {
+                (x > 0.0 ? longLeg : shortLeg) += x;
+            }
+            EXPECT_NEAR(longLeg, 1.0, 1e-14) << n;
+            EXPECT_NEAR(shortLeg, -1.0, 1e-14) << n;
+            // Higher score, at least as much weight.
+            for (Index i = 0; i < n; ++i)
+            {
+                for (Index j = 0; j < n; ++j)
+                {
+                    if (score[i] > score[j])
+                    {
+                        ASSERT_GT(w[i], w[j]);
+                    }
+                }
+            }
+        }
+    }
+
+    TEST(LegWeights, WeighEachLegToOne)
+    {
+        const Real nan = std::numeric_limits<Real>::quiet_NaN();
+        // Six candidates, mean score 3.5, mean rank 3.5; long the top two,
+        // short the bottom two.
+        const std::vector<Real> score = {6.0, 5.0, 4.0, 3.0, 2.0, 0.0, nan};
+        const std::vector<std::int8_t> side = {1, 1, 0, 0, -1, -1, 0};
+        EXPECT_EQ(leg_weights(score, side, LegWeighting::Equal, true), (std::vector<Real>{0.5, 0.5, 0.0, 0.0, -0.5, -0.5, 0.0}));
+        // Ranks 6, 5 above 3.5: 2.5 and 1.5; ranks 2, 1 below: 1.5 and 2.5.
+        EXPECT_EQ(leg_weights(score, side, LegWeighting::Rank, true), (std::vector<Real>{0.625, 0.375, 0.0, 0.0, -0.375, -0.625, 0.0}));
+        // Scores 6, 5 above 3.33: 2.67, 1.67; 2, 0 below: 1.33, 3.33.
+        const std::vector<Real> p = leg_weights(score, side, LegWeighting::Proportional, true);
+        const Real mean = 20.0 / 6.0;
+        EXPECT_NEAR(p[0], (6.0 - mean) / (11.0 - 2.0 * mean), 1e-15);
+        EXPECT_NEAR(p[5], -(mean - 0.0) / (2.0 * mean - 2.0), 1e-15);
+        // An asset of a leg on the other side of the mean weighs zero.
+        const std::vector<std::int8_t> wide = {1, 1, 1, 1, 0, -1, 0};
+        const std::vector<Real> r = leg_weights(score, wide, LegWeighting::Rank, true);
+        EXPECT_EQ(r[3], 0.0);
+        EXPECT_GT(r[2], 0.0);
+        // Long the lowest scores (long=bottom): the most extreme is the lowest.
+        const std::vector<std::int8_t> low = {-1, 0, 0, 0, 1, 1, 0};
+        const std::vector<Real> b = leg_weights(score, low, LegWeighting::Rank, false);
+        EXPECT_GT(b[5], b[4]);
+        EXPECT_EQ(b[0], -1.0);
+        // An empty long leg: no portfolio that day.
+        EXPECT_THROW(leg_weights(score, std::vector<std::int8_t>(7, 0), LegWeighting::Equal, true), Undefined);
+    }
+
+    TEST(ProportionalWeights, SplitTheScoreIntoTwoLegs)
+    {
+        EXPECT_EQ(proportional_weights(std::vector<Real>{3.0, 1.0, -2.0, 0.0, -2.0}), (std::vector<Real>{0.75, 0.25, -0.5, 0.0, -0.5}));
+        EXPECT_EQ(proportional_weights(std::vector<Real>{1.0, 3.0}), (std::vector<Real>{0.25, 0.75}));
+        EXPECT_THROW(proportional_weights(std::vector<Real>{0.0, std::numeric_limits<Real>::quiet_NaN()}), Undefined);
     }
 
     // ---- Maximum Sharpe ----
