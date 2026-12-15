@@ -82,6 +82,7 @@ add_library(quantBacktest
   src/script/canonical.cpp
   src/script/read_back.cpp
   src/script/catalogue.cpp
+  src/script/interpreter.cpp
 )
 
 set_target_properties(quantBacktest PROPERTIES

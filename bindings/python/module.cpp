@@ -20,6 +20,7 @@
 #include "quantBacktest/report/strategy_report.hpp"
 #include "quantBacktest/risk_models/pla_test.hpp"
 #include "quantBacktest/risk_models/var_backtest.hpp"
+#include "quantBacktest/script/interpreter.hpp"
 #include "quantBacktest/script/operators.hpp"
 #include "quantBacktest/script/strategy_script.hpp"
 #include "quantBacktest/validation/cpcv.hpp"
@@ -962,28 +963,13 @@ namespace
     }
 
     // The parameters are in the order of the py::arg list at the bottom.
-    py::dict runAllocation(const py::object &dates, const Array &close,
-                           const std::string &method, std::size_t lookback, const py::object &rebalance, double initialCapital, double proportionalCost,
-                           const py::object &rebalanceAnchor, const py::object &triggers, double minTrade, std::size_t cooldown,
-                           const std::optional<Array> &open, const std::optional<Array> &high, const std::optional<Array> &low, const std::optional<Array> &volume,
-                           const Members &universe, const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate,
-                           const py::object &dividends, const py::object &splits,
-                           const std::string &covariance, bool expanding, double minWeight, double maxWeight,
-                           const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares,
-                           const py::object &spreadEstimator, std::size_t spreadWindow, std::size_t spreadMinPairs,
-                           const py::object &impactCoefficient, std::size_t impactWindow,
-                           const py::object &instruments, const std::optional<Array> &initialMarginTable, const std::optional<Array> &maintenanceMarginTable,
-                           const py::object &costPerUnit, const py::object &futuresRoots, const py::object &rollDays,
-                           double periodsPerYear, const Callback &progress, const Callback &cancel)
+    // The run of an allocation and its comparison points, as run_allocation
+    // and run_strategy return it.
+    py::dict allocationRun(const Setup &setup, const qb::AllocationConfig &allocation, const py::object &futuresRoots, const py::object &rollDays,
+                           std::size_t startIndex, double periodsPerYear, const Callback &progress, const Callback &cancel)
     {
-        const Setup setup(dates, close, open, high, low, volume, universe, cashRate, borrowRate, dividends, splits, initialCapital, proportionalCost,
-                          timing, extraLagDays, startIndex, allowBorrowing, allowShort, wholeShares, spreadEstimator, spreadWindow, spreadMinPairs,
-                          impactCoefficient, impactWindow, instruments, initialMarginTable, maintenanceMarginTable, costPerUnit);
         const qb::MarketData &market = setup.market;
         const qb::BacktestConfig &backtest = setup.backtest;
-        const qb::AllocationConfig allocation = toAllocation(method, lookback, toPolicy(rebalance, rebalanceAnchor, triggers, minTrade, cooldown), covariance,
-                                                             expanding, minWeight, maxWeight, periodsPerYear);
-
         const std::optional<qb::FuturesBook> book = toFuturesBook(futuresRoots, rollDays);
         const Control control(progress, cancel);
         qb::ComparedRuns runs;
@@ -1055,6 +1041,29 @@ namespace
         return out;
     }
 
+    py::dict runAllocation(const py::object &dates, const Array &close,
+                           const std::string &method, std::size_t lookback, const py::object &rebalance, double initialCapital, double proportionalCost,
+                           const py::object &rebalanceAnchor, const py::object &triggers, double minTrade, std::size_t cooldown,
+                           const std::optional<Array> &open, const std::optional<Array> &high, const std::optional<Array> &low, const std::optional<Array> &volume,
+                           const Members &universe, const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate,
+                           const py::object &dividends, const py::object &splits,
+                           const std::string &covariance, bool expanding, double minWeight, double maxWeight,
+                           const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares,
+                           const py::object &spreadEstimator, std::size_t spreadWindow, std::size_t spreadMinPairs,
+                           const py::object &impactCoefficient, std::size_t impactWindow,
+                           const py::object &instruments, const std::optional<Array> &initialMarginTable, const std::optional<Array> &maintenanceMarginTable,
+                           const py::object &costPerUnit, const py::object &futuresRoots, const py::object &rollDays,
+                           double periodsPerYear, const Callback &progress, const Callback &cancel)
+    {
+        const Setup setup(dates, close, open, high, low, volume, universe, cashRate, borrowRate, dividends, splits, initialCapital, proportionalCost,
+                          timing, extraLagDays, startIndex, allowBorrowing, allowShort, wholeShares, spreadEstimator, spreadWindow, spreadMinPairs,
+                          impactCoefficient, impactWindow, instruments, initialMarginTable, maintenanceMarginTable, costPerUnit);
+        const qb::AllocationConfig allocation = toAllocation(method, lookback, toPolicy(rebalance, rebalanceAnchor, triggers, minTrade, cooldown), covariance,
+                                                             expanding, minWeight, maxWeight, periodsPerYear);
+
+        return allocationRun(setup, allocation, futuresRoots, rollDays, startIndex, periodsPerYear, progress, cancel);
+    }
+
     // ---- The decision at one date (B9) ----
 
     // The first `rows` rows of an optional array.
@@ -1104,6 +1113,57 @@ namespace
     }
 
     // The parameters are in the order of the py::arg list at the bottom.
+    // The decision at one date, as decision_at and decide_strategy return it.
+    py::dict decisionOutput(const qb::DecisionAt &d, const std::vector<qb::Date> &all, const py::object &assets)
+    {
+        const py::list names = columnNames(d.columns, assets, d.held.size());
+        const bool named = !assets.is_none() || !d.columns.empty();
+        py::dict out;
+        out["as_of"] = py::module_::import("numpy").attr("datetime64")(qb::format_date(d.as_of), "D");
+        out["rebalances"] = d.rebalances;
+        out["columns"] = names;
+        out["held"] = toArray(d.held);
+        out["held_by_asset"] = byAsset(d.held, names, named);
+        if (d.rebalances)
+        {
+            const qb::AllocationRecord &r = *d.record;
+            py::list untouched;
+            for (std::size_t i = 0; i < r.weights.size(); ++i)
+            {
+                if (std::isnan(r.weights[i]))
+                {
+                    untouched.append(names[i]);
+                }
+            }
+            out["weights"] = toArray(r.weights);
+            out["weights_by_asset"] = byAsset(r.weights, names, named);
+            out["untouched"] = untouched;
+            out["reasons"] = toReasons(r.reasons);
+            out["eligible"] = r.eligible;
+            out["in_sample_sharpe"] = r.in_sample_sharpe;
+            out["shrinkage"] = r.shrinkage;
+        }
+        else
+        {
+            for (const char *key : {"weights", "weights_by_asset", "untouched", "eligible", "in_sample_sharpe", "shrinkage"})
+            {
+                out[key] = py::none();
+            }
+            out["reasons"] = py::list();
+        }
+        py::dict conventions = toConventions(d.run.conventions, d.description);
+        conventions["decision"] = "taken after the close of " + qb::format_date(d.as_of) + " with the data up to that close, by replaying the strategy from " +
+                                  qb::format_date(all.front()) + ": the state of its calendar and of its triggers is that of the backtest on that day";
+        out["conventions"] = conventions;
+        out["quality"] = toQuality(d.run.quality);
+        const qb::BuildInfo &b = qb::build_info();
+        py::dict info;
+        info["version"] = std::string(b.version);
+        info["git_sha"] = std::string(b.git_sha);
+        out["build_info"] = info;
+        return out;
+    }
+
     py::dict decisionAt(const py::object &dates, const Array &close, const py::object &asOf,
                         const std::string &method, std::size_t lookback, const py::object &rebalance, double initialCapital, double proportionalCost,
                         const py::object &rebalanceAnchor, const py::object &triggers, double minTrade, std::size_t cooldown, const py::object &assets,
@@ -1159,52 +1219,7 @@ namespace
             d = qb::decide_at(setup.market, allocation, setup.backtest, control.get(), book ? &*book : nullptr);
         }
 
-        const py::list names = columnNames(d.columns, assets, d.held.size());
-        const bool named = !assets.is_none() || !d.columns.empty();
-        py::dict out;
-        out["as_of"] = py::module_::import("numpy").attr("datetime64")(qb::format_date(d.as_of), "D");
-        out["rebalances"] = d.rebalances;
-        out["columns"] = names;
-        out["held"] = toArray(d.held);
-        out["held_by_asset"] = byAsset(d.held, names, named);
-        if (d.rebalances)
-        {
-            const qb::AllocationRecord &r = *d.record;
-            py::list untouched;
-            for (std::size_t i = 0; i < r.weights.size(); ++i)
-            {
-                if (std::isnan(r.weights[i]))
-                {
-                    untouched.append(names[i]);
-                }
-            }
-            out["weights"] = toArray(r.weights);
-            out["weights_by_asset"] = byAsset(r.weights, names, named);
-            out["untouched"] = untouched;
-            out["reasons"] = toReasons(r.reasons);
-            out["eligible"] = r.eligible;
-            out["in_sample_sharpe"] = r.in_sample_sharpe;
-            out["shrinkage"] = r.shrinkage;
-        }
-        else
-        {
-            for (const char *key : {"weights", "weights_by_asset", "untouched", "eligible", "in_sample_sharpe", "shrinkage"})
-            {
-                out[key] = py::none();
-            }
-            out["reasons"] = py::list();
-        }
-        py::dict conventions = toConventions(d.run.conventions, d.description);
-        conventions["decision"] = "taken after the close of " + qb::format_date(d.as_of) + " with the data up to that close, by replaying the strategy from " +
-                                  qb::format_date(all.front()) + ": the state of its calendar and of its triggers is that of the backtest on that day";
-        out["conventions"] = conventions;
-        out["quality"] = toQuality(d.run.quality);
-        const qb::BuildInfo &b = qb::build_info();
-        py::dict info;
-        info["version"] = std::string(b.version);
-        info["git_sha"] = std::string(b.git_sha);
-        out["build_info"] = info;
-        return out;
+        return decisionOutput(d, all, assets);
     }
 
     // ---- Validation: a table of returns, one column per configuration ----
@@ -2329,6 +2344,260 @@ namespace
         return out;
     }
 
+    // The tables a script reads beyond prices, copied from Python and cut to
+    // their first `rows` dates (the decision at a date cuts them, as it cuts
+    // the prices).
+    struct ScriptTables
+    {
+        std::vector<std::string> universeNames;
+        std::vector<std::vector<std::uint8_t>> members;
+        std::vector<std::string> factorNames;
+        std::vector<std::vector<double>> factors;
+        std::vector<std::string> groupNames;
+        std::vector<std::vector<std::int64_t>> groups;
+        std::vector<std::string> fundamentalNames;
+        std::vector<std::vector<std::size_t>> fundamentalAssets;
+        std::vector<std::vector<qb::Date>> fundamentalFiled;
+        std::vector<std::vector<double>> fundamentalValues;
+        qs::ScriptData data;
+
+        ScriptTables(const py::object &universes, const py::object &factorTables, const py::object &groupTables, const py::object &fundamentals,
+                     std::size_t days, std::size_t rows, std::size_t assets)
+        {
+            for (const auto &[name, table] : dictOf(universes, "universes"))
+            {
+                const auto array = py::cast<py::array_t<std::uint8_t, py::array::c_style | py::array::forcecast>>(table);
+                if (array.ndim() != 2 || static_cast<std::size_t>(array.shape(0)) != days || static_cast<std::size_t>(array.shape(1)) != assets)
+                {
+                    throw qb::Error("the universe \"" + name + "\" must be a two-dimensional array, one row per date and one column per asset");
+                }
+                universeNames.push_back(name);
+                members.emplace_back(array.data(), array.data() + rows * assets);
+            }
+            for (const auto &[name, table] : dictOf(factorTables, "factors"))
+            {
+                const Array array = py::cast<Array>(table);
+                if (array.ndim() != 1 || static_cast<std::size_t>(array.shape(0)) != days)
+                {
+                    throw qb::Error("the factor \"" + name + "\" must be a one-dimensional array, one value per date");
+                }
+                factorNames.push_back(name);
+                factors.emplace_back(array.data(), array.data() + rows);
+            }
+            for (const auto &[name, table] : dictOf(groupTables, "groups"))
+            {
+                const auto array = py::cast<py::array_t<std::int64_t, py::array::c_style | py::array::forcecast>>(table);
+                if (array.ndim() != 1 || static_cast<std::size_t>(array.shape(0)) != assets)
+                {
+                    throw qb::Error("the groups \"" + name + "\" must be a one-dimensional array of integers, one per asset");
+                }
+                groupNames.push_back(name);
+                groups.emplace_back(array.data(), array.data() + assets);
+            }
+            for (const auto &[name, table] : dictOf(fundamentals, "fundamentals"))
+            {
+                std::vector<std::size_t> which;
+                std::vector<qb::Date> filed;
+                std::vector<double> values;
+                readEvents(table, ("fundamentals \"" + name + "\"").c_str(), which, filed, values);
+                fundamentalNames.push_back(name);
+                fundamentalAssets.push_back(std::move(which));
+                fundamentalFiled.push_back(std::move(filed));
+                fundamentalValues.push_back(std::move(values));
+            }
+            // The spans, once every vector is in place.
+            for (std::size_t k = 0; k < universeNames.size(); ++k)
+            {
+                data.universes.push_back({universeNames[k], members[k]});
+            }
+            for (std::size_t k = 0; k < factorNames.size(); ++k)
+            {
+                data.factors.push_back({factorNames[k], factors[k]});
+            }
+            for (std::size_t k = 0; k < groupNames.size(); ++k)
+            {
+                data.groups.push_back({groupNames[k], groups[k]});
+            }
+            for (std::size_t k = 0; k < fundamentalNames.size(); ++k)
+            {
+                data.fundamentals.push_back({fundamentalNames[k], fundamentalAssets[k], fundamentalFiled[k], fundamentalValues[k]});
+            }
+        }
+
+        // The universe of the run, as the Setup takes it.
+        Members universe(const std::string &name, std::size_t rows, std::size_t assets) const
+        {
+            if (name == "all")
+            {
+                return std::nullopt;
+            }
+            for (std::size_t k = 0; k < universeNames.size(); ++k)
+            {
+                if (universeNames[k] == name)
+                {
+                    py::array_t<bool, py::array::c_style | py::array::forcecast> out({static_cast<py::ssize_t>(rows), static_cast<py::ssize_t>(assets)});
+                    for (std::size_t j = 0; j < rows * assets; ++j)
+                    {
+                        out.mutable_data()[j] = members[k][j] != 0;
+                    }
+                    return out;
+                }
+            }
+            return std::nullopt;
+        }
+
+      private:
+        static std::vector<std::pair<std::string, py::object>> dictOf(const py::object &given, const char *what)
+        {
+            std::vector<std::pair<std::string, py::object>> out;
+            if (given.is_none())
+            {
+                return out;
+            }
+            if (!py::isinstance<py::dict>(given))
+            {
+                throw qb::Error(std::string("'") + what + "' must be a dictionary from a name to its table");
+            }
+            for (const auto &item : py::cast<py::dict>(given))
+            {
+                out.emplace_back(py::cast<std::string>(item.first), py::reinterpret_borrow<py::object>(item.second));
+            }
+            return out;
+        }
+    };
+
+    const char *timingName(qb::ExecutionTiming timing)
+    {
+        switch (timing)
+        {
+            case qb::ExecutionTiming::NextOpen:
+                return "next_open";
+            case qb::ExecutionTiming::SameClose:
+                return "same_close";
+            default:
+                return "next_close";
+        }
+    }
+
+    py::object spreadName(const std::optional<qb::SpreadEstimator> &estimator)
+    {
+        if (!estimator)
+        {
+            return py::none();
+        }
+        return py::str(*estimator == qb::SpreadEstimator::AbdiRanaldo ? "abdi_ranaldo" : "corwin_schultz");
+    }
+
+    py::object impactOf(const qs::ScriptPlan &plan)
+    {
+        return plan.impact_coefficient ? py::object(py::float_(*plan.impact_coefficient)) : py::object(py::none());
+    }
+
+    // What every result of a script carries: its identity and its words.
+    void stamp(py::dict &out, const qs::Validation &v)
+    {
+        out["fingerprint"] = v.fingerprint;
+        out["canonical"] = v.canonical;
+        out["read_back"] = v.read_back;
+        out["warm_up"] = toWarmUp(v.program->warm_up);
+    }
+
+    qs::Validation checked(const std::string &script, bool allowShort, bool allowBorrowing)
+    {
+        qs::CheckOptions options;
+        options.allow_short = allowShort;
+        options.allow_borrowing = allowBorrowing;
+        qs::Validation v = qs::validate(script, options);
+        if (!v.ok)
+        {
+            refuse(v.errors);
+        }
+        return v;
+    }
+
+    // The parameters are in the order of the py::arg list at the bottom.
+    py::dict runStrategy(const std::string &script, const py::object &dates, const Array &close, double initialCapital,
+                         const std::optional<Array> &open, const std::optional<Array> &high, const std::optional<Array> &low, const std::optional<Array> &volume,
+                         const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate, const py::object &dividends, const py::object &splits,
+                         const py::object &universes, const py::object &factors, const py::object &groups, const py::object &fundamentals,
+                         std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares,
+                         const py::object &instruments, const std::optional<Array> &initialMarginTable, const std::optional<Array> &maintenanceMarginTable,
+                         const py::object &costPerUnit, const py::object &futuresRoots, const py::object &rollDays,
+                         double periodsPerYear, const Callback &progress, const Callback &cancel)
+    {
+        const qs::Validation v = checked(script, allowShort, allowBorrowing);
+        const std::vector<qb::Date> days = toDates(dates, "dates");
+        const std::size_t assets = close.ndim() == 2 ? static_cast<std::size_t>(close.shape(1)) : 0;
+        const ScriptTables tables(universes, factors, groups, fundamentals, days.size(), days.size(), assets);
+        const qs::ScriptPlan plan = qs::plan(*v.program, tables.data, assets, days, periodsPerYear);
+        const Setup setup(dates, close, open, high, low, volume, tables.universe(plan.universe, days.size(), assets), cashRate, borrowRate, dividends, splits,
+                          initialCapital, plan.proportional_cost, timingName(plan.timing), plan.extra_lag_days, startIndex, allowBorrowing, allowShort, wholeShares,
+                          spreadName(plan.spread), plan.spread_window, plan.spread_min_pairs, impactOf(plan), plan.impact_window, instruments, initialMarginTable,
+                          maintenanceMarginTable, costPerUnit);
+        py::dict out = allocationRun(setup, plan.allocation, futuresRoots, rollDays, startIndex, periodsPerYear, progress, cancel);
+        stamp(out, v);
+        const py::dict allocations = out["allocations"];
+        const py::object first = allocations["dates"];
+        out["first_decision"] = py::len(first) > 0 ? py::object(first[py::int_(0)]) : py::object(py::none());
+        return out;
+    }
+
+    // The parameters are in the order of the py::arg list at the bottom.
+    py::dict decideStrategy(const std::string &script, const py::object &dates, const Array &close, const py::object &asOf, double initialCapital,
+                            const py::object &assets, const std::optional<Array> &open, const std::optional<Array> &high, const std::optional<Array> &low,
+                            const std::optional<Array> &volume, const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate,
+                            const py::object &dividends, const py::object &splits,
+                            const py::object &universes, const py::object &factors, const py::object &groups, const py::object &fundamentals,
+                            std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares,
+                            const py::object &instruments, const std::optional<Array> &initialMarginTable, const std::optional<Array> &maintenanceMarginTable,
+                            const py::object &costPerUnit, const py::object &futuresRoots, const py::object &rollDays,
+                            double periodsPerYear, const Callback &progress, const Callback &cancel)
+    {
+        const qs::Validation v = checked(script, allowShort, allowBorrowing);
+        // Only the rows up to the decision day reach the engine, the tables
+        // of the script included.
+        const std::vector<qb::Date> all = toDates(dates, "dates");
+        const qb::Date day = toDate(asOf, "as_of");
+        const auto found = std::lower_bound(all.begin(), all.end(), day);
+        if (found == all.end() || *found != day)
+        {
+            throw qb::Error("as_of " + qb::format_date(day) +
+                            " is not a date of the data: a decision is taken after the close of a trading day, with the data up to it");
+        }
+        const std::size_t rows = static_cast<std::size_t>(found - all.begin()) + 1;
+        if (startIndex >= rows)
+        {
+            throw qb::Error("'start_index' is after as_of: the book does not exist yet on that day");
+        }
+        const std::size_t columns = close.ndim() == 2 ? static_cast<std::size_t>(close.shape(1)) : 0;
+        if (!assets.is_none() && py::len(assets) != columns)
+        {
+            throw qb::Error("'assets' must name every column of 'close', in order: " + std::to_string(py::len(assets)) + " names for " +
+                            std::to_string(columns) + " columns");
+        }
+        const ScriptTables tables(universes, factors, groups, fundamentals, all.size(), rows, columns);
+        const std::vector<qb::Date> cut(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(rows));
+        const qs::ScriptPlan plan = qs::plan(*v.program, tables.data, columns, cut, periodsPerYear);
+
+        const py::object cutDates = dates.attr("__getitem__")(py::slice(0, static_cast<py::ssize_t>(rows), 1));
+        const Array cutClose = *head(std::optional<Array>(close), rows);
+        const Setup setup(cutDates, cutClose, head(open, rows), head(high, rows), head(low, rows), head(volume, rows), tables.universe(plan.universe, rows, columns),
+                          head(cashRate, rows), head(borrowRate, rows), dividends, splits, initialCapital, plan.proportional_cost, timingName(plan.timing),
+                          plan.extra_lag_days, startIndex, allowBorrowing, allowShort, wholeShares, spreadName(plan.spread), plan.spread_window,
+                          plan.spread_min_pairs, impactOf(plan), plan.impact_window, instruments, head(initialMarginTable, rows),
+                          head(maintenanceMarginTable, rows), costPerUnit);
+        const std::optional<qb::FuturesBook> book = toFuturesBook(futuresRoots, rollDays);
+        const Control control(progress, cancel);
+        qb::DecisionAt d;
+        {
+            const py::gil_scoped_release release;
+            d = qb::decide_at(setup.market, plan.allocation, setup.backtest, control.get(), book ? &*book : nullptr);
+        }
+        py::dict out = decisionOutput(d, all, assets);
+        stamp(out, v);
+        return out;
+    }
+
 } // namespace
 
 PYBIND11_MODULE(quantbacktest, m)
@@ -2378,6 +2647,42 @@ PYBIND11_MODULE(quantbacktest, m)
     m.def("strategy_corpus", &strategyCorpus,
           "The evaluation set of the assistant: [{sentence, script, fingerprint}]. A\n"
           "translation of the sentence is right when its fingerprint is the one given.");
+
+    m.def("run_strategy", &runStrategy,
+          py::arg("script"), py::arg("dates"), py::arg("close"),
+          py::kw_only(),
+          py::arg("initial_capital"),
+          py::arg("open") = py::none(), py::arg("high") = py::none(), py::arg("low") = py::none(), py::arg("volume") = py::none(),
+          py::arg("cash_rate") = py::none(), py::arg("borrow_rate") = py::none(), py::arg("dividends") = py::none(), py::arg("splits") = py::none(),
+          py::arg("universes") = py::none(), py::arg("factors") = py::none(), py::arg("groups") = py::none(), py::arg("fundamentals") = py::none(),
+          py::arg("start_index") = 0, py::arg("allow_borrowing") = false, py::arg("allow_short") = false, py::arg("whole_shares") = false,
+          py::arg("instruments") = py::none(), py::arg("initial_margin_table") = py::none(), py::arg("maintenance_margin_table") = py::none(),
+          py::arg("cost_per_unit") = py::none(), py::arg("futures_roots") = py::none(), py::arg("roll_days_before_expiry") = py::none(),
+          py::arg("periods_per_year") = 252.0, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
+          "Runs a strategy script: the same dictionary as run_allocation, plus fingerprint,\n"
+          "canonical, read_back, warm_up and first_decision. The script declares the method,\n"
+          "the calendar, the triggers, the execution and the costs; the call gives the data and\n"
+          "what the account allows. An invalid script raises Error with every located error.\n\n"
+          "universes: {name: bool array (dates, assets)}; the script's universe is one of them,\n"
+          "or 'all'. factors: {name: daily returns (dates,)}. groups: {name: int array (assets,),\n"
+          "negative for no group}. fundamentals: {name: (assets, filed dates, values)}, a value\n"
+          "being read only from its filing date on.");
+
+    m.def("decide_strategy", &decideStrategy,
+          py::arg("script"), py::arg("dates"), py::arg("close"),
+          py::kw_only(),
+          py::arg("as_of"), py::arg("initial_capital"), py::arg("assets") = py::none(),
+          py::arg("open") = py::none(), py::arg("high") = py::none(), py::arg("low") = py::none(), py::arg("volume") = py::none(),
+          py::arg("cash_rate") = py::none(), py::arg("borrow_rate") = py::none(), py::arg("dividends") = py::none(), py::arg("splits") = py::none(),
+          py::arg("universes") = py::none(), py::arg("factors") = py::none(), py::arg("groups") = py::none(), py::arg("fundamentals") = py::none(),
+          py::arg("start_index") = 0, py::arg("allow_borrowing") = false, py::arg("allow_short") = false, py::arg("whole_shares") = false,
+          py::arg("instruments") = py::none(), py::arg("initial_margin_table") = py::none(), py::arg("maintenance_margin_table") = py::none(),
+          py::arg("cost_per_unit") = py::none(), py::arg("futures_roots") = py::none(), py::arg("roll_days_before_expiry") = py::none(),
+          py::arg("periods_per_year") = 252.0, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
+          "The decision of a strategy script after the close of as_of, as decision_at gives it\n"
+          "for a built-in method, plus fingerprint, canonical, read_back and warm_up: the rows\n"
+          "after as_of, of the prices and of the tables of the script, are cut before they\n"
+          "reach the engine.");
 
     m.def("fingerprint", &fingerprint,
           "SHA-256 of the given numpy arrays (type, shape and bytes, in order), as 64\n"

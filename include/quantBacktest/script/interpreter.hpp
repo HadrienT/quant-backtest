@@ -1,0 +1,103 @@
+#ifndef QUANTBACKTEST_SCRIPT_INTERPRETER_HPP
+#define QUANTBACKTEST_SCRIPT_INTERPRETER_HPP
+
+#include "quantBacktest/construction/allocation_strategy.hpp"
+#include "quantBacktest/costs/spread_estimators.hpp"
+#include "quantBacktest/engine/backtest.hpp"
+#include "quantBacktest/script/program.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace quantBacktest::script
+{
+
+    /// The accounting figures of one name, one row per filing: the asset, the
+    /// date the figure became public (its filing date), and its value. A
+    /// figure is read on a day only if it was filed on or before that day.
+    struct FundamentalTable
+    {
+        std::string name;
+        std::span<const Index> asset;
+        std::span<const Date> filed;
+        std::span<const Real> value;
+    };
+
+    /// The daily return of a factor, one value per date of the market.
+    struct FactorSeries
+    {
+        std::string name;
+        std::span<const Real> values;
+    };
+
+    /// A group of each asset (a sector), one per asset; a negative group is
+    /// "no group": the asset is left out of the cross-sections taken within
+    /// those groups.
+    struct GroupTable
+    {
+        std::string name;
+        std::span<const std::int64_t> group;
+    };
+
+    /// The members of a universe, one flag per date and asset, row-major.
+    struct UniverseTable
+    {
+        std::string name;
+        std::span<const std::uint8_t> members;
+    };
+
+    /// The data a script reads beyond prices, as plain tables. Not owned: the
+    /// arrays must outlive the run.
+    struct ScriptData
+    {
+        std::vector<FundamentalTable> fundamentals;
+        std::vector<FactorSeries> factors;
+        std::vector<GroupTable> groups;
+        std::vector<UniverseTable> universes;
+    };
+
+    /// What a script asks of the engine: the allocation (method, calendar,
+    /// triggers, caps and selection of assets), the execution and the costs.
+    struct ScriptPlan
+    {
+        AllocationConfig allocation;
+        /// "all", or the name of a table of `ScriptData::universes`, which
+        /// is then the universe of the run.
+        std::string universe = "all";
+        ExecutionTiming timing = ExecutionTiming::NextClose;
+        Index extra_lag_days = 0;
+        Real proportional_cost = 0.0;
+        std::optional<SpreadEstimator> spread;
+        Index spread_window = 21;
+        Index spread_min_pairs = 10;
+        std::optional<Real> impact_coefficient;
+        Index impact_window = 21;
+    };
+
+    /// Turns a checked program into what the engine runs, against the data it
+    /// will read. Throws an `Error`, located in the script, when a name the
+    /// script reads is not in the data, or when the data hold fewer days than
+    /// the warm-up. `data` must outlive the plan.
+    ScriptPlan plan(const Program &program, const ScriptData &data, Index assets, std::span<const Date> dates, Real periods_per_year);
+
+    /// The values of the signal or score `name` on the last day of `market`,
+    /// one per asset (NaN where it is not defined, 1 and 0 for a mask). For
+    /// tests and reports: the run reads the same evaluator.
+    std::vector<Real> evaluate(const Program &program, std::string_view name, const MarketView &market, const ScriptData &data,
+                               Real periods_per_year);
+
+    /// The value of the series `name` on the last day of `market`.
+    Real evaluate_series(const Program &program, std::string_view name, const MarketView &market, const ScriptData &data, Real periods_per_year);
+
+    /// The index of the earliest day the signal or score `name` reads when it
+    /// is evaluated on the last day of `market`; negative when that is before
+    /// the first day of the data.
+    std::int64_t reach(const Program &program, std::string_view name, const MarketView &market, const ScriptData &data);
+
+} // namespace quantBacktest::script
+
+#endif

@@ -134,6 +134,10 @@ namespace quantBacktest
         }
         text += ", " + quantBacktest::describe(config_.rebalancing);
         text += "; held: the assets quoted on every day of the window and in the universe on the decision day";
+        if (config_.selection)
+        {
+            text += ", " + config_.selection->describe();
+        }
         return text;
     }
 
@@ -149,7 +153,7 @@ namespace quantBacktest
                 held_[i] = book.value > 0.0 && !is_missing(book.prices[i]) ? book.exposure(i) / book.value : kNaN;
             }
         }
-        if (t < config_.lookback)
+        if (t < config_.lookback || (config_.selection && !config_.selection->ready(market)))
         {
             return;
         }
@@ -201,6 +205,29 @@ namespace quantBacktest
             {
                 eligible.push_back(i);
             }
+        }
+        if (config_.selection && !eligible.empty())
+        {
+            std::vector<std::uint8_t> flags(assets, 0);
+            for (const Index i : eligible)
+            {
+                flags[i] = 1;
+            }
+            config_.selection->select(market, flags);
+            std::vector<Index> selected;
+            for (const Index i : eligible)
+            {
+                if (flags[i] != 0)
+                {
+                    selected.push_back(i);
+                }
+            }
+            if (selected.empty())
+            {
+                throw Error("no asset is selected on " + format_date(market.date(t)) + ": of the " + std::to_string(eligible.size()) +
+                            " assets that can be held, none passes the selection of the strategy");
+            }
+            eligible = std::move(selected);
         }
         const Index n = eligible.size();
         if (n == 0)
@@ -678,6 +705,7 @@ namespace quantBacktest
         equal.method = AllocationMethod::EqualWeight;
         equal.min_weight = 0.0;
         equal.max_weight = 1.0;
+        equal.selection.reset();
         AllocationStrategy equalWeight(equal);
         out.equal_weight = run_strategy(market, equalWeight, roots.get(), again, share(control, 1.0 / runs, 1.0 / runs));
 
