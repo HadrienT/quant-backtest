@@ -418,20 +418,36 @@ every attempt. A ledger written by the system on every run does not depend on me
 
 ## ADR-015 — Linear equality constraints in the optimizer (supersedes the limit of ADR-010)
 
-**Status.** Proposed (B13).
+**Status.** Accepted (B13, issue #35; [`wp/B13-signal-construction.md`](wp/B13-signal-construction.md)).
 
-**Decision.** The primal active set of ADR-010 accepts general linear **equality** constraints next
-to the budget and the bounds: dollar neutrality ($\sum_i w_i = 0$), beta neutrality
-($\beta^\top w = 0$), and sector neutrality. General linear inequalities (a sector cap, a turnover
-limit) stay out until a work package needs them.
+**Decision.** The optimizer accepts general linear **equality** constraints next to the budget and
+the bounds: dollar neutrality ($\sum_i w_i = 0$), beta neutrality ($\beta^\top w = 0$), and sector
+neutrality. General linear inequalities (a sector cap, a turnover limit) stay out until a work
+package needs them.
+
+A problem with an equality other than the budget is solved by the **dual active-set method of
+Goldfarb and Idnani** (1983), written in `construction/` on Eigen, with the Givens updates of
+section 3 of the paper. The budget-only problem keeps the primal method of ADR-010, so that the runs
+of B4 to B12 are unchanged bit for bit, and a test checks that both methods agree on it.
 
 **Why.** Long-short signal portfolios (B12, B13) are defined neutral by their papers. For example,
 betting against beta is beta-neutral by construction (Frazzini & Pedersen 2014, §3.2). Equalities
-keep the exactness ADR-010 chose the active set for, and they fit its KKT system without a new
-solver (Nocedal & Wright 2006, §16.5).
+keep the exactness ADR-010 chose the active set for.
 
-**Set aside.** *Neutralizing after the fact* by subtracting the mean or the beta from the weights.
-The bounds no longer hold afterwards. That is finding 5 again.
+The primal method needs a feasible start. With the budget alone it fills weights up to 100 %. With
+a beta of zero or one net weight per sector, a feasible point is a linear program of its own. The
+dual method starts from the unconstrained minimum and needs none, and it proves infeasibility when
+it fails, which is what a day without a solution must report (B13 §4). ADR-010 set Goldfarb-Idnani
+aside as a dependency, `eigen-quadprog`, for constraints it had no use for. B13 has that use, and
+the method is short enough to write here.
+
+**Set aside.**
+- *Neutralizing after the fact* by subtracting the mean or the beta from the weights. The bounds no
+  longer hold afterwards. That is finding 5 again.
+- *A phase 1 for the primal method* (a linear program for a feasible start). It needs a second
+  algorithm, where the dual method needs none.
+- *Replacing the primal method everywhere.* It would change every optimised run of B4 to B12 by
+  rounding, for no gain on the problems it already solves.
 
 ---
 
