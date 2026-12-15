@@ -208,6 +208,23 @@ namespace quantBacktest::script
                 {
                     return "the accounting figure " + w(n, "name") + ", " + w(n, "as_of");
                 }
+                if (op == "market_equity")
+                {
+                    const Node &lag = n.argument("lag");
+                    return std::string("the market equity") + (lag.number == 0.0 ? " of the day" : " " + w(n, "lag") + " before the day") +
+                           ": the shares outstanding " + w(n, "shares") + " of the latest filing, multiplied by the splits since, times the close";
+                }
+                if (op == "value")
+                {
+                    return "the book-to-market of Fama and French (1993): the book equity of the latest filing over the market equity " +
+                           (n.argument("price_lag").number == 0.0 ? std::string("of the day") : w(n, "price_lag") + " before the day") +
+                           " (Novy-Marx 2013, section 4.1), where the book equity is positive, the cheapest highest";
+                }
+                if (op == "profitability")
+                {
+                    return "the gross profitability of Novy-Marx (2013): the gross profits of the latest annual report over its total assets, the most "
+                           "profitable highest";
+                }
                 if (op == "factor")
                 {
                     return "the daily return of the factor " + w(n, "name");
