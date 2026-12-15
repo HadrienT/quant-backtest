@@ -129,8 +129,15 @@ namespace quantBacktest
           volume_(market.volume.first_rows(day + 1)),
           universe_(market.universe.empty() ? market.universe : market.universe.first((day + 1) * market.assets)),
           cash_rate_(market.cash_rate.empty() ? market.cash_rate : market.cash_rate.first(day + 1)),
+          curve_(market.curve.empty() ? market.curve : market.curve.first((day + 1) * market.assets)),
           events_(&events)
     {
+    }
+
+    CurvePoint MarketView::curve(Index s, Index asset) const
+    {
+        const Index row = checked(s);
+        return curve_.empty() ? CurvePoint{} : curve_[row * assets_ + asset];
     }
 
     bool MarketView::in_universe(Index s, Index asset) const

@@ -278,6 +278,11 @@ namespace quantBacktest::script
                 {
                     return "the beta of the daily excess total returns to " + inner(n.argument("to")) + " over the last " + w(n, "window");
                 }
+                if (op == "carry")
+                {
+                    return "the carry of Koijen, Moskowitz, Pedersen and Vrugt (2018): the return of a futures product over one month if prices stay the "
+                           "same, from the curve through its active contract and the next one, the highest carry highest";
+                }
                 if (op == "shrunk_beta")
                 {
                     return "the beta of Frazzini and Pedersen (2014): the correlation of the overlapping three-day log returns with " + inner(n.argument("to")) +
