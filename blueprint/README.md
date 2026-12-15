@@ -153,7 +153,7 @@ graph LR
 |---|---|---|---|---|
 | B9 | Decision at one date | #29 | delivered | The decision of a strategy (built-in or scripted) at one date, bit-identical to the backtest at that date. Unblocks `quant-trading` |
 | B10 | Futures in the accounting engine | #30 | delivered | Multiplier, variation margin, settlement mark, expiry and roll as a strategy decision |
-| B11 | Strategy language | #33 | [`wp/B11-strategy-language.md`](wp/B11-strategy-language.md) | Grammar, typed AST, validation with located errors, read-back, interpreter as a `Strategy`; point-in-time by construction |
+| B11 | Strategy language | #33 | delivered ([`wp/B11-strategy-language.md`](wp/B11-strategy-language.md)) | Grammar, typed AST, validation with located errors, read-back, interpreter as a `Strategy`; point-in-time by construction |
 | B12 | Reference signals | #34 | [`wp/B12-reference-signals.md`](wp/B12-reference-signals.md) | Momentum (cross-sectional and time-series), reversal, low volatility, betting against beta, value, profitability and quality, carry, volatility scaling: each as its paper builds it |
 | B13 | Construction for signals | #35 | this section | Quantile long-short, rank weights, signal-proportional weights, dollar and beta neutrality (general linear equalities, which supersedes the limit of ADR-010), a declared rule for days without a solution (#24) |
 | B14 | The strategy report | #36 | delivered ([`wp/B14-strategy-report.md`](wp/B14-strategy-report.md)) | One call that returns every metric with its interval and every chart as series: wealth, drawdowns, rolling statistics, monthly table, distribution, exposures, attribution, costs, crises, validation |
@@ -227,7 +227,7 @@ graph TD
 
 How to read it:
 
-- **B9, B14, B15 and B16 can start now.** They need nothing that is not already here.
+- **B9, B10, B11, B14 and B15 are delivered; B12, B13 and B16 can start now.**
 - **B11 is the keystone** of the natural-language path. The assistant, the read-back, the
   promotion and the live decision all go through the script.
 - **B12 needs data that partly exists**: prices, `sec_fundamentals` with its `filed` date, and the

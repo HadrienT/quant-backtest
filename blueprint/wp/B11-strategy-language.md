@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | In progress (six pull requests, section 8) |
+| **Status** | Delivered (issue #33) |
 | **Depends on** | B9 (the decision at one date shares the entry point) |
 | **Blocks** | B12, B13, the assistant and the promotion in `quant-modeling`, the registry in `quant-trading` |
 | **Decision** | [ADR-012](../decisions.md#adr-012--a-strategy-is-a-script-that-the-engine-parses-checks-and-runs) |
@@ -216,3 +216,6 @@ triggers, timing, costs), plus `universes`, `fundamentals`, `factors` and `group
 | 4 | Interpreter: selection in `AllocationStrategy`, evaluator of the B11 operators, `run_strategy`, `decide_strategy`; equivalence and no-future tests | `quant-trading#15`, `quant-modeling#625` |
 | 5 | Data beyond prices: fundamentals at their filing date, factors, groups, named memberships, each with its no-future test | B12 |
 | 6 | ADR-012 accepted, the contract through an ADR, `CLAUDE.md` | — |
+
+Parts 4 and 5 landed in one pull request: the interpreter is tested through the data beyond prices,
+and splitting them would have shipped `run_strategy` without the tables it reads.

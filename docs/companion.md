@@ -1113,6 +1113,17 @@ every trial. See [`../blueprint/README.md`](../blueprint/README.md) §5 and the 
   in the model confidence set; exhibit 5 of Harvey and Liu (2015) and the
   minimum backtest lengths of Bailey et al. (2014) are reproduced; the
   effective number of trials recovers blocks of correlated trials.
+- **Strategy language (B11)**: no future for every operator that runs, checked
+  against the registry so that a new operator cannot skip it (the evaluation
+  at $t$ is the same when every row after $t$ is scrambled); a fundamental is
+  seen from its filing date only; months follow the calendar of the data; a
+  script with a built-in method gives that method's run bit for bit, and its
+  decision at a date is the backtest on that day; the fingerprint is
+  invariant to layout, order of declarations and commutative operands, and
+  changes with any parameter; the read-back names every leaf of the tree;
+  every entry of the corpus has its pinned fingerprint; the parser and the
+  checker never crash on fuzzed scripts, grammatical or mutated, under
+  ASan and UBSan.
 
 ---
 
