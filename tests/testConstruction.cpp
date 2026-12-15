@@ -74,6 +74,139 @@ namespace quantBacktest
             return w;
         }
 
+        // Solves the small system M x = y by Gaussian elimination with
+        // partial pivoting (M square, row-major).
+        std::vector<Real> solveSmall(std::vector<Real> m, std::vector<Real> y)
+        {
+            const Index k = y.size();
+            for (Index c = 0; c < k; ++c)
+            {
+                Index pivot = c;
+                for (Index r = c + 1; r < k; ++r)
+                {
+                    if (std::abs(m[r * k + c]) > std::abs(m[pivot * k + c]))
+                    {
+                        pivot = r;
+                    }
+                }
+                for (Index j = 0; j < k; ++j)
+                {
+                    std::swap(m[c * k + j], m[pivot * k + j]);
+                }
+                std::swap(y[c], y[pivot]);
+                for (Index r = c + 1; r < k; ++r)
+                {
+                    const Real f = m[r * k + c] / m[c * k + c];
+                    for (Index j = c; j < k; ++j)
+                    {
+                        m[r * k + j] -= f * m[c * k + j];
+                    }
+                    y[r] -= f * y[c];
+                }
+            }
+            std::vector<Real> x(k);
+            for (Index r = k; r-- > 0;)
+            {
+                Real v = y[r];
+                for (Index j = r + 1; j < k; ++j)
+                {
+                    v -= m[r * k + j] * x[j];
+                }
+                x[r] = v / m[r * k + r];
+            }
+            return x;
+        }
+
+        // The optimality certificate of min (1/2) w'Gw - c'w s.t. Aw = b,
+        // l <= w <= u (Nocedal and Wright 2006, theorem 12.1): the equalities
+        // and bounds hold; the multipliers of the equalities, fitted on the
+        // weights strictly inside their bounds, leave no gradient there; and
+        // a weight at a bound could only lower the objective by leaving the
+        // admissible set. Returns the largest violation, relative to the
+        // size of the gradient.
+        Real kktViolation(const std::vector<Real> &g, const std::vector<Real> &c, const std::vector<Real> &a, const std::vector<Real> &b,
+                          const std::vector<Real> &l, const std::vector<Real> &u, const std::vector<Real> &w)
+        {
+            const Index n = w.size();
+            const Index m = b.size();
+            std::vector<Real> gradient(n);
+            Real scale = 1.0;
+            for (Index i = 0; i < n; ++i)
+            {
+                Real v = -c[i];
+                for (Index j = 0; j < n; ++j)
+                {
+                    v += g[i * n + j] * w[j];
+                }
+                gradient[i] = v;
+                scale = std::max(scale, std::abs(v));
+            }
+            Real worst = 0.0;
+            for (Index r = 0; r < m; ++r)
+            {
+                Real v = -b[r];
+                for (Index i = 0; i < n; ++i)
+                {
+                    v += a[r * n + i] * w[i];
+                }
+                worst = std::max(worst, std::abs(v));
+            }
+            for (Index i = 0; i < n; ++i)
+            {
+                if (w[i] < l[i] || w[i] > u[i])
+                {
+                    return std::numeric_limits<Real>::infinity();
+                }
+            }
+            std::vector<Index> free;
+            for (Index i = 0; i < n; ++i)
+            {
+                if (w[i] > l[i] && w[i] < u[i])
+                {
+                    free.push_back(i);
+                }
+            }
+            // lambda = argmin || (gradient - A' lambda)_F ||, by the normal
+            // equations of the free rows.
+            std::vector<Real> normal(m * m, 0.0);
+            std::vector<Real> right(m, 0.0);
+            for (Index r = 0; r < m; ++r)
+            {
+                for (const Index i : free)
+                {
+                    right[r] += a[r * n + i] * gradient[i];
+                    for (Index s = 0; s < m; ++s)
+                    {
+                        normal[r * m + s] += a[r * n + i] * a[s * n + i];
+                    }
+                }
+                normal[r * m + r] += 1e-14;
+            }
+            const std::vector<Real> lambda = m == 0 ? std::vector<Real>{} : solveSmall(normal, right);
+            for (Index i = 0; i < n; ++i)
+            {
+                Real reduced = gradient[i];
+                for (Index r = 0; r < m; ++r)
+                {
+                    reduced -= a[r * n + i] * lambda[r];
+                }
+                reduced /= scale;
+                if (w[i] > l[i] && w[i] < u[i])
+                {
+                    worst = std::max(worst, std::abs(reduced));
+                }
+                else if (w[i] == l[i] && w[i] < u[i])
+                {
+                    worst = std::max(worst, -reduced);
+                }
+                else if (w[i] == u[i] && w[i] > l[i])
+                {
+                    worst = std::max(worst, reduced);
+                }
+            }
+            return worst;
+        }
+
         Real sum(const std::vector<Real> &w)
         {
             return std::accumulate(w.begin(), w.end(), 0.0);
@@ -257,6 +390,295 @@ namespace quantBacktest
         {
             EXPECT_EQ(weight, 0.25);
         }
+    }
+
+    // ---- Equality constraints (B13, ADR-015) ----
+
+    // The dual method of Goldfarb and Idnani and the primal method of
+    // ADR-010 solve the budget-only problem alike.
+    TEST(QuadraticProgram, AgreesWithThePrimalMethodOnTheBudget)
+    {
+        std::mt19937_64 rng(5);
+        std::normal_distribution<Real> normal(0.0, 1.0);
+        for (const Index assets : {Index{3}, Index{12}, Index{60}})
+        {
+            const std::vector<Real> returns = factorReturns(300, assets, 40 + assets);
+            const Covariance covariance = sample_covariance({returns.data(), 300, assets});
+            for (const Real cap : {1.0, 2.5 / static_cast<Real>(assets)})
+            {
+                for (const Real floor : {0.0, -0.1})
+                {
+                    std::vector<Real> c(assets);
+                    for (Real &x : c)
+                    {
+                        x = 0.001 * normal(rng);
+                    }
+                    const std::vector<Real> lower(assets, floor);
+                    const std::vector<Real> upper(assets, cap);
+                    const std::vector<Real> ones(assets, 1.0);
+                    const std::vector<Real> primal = mean_variance(covariance.view(), c, lower, upper);
+                    const std::vector<Real> dual = quadratic_program(covariance.view(), c, {ones.data(), 1, assets}, std::vector<Real>{1.0}, lower, upper);
+                    for (Index i = 0; i < assets; ++i)
+                    {
+                        EXPECT_NEAR(dual[i], primal[i], 1e-9) << assets << " assets, cap " << cap << ", floor " << floor;
+                    }
+                }
+            }
+        }
+    }
+
+    // On random problems with several equalities and bounds, the solution
+    // satisfies the optimality conditions, with every bound met exactly.
+    TEST(QuadraticProgram, MeetsTheOptimalityConditions)
+    {
+        std::mt19937_64 rng(11);
+        std::normal_distribution<Real> normal(0.0, 1.0);
+        std::uniform_real_distribution<Real> uniform(0.0, 1.0);
+        Index solved = 0;
+        for (int trial = 0; trial < 60; ++trial)
+        {
+            const Index n = 4 + static_cast<Index>(trial % 40);
+            const Index m = 1 + static_cast<Index>(trial % 3);
+            const std::vector<Real> returns = factorReturns(2 * n + 20, n, 100 + static_cast<std::uint64_t>(trial));
+            const Covariance covariance = sample_covariance({returns.data(), 2 * n + 20, n});
+            std::vector<Real> g(covariance.view().data(), covariance.view().data() + n * n);
+            std::vector<Real> c(n);
+            for (Real &x : c)
+            {
+                x = 0.0005 * normal(rng);
+            }
+            // The budget, a beta-like row and a random one; the right sides
+            // of a point inside the bounds, so the problem is feasible.
+            std::vector<Real> a(m * n);
+            for (Index i = 0; i < n; ++i)
+            {
+                a[i] = 1.0;
+                if (m > 1)
+                {
+                    a[n + i] = 0.5 + uniform(rng);
+                }
+                if (m > 2)
+                {
+                    a[2 * n + i] = normal(rng);
+                }
+            }
+            std::vector<Real> inside(n);
+            for (Real &x : inside)
+            {
+                x = 2.0 * (uniform(rng) - 0.4) / static_cast<Real>(n);
+            }
+            // Degenerate cases: the same equality twice, fixed weights.
+            if (m > 1 && trial % 5 == 0)
+            {
+                std::copy(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(n), a.begin() + static_cast<std::ptrdiff_t>(n));
+            }
+            std::vector<Real> b(m, 0.0);
+            for (Index r = 0; r < m; ++r)
+            {
+                for (Index i = 0; i < n; ++i)
+                {
+                    b[r] += a[r * n + i] * inside[i];
+                }
+            }
+            std::vector<Real> lower(n, -2.0 / static_cast<Real>(n));
+            std::vector<Real> upper(n, 3.0 / static_cast<Real>(n));
+            if (trial % 4 == 0)
+            {
+                for (Index i = 0; i < n; i += 7)
+                {
+                    lower[i] = inside[i];
+                    upper[i] = inside[i];
+                }
+            }
+            const std::vector<Real> w = quadratic_program({g.data(), n, n}, c, {a.data(), m, n}, b, lower, upper);
+            ASSERT_LE(kktViolation(g, c, a, b, lower, upper, w), 1e-9) << "trial " << trial << ", " << n << " variables, " << m << " equalities";
+            ++solved;
+        }
+        EXPECT_EQ(solved, 60);
+    }
+
+    // Without bounds, the solution of a single equality is in closed form:
+    // w = G^-1 1 / (1' G^-1 1), the global minimum variance portfolio.
+    TEST(QuadraticProgram, MatchesTheClosedFormWithoutBounds)
+    {
+        const std::vector<Real> g = {0.04, 0.006, 0.0,
+                                     0.006, 0.09, 0.01,
+                                     0.0, 0.01, 0.01};
+        const std::vector<Real> ones(3, 1.0);
+        const Real inf = std::numeric_limits<Real>::infinity();
+        const std::vector<Real> w =
+            quadratic_program({g.data(), 3, 3}, {}, {ones.data(), 1, 3}, std::vector<Real>{1.0}, std::vector<Real>(3, -inf), std::vector<Real>(3, inf));
+        // G^-1 1 computed by hand (Cramer).
+        const Real det = 0.04 * (0.09 * 0.01 - 0.01 * 0.01) - 0.006 * (0.006 * 0.01 - 0.0) + 0.0;
+        const std::vector<Real> inverseRowSums = {((0.09 * 0.01 - 0.0001) - (0.006 * 0.01) + (0.006 * 0.01 - 0.0)) / det,
+                                                  (-(0.006 * 0.01) + (0.04 * 0.01) - (0.04 * 0.01 - 0.0)) / det,
+                                                  ((0.006 * 0.01 - 0.0) - (0.04 * 0.01 - 0.0) + (0.04 * 0.09 - 0.006 * 0.006)) / det};
+        const Real total = inverseRowSums[0] + inverseRowSums[1] + inverseRowSums[2];
+        for (Index i = 0; i < 3; ++i)
+        {
+            EXPECT_NEAR(w[i], inverseRowSums[i] / total, 1e-13);
+        }
+    }
+
+    // Constraints with no common point are proven so, never solved at best.
+    TEST(QuadraticProgram, ProvesInfeasibility)
+    {
+        const std::vector<Real> returns = factorReturns(100, 4, 7);
+        const Covariance covariance = sample_covariance({returns.data(), 100, 4});
+        const std::vector<Real> zero(4, 0.0);
+        const std::vector<Real> one(4, 1.0);
+        // Long only with positive betas: no portfolio has a beta of zero.
+        const std::vector<Real> beta = {0.8, 1.1, 0.6, 1.4};
+        EXPECT_THROW(minimum_variance(covariance.view(), zero, one, {beta.data(), 1, 4}, std::vector<Real>{0.0}), Undefined);
+        // Two equalities that contradict each other.
+        const std::vector<Real> rows = {1.0, 1.0, 0.0, 0.0,
+                                        1.0, 1.0, 0.0, 0.0};
+        EXPECT_THROW(quadratic_program(covariance.view(), {}, {rows.data(), 2, 4}, std::vector<Real>{0.5, 0.7}, std::vector<Real>(4, -1.0), one), Undefined);
+        // The same equality twice is not a contradiction.
+        const std::vector<Real> w = quadratic_program(covariance.view(), {}, {rows.data(), 2, 4}, std::vector<Real>{0.5, 0.5}, std::vector<Real>(4, -1.0), one);
+        EXPECT_NEAR(w[0] + w[1], 0.5, 1e-14);
+        // A bound above the other.
+        EXPECT_THROW(quadratic_program(covariance.view(), {}, {}, {}, one, zero), Undefined);
+    }
+
+    // Acceptance criterion of B13: a beta-neutral portfolio has an ex-ante
+    // beta of zero to solver precision, and the least variance of all such
+    // portfolios within the bounds.
+    TEST(MinimumVariance, ABetaNeutralPortfolioHasNoBeta)
+    {
+        for (const Index assets : {Index{6}, Index{40}, Index{150}})
+        {
+            const std::vector<Real> returns = factorReturns(500, assets, 70 + assets);
+            const Covariance covariance = sample_covariance({returns.data(), 500, assets});
+            // Betas to the equal-weight portfolio, from the same covariance.
+            std::vector<Real> beta(assets, 0.0);
+            Real market = 0.0;
+            for (Index i = 0; i < assets; ++i)
+            {
+                for (Index j = 0; j < assets; ++j)
+                {
+                    beta[i] += covariance.view()(i, j) / static_cast<Real>(assets);
+                }
+                market += beta[i] / static_cast<Real>(assets);
+            }
+            for (Real &b : beta)
+            {
+                b /= market;
+            }
+            // With six assets, betas from 0.69 to 1.44 and weights within
+            // 50 %, no portfolio invested at 100 % has a beta of zero: 100 %.
+            const std::vector<Real> lower(assets, -1.0);
+            const std::vector<Real> upper(assets, assets > 6 ? 0.5 : 1.0);
+            const std::vector<Real> w = minimum_variance(covariance.view(), lower, upper, {beta.data(), 1, assets}, std::vector<Real>{0.0});
+            Real exposure = 0.0;
+            for (Index i = 0; i < assets; ++i)
+            {
+                exposure += beta[i] * w[i];
+            }
+            EXPECT_LE(std::abs(exposure), 1e-13) << assets;
+            EXPECT_NEAR(sum(w), 1.0, 1e-13);
+            std::vector<Real> a(assets, 1.0);
+            a.insert(a.end(), beta.begin(), beta.end());
+            const std::vector<Real> g(covariance.view().data(), covariance.view().data() + assets * assets);
+            EXPECT_LE(kktViolation(g, std::vector<Real>(assets, 0.0), a, {1.0, 0.0}, lower, upper, w), 1e-9) << assets;
+        }
+    }
+
+    // A neutralised signal keeps its legs, their signs and its gross
+    // exposure, has no exposure left, and is the nearest such portfolio.
+    TEST(Neutralize, KeepsTheLegsAndIsTheNearestNeutralPortfolio)
+    {
+        std::mt19937_64 rng(17);
+        std::uniform_real_distribution<Real> uniform(0.0, 1.0);
+        for (const Index assets : {Index{20}, Index{100}, Index{400}})
+        {
+            // Long the top fifth, short the bottom fifth, in equal weights.
+            const Index leg = assets / 5;
+            std::vector<Real> signal(assets, 0.0);
+            for (Index i = 0; i < leg; ++i)
+            {
+                signal[i] = 1.0 / static_cast<Real>(leg);
+                signal[assets - 1 - i] = -1.0 / static_cast<Real>(leg);
+            }
+            // Dollar, beta and two sectors.
+            std::vector<Real> exposures(4 * assets);
+            for (Index i = 0; i < assets; ++i)
+            {
+                exposures[i] = 1.0;
+                exposures[assets + i] = 0.4 + 1.2 * uniform(rng);
+                const bool first = i % 3 == 0;
+                exposures[2 * assets + i] = first ? 1.0 : 0.0;
+                exposures[3 * assets + i] = first ? 0.0 : 1.0;
+            }
+            const Real cap = 3.0 / static_cast<Real>(leg);
+            const std::vector<Real> w = neutralize(signal, {exposures.data(), 4, assets}, cap);
+            Real gross = 0.0;
+            for (Index i = 0; i < assets; ++i)
+            {
+                gross += std::abs(w[i]);
+                if (signal[i] == 0.0)
+                {
+                    ASSERT_EQ(w[i], 0.0);
+                }
+                else
+                {
+                    ASSERT_GE(w[i] * signal[i], 0.0);
+                    ASSERT_LE(std::abs(w[i]), cap);
+                }
+            }
+            EXPECT_NEAR(gross, 2.0, 1e-13) << assets;
+            for (Index r = 0; r < 4; ++r)
+            {
+                Real e = 0.0;
+                for (Index i = 0; i < assets; ++i)
+                {
+                    e += exposures[r * assets + i] * w[i];
+                }
+                EXPECT_LE(std::abs(e), 1e-13) << assets << ", exposure " << r;
+            }
+            // The certificate, on the problem written over the legs.
+            std::vector<Index> held;
+            for (Index i = 0; i < assets; ++i)
+            {
+                if (signal[i] != 0.0)
+                {
+                    held.push_back(i);
+                }
+            }
+            const Index n = held.size();
+            std::vector<Real> g(n * n, 0.0);
+            std::vector<Real> c(n);
+            std::vector<Real> l(n);
+            std::vector<Real> u(n);
+            std::vector<Real> x(n);
+            std::vector<Real> a(5 * n);
+            for (Index j = 0; j < n; ++j)
+            {
+                const Index i = held[j];
+                g[j * n + j] = 1.0;
+                c[j] = signal[i];
+                l[j] = signal[i] > 0.0 ? 0.0 : -cap;
+                u[j] = signal[i] > 0.0 ? cap : 0.0;
+                x[j] = w[i];
+                for (Index r = 0; r < 4; ++r)
+                {
+                    a[r * n + j] = exposures[r * assets + i];
+                }
+                a[4 * n + j] = signal[i] > 0.0 ? 1.0 : -1.0;
+            }
+            EXPECT_LE(kktViolation(g, c, a, {0.0, 0.0, 0.0, 0.0, 2.0}, l, u, x), 1e-9) << assets;
+        }
+        // Already neutral: unchanged.
+        const std::vector<Real> balanced = {0.5, 0.5, -0.5, -0.5};
+        const std::vector<Real> ones(4, 1.0);
+        const std::vector<Real> same = neutralize(balanced, {ones.data(), 1, 4}, 1.0);
+        for (Index i = 0; i < 4; ++i)
+        {
+            EXPECT_NEAR(same[i], balanced[i], 1e-15);
+        }
+        // A long leg alone cannot be dollar neutral at the same gross.
+        const std::vector<Real> longOnly = {0.5, 0.5, 0.0, 0.0};
+        EXPECT_THROW(neutralize(longOnly, {ones.data(), 1, 4}, 1.0), Undefined);
     }
 
     // ---- Maximum Sharpe ----

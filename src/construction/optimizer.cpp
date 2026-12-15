@@ -283,6 +283,293 @@ namespace quantBacktest
             throw Error("the portfolio optimisation did not converge");
         }
 
+        // One constraint of the dual method, written n'w >= b: an equality
+        // (oriented so that it is violated when it enters), a lower bound
+        // w_i >= l_i, or an upper bound -w_i >= -u_i.
+        struct Constraint
+        {
+            enum class Kind
+            {
+                Equality,
+                Lower,
+                Upper,
+            };
+            Kind kind = Kind::Equality;
+            Eigen::Index index = 0;
+            Real sign = 1.0;
+        };
+
+        // min (1/2) w' G w - c' w  subject to  A w = b,  lower <= w <= upper.
+        //
+        // Dual active-set method of Goldfarb and Idnani (1983), section 3:
+        // from the unconstrained minimum, add the most violated constraint;
+        // the step is the full primal step that satisfies it, or a partial
+        // one that stops where the multiplier of an active inequality would
+        // turn negative, which is then dropped. J = L^-T Q and the triangle R
+        // of J'N = [R; 0] (N the normals of the active constraints) are
+        // updated by Givens rotations. G is positive definite.
+        Vector solveDual(const Matrix &g, const Vector &c, const Matrix &a, const Vector &b, const Vector &lower, const Vector &upper)
+        {
+            const Eigen::Index n = g.rows();
+            const Eigen::Index m = a.rows();
+            if ((lower.array() > upper.array()).any())
+            {
+                throw Undefined("infeasible: a lower bound is above its upper bound");
+            }
+            const Eigen::LLT<Matrix> cholesky(g);
+            if (cholesky.info() != Eigen::Success)
+            {
+                throw Error("the quadratic form is not positive definite");
+            }
+            Matrix j = cholesky.matrixU().solve(Matrix(Matrix::Identity(n, n)));
+            Matrix r = Matrix::Zero(n, n);
+            Vector w = cholesky.solve(c);
+            Eigen::Index q = 0;
+            std::vector<Constraint> active;
+            std::vector<Real> u;
+
+            const auto slack = [&](const Constraint &k) -> Real
+            {
+                switch (k.kind)
+                {
+                    case Constraint::Kind::Equality:
+                        return k.sign * (a.row(k.index).dot(w) - b(k.index));
+                    case Constraint::Kind::Lower:
+                        return w(k.index) - lower(k.index);
+                    case Constraint::Kind::Upper:
+                        return upper(k.index) - w(k.index);
+                }
+                return 0.0;
+            };
+            // d = J' n.
+            const auto project = [&](const Constraint &k) -> Vector
+            {
+                switch (k.kind)
+                {
+                    case Constraint::Kind::Equality:
+                        return k.sign * (j.transpose() * a.row(k.index).transpose());
+                    case Constraint::Kind::Lower:
+                        return j.row(k.index).transpose();
+                    case Constraint::Kind::Upper:
+                        return -j.row(k.index).transpose();
+                }
+                return Vector::Zero(n);
+            };
+            const auto rotate = [](Real &x, Real &y, Real cosine, Real sine)
+            {
+                const Real first = cosine * x + sine * y;
+                y = -sine * x + cosine * y;
+                x = first;
+            };
+            // The constraint enters: rotate d so that only its first q + 1
+            // entries remain, and append them to R.
+            const auto add = [&](Vector d)
+            {
+                for (Eigen::Index k = n - 1; k > q; --k)
+                {
+                    if (d(k) == 0.0)
+                    {
+                        continue;
+                    }
+                    const Real h = std::hypot(d(k - 1), d(k));
+                    const Real cosine = d(k - 1) / h;
+                    const Real sine = d(k) / h;
+                    d(k - 1) = h;
+                    d(k) = 0.0;
+                    for (Eigen::Index i = 0; i < n; ++i)
+                    {
+                        rotate(j(i, k - 1), j(i, k), cosine, sine);
+                    }
+                }
+                r.col(q).head(q + 1) = d.head(q + 1);
+                ++q;
+            };
+            // The active constraint at position `k` leaves: remove its column
+            // of R and restore the triangle.
+            const auto drop = [&](Eigen::Index k)
+            {
+                for (Eigen::Index col = k; col + 1 < q; ++col)
+                {
+                    r.col(col).head(q) = r.col(col + 1).head(q);
+                }
+                r.col(q - 1).setZero();
+                for (Eigen::Index row = k; row + 1 < q; ++row)
+                {
+                    const Real h = std::hypot(r(row, row), r(row + 1, row));
+                    if (h == 0.0)
+                    {
+                        continue;
+                    }
+                    const Real cosine = r(row, row) / h;
+                    const Real sine = r(row + 1, row) / h;
+                    for (Eigen::Index col = row; col + 1 < q; ++col)
+                    {
+                        rotate(r(row, col), r(row + 1, col), cosine, sine);
+                    }
+                    r(row + 1, row) = 0.0;
+                    for (Eigen::Index i = 0; i < n; ++i)
+                    {
+                        rotate(j(i, row), j(i, row + 1), cosine, sine);
+                    }
+                }
+                --q;
+                active.erase(active.begin() + k);
+                u.erase(u.begin() + k);
+            };
+
+            // Satisfies the constraint `p`, violated by w; false when it is
+            // linearly dependent on the active ones and already satisfied.
+            const auto enter = [&](Constraint p)
+            {
+                Real plus = 0.0;
+                for (int step = 0; step < 4 * static_cast<int>(n + m) + 100; ++step)
+                {
+                    const Vector d = project(p);
+                    const Vector z = j.rightCols(n - q) * d.tail(n - q);
+                    const Real curvature = d.tail(n - q).squaredNorm();
+                    Vector rr = Vector::Zero(q);
+                    if (q > 0)
+                    {
+                        rr = r.topLeftCorner(q, q).triangularView<Eigen::Upper>().solve(d.head(q));
+                    }
+                    const bool dependent = curvature <= 1e-24 * std::max(d.squaredNorm(), 1e-300);
+                    const Real violation = slack(p);
+                    // The size of the terms of the slack, for its rounding.
+                    Real size = 1.0;
+                    if (p.kind == Constraint::Kind::Equality)
+                    {
+                        size += std::abs(b(p.index)) + a.row(p.index).cwiseAbs().dot(w.cwiseAbs());
+                    }
+                    else
+                    {
+                        size += std::abs(w(p.index));
+                    }
+                    // The dual step: the active inequality whose multiplier
+                    // reaches zero first.
+                    Real partial = std::numeric_limits<Real>::infinity();
+                    Eigen::Index leaving = -1;
+                    for (Eigen::Index k = 0; k < q; ++k)
+                    {
+                        if (active[static_cast<std::size_t>(k)].kind != Constraint::Kind::Equality && rr(k) > 0.0)
+                        {
+                            const Real ratio = u[static_cast<std::size_t>(k)] / rr(k);
+                            if (ratio < partial)
+                            {
+                                partial = ratio;
+                                leaving = k;
+                            }
+                        }
+                    }
+                    const Real full = dependent ? std::numeric_limits<Real>::infinity() : -violation / curvature;
+                    if (dependent && violation >= -1e-11 * size)
+                    {
+                        return;
+                    }
+                    if (!std::isfinite(partial) && !std::isfinite(full))
+                    {
+                        throw Undefined("infeasible: no portfolio satisfies every constraint at once");
+                    }
+                    const Real t = std::min(partial, full);
+                    if (std::isfinite(full))
+                    {
+                        w += t * z;
+                    }
+                    for (Eigen::Index k = 0; k < q; ++k)
+                    {
+                        u[static_cast<std::size_t>(k)] -= t * rr(k);
+                    }
+                    plus += t;
+                    if (full <= partial)
+                    {
+                        // A bound that enters holds exactly, not to a rounding.
+                        if (p.kind == Constraint::Kind::Lower)
+                        {
+                            w(p.index) = lower(p.index);
+                        }
+                        else if (p.kind == Constraint::Kind::Upper)
+                        {
+                            w(p.index) = upper(p.index);
+                        }
+                        add(d);
+                        active.push_back(p);
+                        u.push_back(plus);
+                        return;
+                    }
+                    u[static_cast<std::size_t>(leaving)] = 0.0;
+                    drop(leaving);
+                }
+                throw Error("the quadratic program did not converge");
+            };
+
+            for (Eigen::Index k = 0; k < m; ++k)
+            {
+                Constraint p{Constraint::Kind::Equality, k, 1.0};
+                if (slack(p) > 0.0)
+                {
+                    p.sign = -1.0;
+                }
+                enter(p);
+            }
+            const int maxIterations = 50 * static_cast<int>(n + m) + 100;
+            for (int iteration = 0;; ++iteration)
+            {
+                if (iteration >= maxIterations)
+                {
+                    throw Error("the quadratic program did not converge");
+                }
+                const Real tolerance = 1e-13 * (1.0 + w.cwiseAbs().maxCoeff());
+                Constraint worst;
+                Real most = -tolerance;
+                bool found = false;
+                for (Eigen::Index i = 0; i < n; ++i)
+                {
+                    for (const Constraint candidate : {Constraint{Constraint::Kind::Lower, i, 1.0}, Constraint{Constraint::Kind::Upper, i, 1.0}})
+                    {
+                        const Real bound = candidate.kind == Constraint::Kind::Lower ? lower(i) : upper(i);
+                        if (!std::isfinite(bound))
+                        {
+                            continue;
+                        }
+                        const Real s = slack(candidate);
+                        if (s < most && !std::any_of(active.begin(), active.end(), [&](const Constraint &k)
+                                                     { return k.kind != Constraint::Kind::Equality && k.index == i; }))
+                        {
+                            most = s;
+                            worst = candidate;
+                            found = true;
+                        }
+                    }
+                }
+                if (!found)
+                {
+                    break;
+                }
+                enter(worst);
+            }
+            // Exactly on the active bounds.
+            for (const Constraint &k : active)
+            {
+                if (k.kind == Constraint::Kind::Lower)
+                {
+                    w(k.index) = lower(k.index);
+                }
+                else if (k.kind == Constraint::Kind::Upper)
+                {
+                    w(k.index) = upper(k.index);
+                }
+            }
+            w = w.cwiseMax(lower).cwiseMin(upper);
+            if (m > 0)
+            {
+                const Real scale = 1.0 + a.cwiseAbs().maxCoeff() * w.cwiseAbs().sum() + b.cwiseAbs().maxCoeff();
+                if ((a * w - b).cwiseAbs().maxCoeff() > 1e-9 * scale)
+                {
+                    throw Error("the quadratic program did not converge: an equality is not met");
+                }
+            }
+            return w;
+        }
+
         struct Problem
         {
             Matrix sigma;
@@ -365,6 +652,231 @@ namespace quantBacktest
     std::vector<Real> minimum_variance(MatrixView covariance, std::span<const Real> lower, std::span<const Real> upper)
     {
         return mean_variance(covariance, {}, lower, upper);
+    }
+
+    std::vector<Real> quadratic_program(MatrixView g, std::span<const Real> linear, MatrixView equalities, std::span<const Real> values,
+                                        std::span<const Real> lower, std::span<const Real> upper)
+    {
+        if (g.empty() || g.rows() == 0 || g.rows() != g.cols())
+        {
+            throw Error("the quadratic form must be a square matrix with one row per variable");
+        }
+        const Index n = g.rows();
+        const Matrix gm = Eigen::Map<const Eigen::Matrix<Real, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>(g.data(), static_cast<Eigen::Index>(n),
+                                                                                                                 static_cast<Eigen::Index>(n));
+        if (!gm.allFinite())
+        {
+            throw Error("the quadratic form holds a missing or infinite value");
+        }
+        const Vector c = linear.empty() ? Vector(Vector::Zero(static_cast<Eigen::Index>(n))) : toVector(linear, n, "linear");
+        const Index m = equalities.empty() ? 0 : equalities.rows();
+        if (m > 0 && equalities.cols() != n)
+        {
+            throw Error("each equality must have one coefficient per variable");
+        }
+        if (values.size() != m)
+        {
+            throw Error("each equality needs its value");
+        }
+        Matrix a(static_cast<Eigen::Index>(m), static_cast<Eigen::Index>(n));
+        for (Index k = 0; k < m; ++k)
+        {
+            for (Index i = 0; i < n; ++i)
+            {
+                a(static_cast<Eigen::Index>(k), static_cast<Eigen::Index>(i)) = equalities(k, i);
+            }
+        }
+        const Vector b = m == 0 ? Vector() : Vector(Eigen::Map<const Vector>(values.data(), static_cast<Eigen::Index>(m)));
+        if (!a.allFinite() || !b.allFinite())
+        {
+            throw Error("an equality holds a missing or infinite value");
+        }
+        if (lower.size() != n || upper.size() != n)
+        {
+            throw Error("'lower' and 'upper' must have one value per variable");
+        }
+        const Vector l = Eigen::Map<const Vector>(lower.data(), static_cast<Eigen::Index>(n));
+        const Vector h = Eigen::Map<const Vector>(upper.data(), static_cast<Eigen::Index>(n));
+        if (l.array().isNaN().any() || h.array().isNaN().any())
+        {
+            throw Error("a bound is missing");
+        }
+        // A variable whose bounds are equal is fixed: it leaves the problem,
+        // whose two opposite bounds would be linearly dependent.
+        std::vector<Eigen::Index> movable;
+        Vector out = l;
+        for (Eigen::Index i = 0; i < static_cast<Eigen::Index>(n); ++i)
+        {
+            if (l(i) < h(i))
+            {
+                movable.push_back(i);
+            }
+            else if (l(i) > h(i))
+            {
+                throw Undefined("infeasible: a lower bound is above its upper bound");
+            }
+        }
+        const auto f = static_cast<Eigen::Index>(movable.size());
+        if (f == static_cast<Eigen::Index>(n))
+        {
+            return toStd(solveDual(gm, c, a, b, l, h));
+        }
+        Matrix gf(f, f);
+        Vector cf(f);
+        Matrix af(a.rows(), f);
+        Vector lf(f);
+        Vector hf(f);
+        Vector bf = b - a * out;
+        for (Eigen::Index x = 0; x < f; ++x)
+        {
+            const Eigen::Index i = movable[static_cast<std::size_t>(x)];
+            for (Eigen::Index y = 0; y < f; ++y)
+            {
+                gf(x, y) = gm(i, movable[static_cast<std::size_t>(y)]);
+            }
+            af.col(x) = a.col(i);
+            lf(x) = l(i);
+            hf(x) = h(i);
+            bf += a.col(i) * out(i);
+        }
+        // c_F - G_FX w_X: the gradient of the fixed weights moves to the
+        // linear term, as their part of A w moved to the right side above.
+        for (Eigen::Index x = 0; x < f; ++x)
+        {
+            const Eigen::Index i = movable[static_cast<std::size_t>(x)];
+            Real fixed = 0.0;
+            for (Eigen::Index j = 0; j < static_cast<Eigen::Index>(n); ++j)
+            {
+                if (!(l(j) < h(j)))
+                {
+                    fixed += gm(i, j) * out(j);
+                }
+            }
+            cf(x) = c(i) - fixed;
+        }
+        if (f == 0)
+        {
+            if (a.rows() > 0 && bf.cwiseAbs().maxCoeff() > 1e-11 * (1.0 + b.cwiseAbs().maxCoeff()))
+            {
+                throw Undefined("infeasible: no portfolio satisfies every constraint at once");
+            }
+            return toStd(out);
+        }
+        const Vector solved = solveDual(gf, cf, af, bf, lf, hf);
+        for (Eigen::Index x = 0; x < f; ++x)
+        {
+            out(movable[static_cast<std::size_t>(x)]) = solved(x);
+        }
+        return toStd(out);
+    }
+
+    std::vector<Real> minimum_variance(MatrixView covariance, std::span<const Real> lower, std::span<const Real> upper, MatrixView exposures,
+                                       std::span<const Real> values)
+    {
+        (void)problem(covariance, lower, upper);
+        const Index n = covariance.rows();
+        const Index k = exposures.empty() ? 0 : exposures.rows();
+        if (k > 0 && exposures.cols() != n)
+        {
+            throw Error("each exposure must have one value per asset");
+        }
+        if (values.size() != k)
+        {
+            throw Error("each exposure needs the value the portfolio must have");
+        }
+        // The budget, then the exposures.
+        std::vector<Real> rows((k + 1) * n, 1.0);
+        std::vector<Real> targets(k + 1, 1.0);
+        for (Index r = 0; r < k; ++r)
+        {
+            for (Index i = 0; i < n; ++i)
+            {
+                rows[(r + 1) * n + i] = exposures(r, i);
+            }
+            targets[r + 1] = values[r];
+        }
+        try
+        {
+            return quadratic_program(covariance, {}, MatrixView{rows.data(), k + 1, n}, targets, lower, upper);
+        }
+        catch (const Undefined &)
+        {
+            throw Undefined("infeasible: no portfolio within the bounds has the exposures asked for");
+        }
+    }
+
+    std::vector<Real> neutralize(std::span<const Real> signal, MatrixView exposures, Real max_weight)
+    {
+        if (!(max_weight > 0.0))
+        {
+            throw Error("the largest weight of an asset must be positive");
+        }
+        const Index k = exposures.empty() ? 0 : exposures.rows();
+        if (k > 0 && exposures.cols() != signal.size())
+        {
+            throw Error("each exposure must have one value per asset");
+        }
+        // The variables are the assets of the legs.
+        std::vector<Index> held;
+        Real gross = 0.0;
+        for (Index i = 0; i < signal.size(); ++i)
+        {
+            if (!std::isfinite(signal[i]))
+            {
+                throw Error("the signal portfolio holds a missing weight");
+            }
+            if (signal[i] != 0.0)
+            {
+                held.push_back(i);
+                gross += std::abs(signal[i]);
+            }
+        }
+        std::vector<Real> out(signal.size(), 0.0);
+        if (held.empty())
+        {
+            throw Undefined("the signal portfolio holds nothing to neutralise");
+        }
+        const Index n = held.size();
+        std::vector<Real> identity(n * n, 0.0);
+        std::vector<Real> start(n);
+        std::vector<Real> lower(n);
+        std::vector<Real> upper(n);
+        // The exposures, then the gross exposure, linear on fixed signs.
+        std::vector<Real> rows((k + 1) * n);
+        std::vector<Real> targets(k + 1, 0.0);
+        for (Index j = 0; j < n; ++j)
+        {
+            const Index i = held[j];
+            identity[j * n + j] = 1.0;
+            start[j] = signal[i];
+            const bool isLong = signal[i] > 0.0;
+            lower[j] = isLong ? 0.0 : -max_weight;
+            upper[j] = isLong ? max_weight : 0.0;
+            for (Index r = 0; r < k; ++r)
+            {
+                const Real e = exposures(r, i);
+                if (!std::isfinite(e))
+                {
+                    throw Error("the exposure of an asset held by the signal is missing");
+                }
+                rows[r * n + j] = e;
+            }
+            rows[k * n + j] = isLong ? 1.0 : -1.0;
+        }
+        targets[k] = gross;
+        try
+        {
+            const std::vector<Real> w = quadratic_program(MatrixView{identity.data(), n, n}, start, MatrixView{rows.data(), k + 1, n}, targets, lower, upper);
+            for (Index j = 0; j < n; ++j)
+            {
+                out[held[j]] = w[j];
+            }
+        }
+        catch (const Undefined &)
+        {
+            throw Undefined("infeasible: no portfolio with the legs and the gross exposure of the signal is neutral");
+        }
+        return out;
     }
 
     std::vector<Real> maximum_sharpe(MatrixView covariance, std::span<const Real> expected_excess, std::span<const Real> lower, std::span<const Real> upper)

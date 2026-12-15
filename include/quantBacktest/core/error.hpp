@@ -16,6 +16,17 @@ namespace quantBacktest
             : std::runtime_error(message) {}
     };
 
+    /// A day on which the portfolio asked for does not exist: a maximum
+    /// Sharpe ratio with no positive expected excess return, a neutrality
+    /// with no solution, an empty leg (B13, section 4). The strategy may
+    /// declare what the run does then; any other `Error` stops the run.
+    class Undefined : public Error
+    {
+      public:
+        explicit Undefined(const std::string &message)
+            : Error(message) {}
+    };
+
     /// The caller raised the cancellation signal of a long call.
     class Cancelled : public Error
     {

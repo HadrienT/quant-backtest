@@ -41,6 +41,38 @@ namespace quantBacktest
     /// covariance: no expected return to estimate.
     std::vector<Real> minimum_variance(MatrixView covariance, std::span<const Real> lower, std::span<const Real> upper);
 
+    /// Minimises (1/2) w' G w - linear' w subject to A w = b and lower <= w
+    /// <= upper, G positive definite, exactly: a weight at an active bound is
+    /// equal to it, and the equalities hold to rounding. `equalities` holds A,
+    /// one row per constraint (it may have none); a bound may be infinite.
+    ///
+    /// Solved by the dual active-set method of Goldfarb and Idnani, "A
+    /// numerically stable dual method for solving strictly convex quadratic
+    /// programs", Mathematical Programming 27, 1983, with the Givens updates
+    /// of its section 3 (blueprint/decisions.md, ADR-015). It needs no
+    /// feasible start, and throws `Undefined` when the constraints have no
+    /// common point.
+    std::vector<Real> quadratic_program(MatrixView g, std::span<const Real> linear, MatrixView equalities, std::span<const Real> values,
+                                        std::span<const Real> lower, std::span<const Real> upper);
+
+    /// The portfolio of least variance within the bounds whose exposures are
+    /// those asked: `exposures` holds one row per asset characteristic
+    /// (a beta, for instance) and `values` the exposure the portfolio must
+    /// have to each, next to a budget of 100 %. Throws `Undefined` when no
+    /// portfolio has them within the bounds.
+    std::vector<Real> minimum_variance(MatrixView covariance, std::span<const Real> lower, std::span<const Real> upper, MatrixView exposures,
+                                       std::span<const Real> values);
+
+    /// The portfolio nearest to `signal` (in the sum of squared differences)
+    /// that has no exposure to any row of `exposures`, keeps the legs of the
+    /// signal and its gross exposure: an asset of the long leg stays between
+    /// zero and `max_weight`, one of the short leg between -`max_weight` and
+    /// zero, an asset outside both stays at zero, and the sum of absolute
+    /// weights is that of the signal (B13, section 3). Neutralising inside
+    /// the optimisation, not by subtracting after the fact (ADR-015). Throws
+    /// `Undefined` when no such portfolio exists.
+    std::vector<Real> neutralize(std::span<const Real> signal, MatrixView exposures, Real max_weight);
+
     /// The portfolio of highest expected excess return over volatility within
     /// the bounds (Markowitz 1952; Sharpe 1966). Throws when no admissible
     /// portfolio has a positive expected excess return.
