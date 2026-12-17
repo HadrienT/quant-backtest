@@ -1273,14 +1273,19 @@ namespace quantBacktest
                 omit(s, "haircut_sharpe_ratio", e.what());
             }
 
-            // Minimum backtest length for that many trials.
+            // Minimum backtest length for that many trials: the trials without
+            // a column count too, the bound depending on N alone.
             {
                 const Real runSharpe = sharpe_ratio(c.excess) * annual;
+                const Index n = cols + c.in.other_trials;
                 if (runSharpe > 0.0)
                 {
                     s.figures.push_back({"minimum_backtest_length",
-                                         statistic(minimum_backtest_length(cols, runSharpe), c.confidence,
-                                                   "Bailey, Borwein, Lopez de Prado and Zhu (2014), theorem 2, for " + std::to_string(cols) + " trials",
+                                         statistic(minimum_backtest_length(n, runSharpe), c.confidence,
+                                                   "Bailey, Borwein, Lopez de Prado and Zhu (2014), theorem 2, for " + std::to_string(n) + " trials" +
+                                                       (c.in.other_trials > 0 ? " (" + std::to_string(cols) + " columns and " + std::to_string(c.in.other_trials) +
+                                                                                    " trials on other windows)"
+                                                                              : ""),
                                                    "years of data under which the best of that many trials of no skill reaches the run's annualised Sharpe "
                                                    "ratio on average; the run has " +
                                                        number(static_cast<Real>(c.excess.size()) / c.ppy) + " years",
@@ -1312,7 +1317,11 @@ namespace quantBacktest
                     s.figures.push_back(
                         {"effective_deflated_sharpe_ratio",
                          statistic(deflated_sharpe_ratio(sr, skewness(c.excess), kurtosis(c.excess), c.excess.size(), e.clusters, e.sharpe_deviation),
-                                   c.confidence, how + ", dispersion of the Sharpe ratios of the clusters (inverse-variance weights within each)",
+                                   c.confidence,
+                                   how + ", dispersion of the Sharpe ratios of the clusters (inverse-variance weights within each)" +
+                                       (c.in.other_trials > 0 ? "; the " + std::to_string(c.in.other_trials) +
+                                                                    " trial(s) on other windows have no returns to cluster and are not counted"
+                                                              : ""),
                                    "probability that the run's true Sharpe ratio is positive, with the effective number of trials in place of their count",
                                    "probability")});
                 }
@@ -1399,7 +1408,11 @@ namespace quantBacktest
                 const std::string why = trials.empty() ? "no table of trials was given: " : "one trial only: ";
                 omit(s, "deflated_sharpe_ratio",
                      why + (trials.empty() ? "a deflated Sharpe ratio needs every trial of the research family"
-                                           : "there is nothing to correct for, and a deflated Sharpe ratio on one trial would not be a correction"));
+                            : c.in.other_trials > 0
+                                ? "the " + std::to_string(c.in.other_trials) +
+                                      " trial(s) on other windows raise the number of trials, but the dispersion of the Sharpe ratios is estimated on "
+                                      "the columns of the table, which needs two"
+                                : "there is nothing to correct for, and a deflated Sharpe ratio on one trial would not be a correction"));
                 omit(s, "walk_forward",
                      why + "a walk-forward chooses a trial on each training window among several, and applies the choice to the next window");
                 omit(s, "cpcv", why + "combinatorial purged cross-validation measures the trial chosen in sample out of sample, which needs several to "
@@ -1411,7 +1424,16 @@ namespace quantBacktest
             const Index rows = trials.rows();
             const Index cols = trials.cols();
             const Real annual = std::sqrt(c.ppy);
-            const std::string family = std::to_string(cols) + " trials of " + std::to_string(rows) + " periods";
+            // N of eq. 2 of Bailey and Lopez de Prado (2014): the columns and
+            // the trials on other windows (issue #739 of quant-modeling).
+            // V[{SR_n}] is estimated on the columns only, one sample of
+            // `rows` periods.
+            const Index others = c.in.other_trials;
+            const Index n = cols + others;
+            const std::string family =
+                others == 0 ? std::to_string(cols) + " trials of " + std::to_string(rows) + " periods"
+                            : std::to_string(n) + " trials (" + std::to_string(cols) + " columns of " + std::to_string(rows) + " periods and " +
+                                  std::to_string(others) + " on other windows, counted in N but not in the dispersion of the Sharpe ratios)";
 
             // The run's own Sharpe ratio, deflated by the number of trials and
             // the dispersion of their Sharpe ratios (Bailey and Lopez de
@@ -1428,18 +1450,22 @@ namespace quantBacktest
             }
             const Real deviation = standard_deviation(sharpes);
             const Real sr = sharpe_ratio(c.excess);
-            const Real threshold = expected_maximum_sharpe(cols, deviation);
-            s.figures.push_back({"trials", exact(static_cast<Real>(cols), c.confidence, "number of trials of the research family (columns of the table)", "count")});
+            const Real threshold = expected_maximum_sharpe(n, deviation);
+            s.figures.push_back({"trials", exact(static_cast<Real>(n), c.confidence,
+                                                 others == 0 ? "number of trials of the research family (columns of the table)"
+                                                             : "number of trials of the research family: " + std::to_string(cols) + " columns of the table and " +
+                                                                   std::to_string(others) + " trials on other windows",
+                                                 "count")});
             s.figures.push_back({"expected_maximum_sharpe",
                                  statistic(threshold * annual, c.confidence, "Bailey and Lopez de Prado (2014), from the " + family,
                                            "annualised Sharpe ratio the best of that many trials of no skill reaches on average", "annualised Sharpe ratio")});
             s.figures.push_back({"deflated_sharpe_ratio",
-                                 statistic(deflated_sharpe_ratio(sr, skewness(c.excess), kurtosis(c.excess), c.excess.size(), cols, deviation), c.confidence,
+                                 statistic(deflated_sharpe_ratio(sr, skewness(c.excess), kurtosis(c.excess), c.excess.size(), n, deviation), c.confidence,
                                            "Bailey and Lopez de Prado (2014): the probabilistic Sharpe ratio of the run at the expected maximum of the " + family,
                                            "probability that the run's true Sharpe ratio is positive, given the trials made", "probability")});
             try
             {
-                const DeflatedSharpe best = deflated_sharpe_of_best(trials);
+                const DeflatedSharpe best = deflated_sharpe_of_best(trials, others);
                 s.figures.push_back({"best_trial_deflated_sharpe_ratio",
                                      statistic(best.deflated_sharpe_ratio, c.confidence, "Bailey and Lopez de Prado (2014), on the best column of the " + family,
                                                "probability that the true Sharpe ratio of the best trial is positive", "probability")});

@@ -128,6 +128,13 @@ namespace quantBacktest
         /// The column of `trials` that is this run, or npos: the run is then
         /// counted as one more test by the haircut Sharpe ratio.
         Index chosen_trial = npos;
+        /// Trials of the research family that have no column of `trials`
+        /// (run on a window that does not cover the run's periods). They add
+        /// to N, the number of trials, in the expected maximum Sharpe ratio,
+        /// the deflated Sharpe ratios and the minimum backtest length; the
+        /// dispersion of the Sharpe ratios stays that of the columns (Bailey
+        /// and Lopez de Prado 2014, eq. 2; quant-modeling issue #739).
+        Index other_trials = 0;
         std::vector<NamedWindow> crises;
     };
 

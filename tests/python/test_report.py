@@ -236,6 +236,51 @@ def test_validation_needs_more_than_one_trial():
     assert "expected_max_drawdown" in without["drawdowns"]["omitted"]
 
 
+def test_trials_on_other_windows_add_to_the_number_of_trials():
+    """Issue #739 of quant-modeling: other_trials add to N (Bailey and Lopez
+    de Prado 2014, eq. 2), not to the dispersion of the Sharpe ratios."""
+    dates, close, cash, benchmark = market(days=400)
+    run = allocation(dates, close, cash)
+    returns = np.diff(run["strategy"]["value"]) / run["strategy"]["value"][:-1]
+    rng = np.random.default_rng(739)
+    trials = np.column_stack([returns, rng.normal(0.0, 0.01, (returns.size, 3))])
+
+    def validation(**kwargs):
+        out = report(
+            run,
+            cash,
+            benchmark,
+            trials=trials,
+            chosen_trial=0,
+            bootstrap_replications=0,
+            drawdown_paths=0,
+            **kwargs,
+        )
+        return out["validation"]["figures"]
+
+    aligned, wider = validation(), validation(other_trials=5)
+    assert aligned["trials"]["value"] == 4
+    assert wider["trials"]["value"] == 9
+    assert "5 trials on other windows" in wider["trials"]["convention"]
+    assert (
+        wider["expected_maximum_sharpe"]["value"]
+        > aligned["expected_maximum_sharpe"]["value"]
+    )
+    assert (
+        wider["deflated_sharpe_ratio"]["value"]
+        < aligned["deflated_sharpe_ratio"]["value"]
+    )
+    with pytest.raises(qb.Error, match="needs 'trials'"):
+        report(
+            run,
+            cash,
+            benchmark,
+            other_trials=2,
+            bootstrap_replications=0,
+            drawdown_paths=0,
+        )
+
+
 def test_series_are_aligned_by_date_and_a_missing_date_is_an_error():
     dates, close, cash, benchmark = market(days=400)
     run = allocation(dates, close, cash)

@@ -1,3 +1,6 @@
+import math
+import statistics
+
 import numpy as np
 import pytest
 
@@ -66,6 +69,48 @@ def test_overfitting_statistics_tell_noise_from_an_edge():
     assert deflated["best"] == 0
     assert deflated["deflated_sharpe_ratio"] > 0.95
     assert qb.backtest_overfitting(skilled, blocks=10)["probability"] < 0.05
+
+
+def test_trials_on_other_windows_raise_n_and_leave_v():
+    """Issue #739 of quant-modeling. Eq. 2 of Bailey and Lopez de Prado
+    (2014, kbase bailey-lopezdeprado-2014-deflated-sharpe-ratio):
+
+        SR_0 = sqrt(V[{SR_n}]) ((1 - g) Z^-1[1 - 1/N] + g Z^-1[1 - 1/(N e)]),
+
+    with N the columns plus the trials that have no column, V the variance of
+    the columns' Sharpe ratios. Computed here with the standard library's
+    normal quantile, not the engine's."""
+    returns = noise(rows=750, columns=12, seed=739)
+    annual = math.sqrt(252.0)
+    sharpes = returns.mean(axis=0) / returns.std(axis=0, ddof=1)
+    deviation = sharpes.std(ddof=1)
+    z = statistics.NormalDist().inv_cdf
+    g = 0.5772156649015329
+
+    def equation_2(n):
+        return deviation * (
+            (1.0 - g) * z(1.0 - 1.0 / n) + g * z(1.0 - 1.0 / (n * math.e))
+        )
+
+    aligned = qb.deflated_sharpe(returns)
+    assert aligned["trials"] == aligned["columns"] == 12
+    assert aligned["other_trials"] == 0
+    for others in (1, 7, 300):
+        d = qb.deflated_sharpe(returns, other_trials=others)
+        assert d["trials"] == 12 + others
+        assert d["columns"] == 12
+        assert d["other_trials"] == others
+        assert d["best"] == aligned["best"]
+        assert d["sharpe"] == aligned["sharpe"]
+        assert d["sharpe_deviation"] == aligned["sharpe_deviation"]
+        assert d["sharpe_deviation"] == pytest.approx(deviation * annual, rel=1e-12)
+        assert d["expected_maximum"] == pytest.approx(
+            equation_2(12 + others) * annual, rel=1e-9
+        )
+        assert d["expected_maximum"] > aligned["expected_maximum"]
+        assert d["deflated_sharpe_ratio"] < aligned["deflated_sharpe_ratio"]
+    with pytest.raises(qb.Error, match="non-negative"):
+        qb.deflated_sharpe(returns, other_trials=-1)
 
 
 def test_bad_inputs_are_refused():

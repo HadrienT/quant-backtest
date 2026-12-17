@@ -2,6 +2,7 @@
 #include "quantBacktest/costs/cost_model.hpp"
 #include "quantBacktest/metrics/performance.hpp"
 #include "quantBacktest/report/strategy_report.hpp"
+#include "quantBacktest/validation/overfitting.hpp"
 
 #include "support/synthetic_market.hpp"
 
@@ -394,6 +395,56 @@ namespace quantBacktest
         const StrategyReport report = strategy_report(in, config(0));
         EXPECT_EQ(report.section("validation")->figure("deflated_sharpe_ratio"), nullptr);
         EXPECT_FALSE(report.section("validation")->omitted.empty());
+    }
+
+    // Issue #739 of quant-modeling: trials on other windows add to N in the
+    // expected maximum Sharpe ratio (Bailey and Lopez de Prado 2014, eq. 2),
+    // the deflated Sharpe ratios and the minimum backtest length; the
+    // dispersion of the Sharpe ratios stays that of the columns.
+    TEST(StrategyReport, TrialsOnOtherWindowsRaiseTheNumberOfTrials)
+    {
+        const Path p = path(600, 0.0004, 0.01, 21);
+        const std::vector<Real> run = simple_returns(p.value);
+        const Index rows = run.size();
+        const Index cols = 4;
+        std::mt19937_64 random(22);
+        std::normal_distribution<Real> z(0.0, 0.01);
+        std::vector<Real> trials(rows * cols);
+        for (Index t = 0; t < rows; ++t)
+        {
+            trials[t * cols] = run[t];
+            for (Index j = 1; j < cols; ++j)
+            {
+                trials[t * cols + j] = z(random);
+            }
+        }
+        ReportInputs in;
+        in.dates = p.dates;
+        in.value = p.value;
+        in.cash_rate = p.cash;
+        in.trials = MatrixView(trials.data(), rows, cols);
+        in.chosen_trial = 0;
+        const StrategyReport aligned = strategy_report(in, config(0));
+        in.other_trials = 6;
+        const StrategyReport wider = strategy_report(in, config(0));
+        const ReportSection *a = aligned.section("validation");
+        const ReportSection *w = wider.section("validation");
+        EXPECT_EQ(a->figure("trials")->value, 4.0);
+        EXPECT_EQ(w->figure("trials")->value, 10.0);
+        EXPECT_NE(w->figure("trials")->convention.find("6 trials on other windows"), std::string::npos);
+        // The same dispersion, read back from the aligned threshold, gives the
+        // wider one with N = 10.
+        const Real deviation = a->figure("expected_maximum_sharpe")->value / expected_maximum_sharpe(4, 1.0);
+        EXPECT_NEAR(w->figure("expected_maximum_sharpe")->value, expected_maximum_sharpe(10, deviation), 1e-12);
+        EXPECT_NE(w->figure("expected_maximum_sharpe")->method.find("not in the dispersion"), std::string::npos);
+        EXPECT_LT(w->figure("deflated_sharpe_ratio")->value, a->figure("deflated_sharpe_ratio")->value);
+        EXPECT_LT(w->figure("best_trial_deflated_sharpe_ratio")->value, a->figure("best_trial_deflated_sharpe_ratio")->value);
+        // The minimum backtest length depends on N alone: it counts them too.
+        ASSERT_NE(w->figure("minimum_backtest_length"), nullptr);
+        EXPECT_GT(w->figure("minimum_backtest_length")->value, a->figure("minimum_backtest_length")->value);
+        EXPECT_NE(w->figure("minimum_backtest_length")->method.find("for 10 trials"), std::string::npos);
+        // The walk-forward and the rest read the columns only.
+        EXPECT_EQ(w->figure("probability_of_backtest_overfitting")->value, a->figure("probability_of_backtest_overfitting")->value);
     }
 
     // Issue #63: each omission says why that figure is missing, not why

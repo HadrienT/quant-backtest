@@ -392,6 +392,96 @@ namespace quantBacktest
         EXPECT_THROW(deflated_sharpe_of_best(MatrixView{}), Error);
     }
 
+    // Issue #739 of quant-modeling: trials of the selection that have no
+    // column (run on another window) raise N, not V. Eq. 2 of Bailey and
+    // Lopez de Prado (2014, kbase bailey-lopezdeprado-2014-deflated-sharpe-ratio):
+    //
+    //     SR_0 = sqrt(V[{SR_n}]) ((1 - g) Z^-1[1 - 1/N] + g Z^-1[1 - 1/(N e)]),
+    //
+    // computed here from its parts, with a normal quantile of its own (a
+    // bisection of the normal distribution function, not the library's
+    // normal_quantile) and the standard deviation of the columns' Sharpe
+    // ratios taken from their means and deviations.
+    TEST(DeflatedSharpe, TrialsWithoutAColumnRaiseNButNotTheDispersion)
+    {
+        const auto quantile = [](Real p)
+        {
+            Real lo = -40.0;
+            Real hi = 40.0;
+            for (int i = 0; i < 200; ++i)
+            {
+                const Real mid = 0.5 * (lo + hi);
+                (0.5 * std::erfc(-mid / std::sqrt(2.0)) < p ? lo : hi) = mid;
+            }
+            return 0.5 * (lo + hi);
+        };
+        const Real euler = 0.5772156649015329;
+        const auto equation2 = [&](Real n, Real deviation)
+        { return deviation * ((1.0 - euler) * quantile(1.0 - 1.0 / n) + euler * quantile(1.0 - 1.0 / (n * std::exp(1.0)))); };
+
+        std::mt19937_64 rng(739);
+        const Index rows = 750;
+        const Index columns = 12;
+        const std::vector<Real> returns = table(rows, columns, rng);
+        std::vector<Real> sharpes;
+        for (Index m = 0; m < columns; ++m)
+        {
+            Real mean = 0.0;
+            for (Index t = 0; t < rows; ++t)
+            {
+                mean += returns[t * columns + m] / static_cast<Real>(rows);
+            }
+            Real square = 0.0;
+            for (Index t = 0; t < rows; ++t)
+            {
+                square += (returns[t * columns + m] - mean) * (returns[t * columns + m] - mean);
+            }
+            sharpes.push_back(mean / std::sqrt(square / static_cast<Real>(rows - 1)));
+        }
+        Real average = 0.0;
+        for (const Real sr : sharpes)
+        {
+            average += sr / static_cast<Real>(columns);
+        }
+        Real spread = 0.0;
+        for (const Real sr : sharpes)
+        {
+            spread += (sr - average) * (sr - average);
+        }
+        const Real deviation = std::sqrt(spread / static_cast<Real>(columns - 1));
+
+        const MatrixView view{returns.data(), rows, columns};
+        const DeflatedSharpe aligned = deflated_sharpe_of_best(view);
+        EXPECT_EQ(aligned.trials, columns);
+        EXPECT_EQ(aligned.columns, columns);
+        EXPECT_EQ(aligned.other_trials, 0u);
+        EXPECT_NEAR(aligned.sharpe_deviation, deviation, 1e-12);
+        EXPECT_NEAR(aligned.expected_maximum, equation2(static_cast<Real>(columns), deviation), 1e-10);
+        Real previous = aligned.expected_maximum;
+        for (const Index others : {Index{1}, Index{5}, Index{40}, Index{1000}})
+        {
+            const DeflatedSharpe d = deflated_sharpe_of_best(view, others);
+            EXPECT_EQ(d.trials, columns + others);
+            EXPECT_EQ(d.columns, columns);
+            EXPECT_EQ(d.other_trials, others);
+            // The best and its Sharpe ratio are the columns'; V is unchanged.
+            EXPECT_EQ(d.best, aligned.best);
+            EXPECT_EQ(d.sharpe, aligned.sharpe);
+            EXPECT_EQ(d.sharpe_deviation, aligned.sharpe_deviation);
+            EXPECT_NEAR(d.expected_maximum, equation2(static_cast<Real>(columns + others), deviation), 1e-10) << others;
+            // More trials, a higher bar, a lower deflated Sharpe ratio.
+            EXPECT_GT(d.expected_maximum, previous);
+            previous = d.expected_maximum;
+            EXPECT_LT(d.deflated_sharpe_ratio, aligned.deflated_sharpe_ratio);
+            std::vector<Real> best(rows);
+            for (Index t = 0; t < rows; ++t)
+            {
+                best[t] = returns[t * columns + d.best];
+            }
+            EXPECT_DOUBLE_EQ(d.deflated_sharpe_ratio, probabilistic_sharpe_ratio(d.sharpe, d.expected_maximum, skewness(best), kurtosis(best), rows));
+        }
+    }
+
     // ---- Probability of backtest overfitting ----
 
     // Acceptance criterion: on returns without signal, the probability of

@@ -1373,19 +1373,25 @@ namespace
         return out;
     }
 
-    py::dict deflatedSharpe(const Array &returns, double periodsPerYear)
+    py::dict deflatedSharpe(const Array &returns, long long otherTrials, double periodsPerYear)
     {
         if (!(periodsPerYear > 0.0))
         {
             throw qb::Error("the number of periods per year must be positive");
         }
-        const qb::DeflatedSharpe d = qb::deflated_sharpe_of_best(configurations(returns));
+        if (otherTrials < 0)
+        {
+            throw qb::Error("'other_trials' must be a non-negative count");
+        }
+        const qb::DeflatedSharpe d = qb::deflated_sharpe_of_best(configurations(returns), static_cast<qb::Index>(otherTrials));
         const double annual = std::sqrt(periodsPerYear);
         py::dict out;
         out["best"] = d.best;
         out["sharpe"] = d.sharpe * annual;
         out["expected_maximum"] = d.expected_maximum * annual;
         out["trials"] = d.trials;
+        out["columns"] = d.columns;
+        out["other_trials"] = d.other_trials;
         out["sharpe_deviation"] = d.sharpe_deviation * annual;
         out["deflated_sharpe_ratio"] = d.deflated_sharpe_ratio;
         return out;
@@ -2067,7 +2073,7 @@ namespace
 
     py::dict strategyReport(const py::dict &run, const std::optional<Array> &cashRate, const std::optional<Array> &benchmark, const py::object &dates,
                             const std::optional<Array> &factors, const py::object &factorNames, const py::object &marketFactor,
-                            const std::optional<Array> &trials, const py::object &chosenTrial, const py::object &crises, const py::object &assets,
+                            const std::optional<Array> &trials, const py::object &chosenTrial, long long otherTrials, const py::object &crises, const py::object &assets,
                             std::size_t bootstrapReplications, double meanBlockLength, std::uint64_t seed,
                             double periodsPerYear, double confidence, double tail, std::size_t rollingWindow, std::size_t autocorrelationLags,
                             double mppmRiskAversion, double pointsPerYear, std::size_t drawdownPaths, std::size_t weightsShown,
@@ -2180,6 +2186,15 @@ namespace
                 throw qb::Error("'chosen_trial' must be a column of 'trials'");
             }
         }
+        if (otherTrials < 0)
+        {
+            throw qb::Error("'other_trials' must be a non-negative count");
+        }
+        if (otherTrials > 0 && in.trials.empty())
+        {
+            throw qb::Error("'other_trials' needs 'trials': the dispersion of the Sharpe ratios is estimated on its columns");
+        }
+        in.other_trials = static_cast<qb::Index>(otherTrials);
         in.crises = toWindows(crises);
         if (compared && run.contains("cost_summary"))
         {
@@ -3127,7 +3142,7 @@ PYBIND11_MODULE(quantbacktest, m)
           py::kw_only(),
           py::arg("cash_rate") = py::none(), py::arg("benchmark") = py::none(), py::arg("dates") = py::none(),
           py::arg("factors") = py::none(), py::arg("factor_names") = py::none(), py::arg("market_factor") = py::none(),
-          py::arg("trials") = py::none(), py::arg("chosen_trial") = py::none(), py::arg("crises") = py::none(), py::arg("assets") = py::none(),
+          py::arg("trials") = py::none(), py::arg("chosen_trial") = py::none(), py::arg("other_trials") = 0, py::arg("crises") = py::none(), py::arg("assets") = py::none(),
           py::arg("bootstrap_replications"), py::arg("mean_block_length"), py::arg("seed"),
           py::arg("periods_per_year") = 252.0, py::arg("confidence") = 0.95, py::arg("tail") = 0.05,
           py::arg("rolling_window") = 252, py::arg("autocorrelation_lags") = 10, py::arg("mppm_risk_aversion") = 3.0,
@@ -3150,6 +3165,10 @@ PYBIND11_MODULE(quantbacktest, m)
           "    period of the run and a cash rate, the multiple-testing figures compare each\n"
           "    trial with cash. chosen_trial: the column of trials that is this run, or None\n"
           "    (the haircut Sharpe ratio then counts the run as one more test).\n"
+          "other_trials: trials of the family without a column of trials (run on a window\n"
+          "    that does not cover the run's periods): they add to N in the expected maximum\n"
+          "    Sharpe ratio, the deflated Sharpe ratios and the minimum backtest length, not\n"
+          "    to the dispersion of the Sharpe ratios (Bailey and Lopez de Prado 2014, eq. 2).\n"
           "crises: list of {name, start, end} (or tuples); None uses reference_crises(),\n"
           "    [] none. assets: the names of the columns of the exposure.\n"
           "bootstrap_replications, mean_block_length, seed: the stationary bootstrap of every\n"
@@ -3388,11 +3407,16 @@ PYBIND11_MODULE(quantbacktest, m)
     m.def("deflated_sharpe", &deflatedSharpe,
           py::arg("returns"),
           py::kw_only(),
+          py::arg("other_trials") = 0,
           py::arg("periods_per_year") = 252.0,
           "Deflated Sharpe ratio (Bailey and Lopez de Prado 2014) of the best column of the\n"
           "table, every column counting as one trial.\n\n"
-          "Returns a dict: best, sharpe, expected_maximum and sharpe_deviation (annualised),\n"
-          "trials, deflated_sharpe_ratio (a probability).");
+          "other_trials: trials of the same selection that have no column (run on another\n"
+          "    window). They add to N, the number of trials of eq. 2, but not to\n"
+          "    V[{SR_n}], the variance of the Sharpe ratios, estimated on the columns.\n\n"
+          "Returns a dict: best, sharpe, expected_maximum and sharpe_deviation (annualised,\n"
+          "the deviation over the columns), trials (N = columns + other_trials), columns,\n"
+          "other_trials, deflated_sharpe_ratio (a probability).");
 
     m.def("backtest_overfitting", &backtestOverfitting,
           py::arg("returns"),
