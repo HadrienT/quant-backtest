@@ -1,0 +1,259 @@
+# B16 — Costs and capacity
+
+| | |
+|---|---|
+| **Status** | Specified (issue #38; four pull requests after this one, section 8) |
+| **Depends on** | B2 (the square-root impact of `costs/`), B11 (the language reserves `buy_hold_band`), B14 (the report omits `costs.capacity` until this package) |
+| **Blocks** | Nothing; the borrow fees on real data wait for HadrienT/data-ingest#91 (section 5) |
+| **Decision** | No ADR: the three choices of section 7 add to the contract without changing what exists |
+
+A backtest at one capital says what a small trader could have earned. A fund wants to know how
+the result degrades as it grows, from what capital it stops paying, and how much a cheaper trading
+rule buys back. B16 answers with what `costs/` already holds: the square-root impact of
+Almgren, Thum, Hauptmann and Li (2005), the trailing volatility and dollar volume, and the share of
+the daily volume traded. It adds no new cost model.
+
+## 1. The capacity curve
+
+`capacity_curve` reruns one strategy at a list of capitals, with the same data, the same costs and
+an impact coefficient $Y$ that must be given. The square-root law makes the cost of an order of
+amount $A$ grow as $A^{3/2}$, so its share of the capital grows as $\sqrt{C}$: the net result
+falls with capital, which a run at one capital cannot show.
+
+- The capitals are positive and strictly increasing; at least two.
+- Each capital is one run of `run_allocation` (or `run_strategy` for a script, section 1.3) with
+  `initial_value` set to it and nothing else changed. The runs are independent, run in parallel,
+  and the result does not depend on the number of threads (principle 8).
+- `impact_coefficient` is required. Without impact the curve is flat by construction (section 6),
+  and a call that asks for it anyway gets a flat curve, not an error: the flat curve is the check.
+
+For each capital the result gives:
+
+| Field | Meaning | Uncertainty |
+|---|---|---|
+| `capital` | The initial value of the run | exact |
+| `sharpe` | Annualised Sharpe ratio of the net excess returns over cash | the interval of `sharpe_estimate` (Lo 2002, Mertens 2002) |
+| `excess_return` | Mean daily net excess return over cash, times 252 | Newey-West interval, lag of `newey_west_lag` |
+| `annual_cost_bps` | Costs paid over the value, per year | exact (a sum over the run) |
+| `impact_share` | Share of those costs that is impact | exact |
+| `turnover` | Annualised one-sided turnover | exact |
+| `participation` | Median and maximum share of the daily dollar volume of the executions (section 5.2 of the companion) | exact |
+| `rejected` | Orders rejected, by status | exact |
+
+Every figure carries its unit and its convention, as in B14.
+
+### 1.1 The break-even capital
+
+The break-even capital $C^\ast$ is the capital at which the net excess return is zero. This is the
+"break-even capacity" of Frazzini, Israel and Moskowitz: the fund size "calibrated so that trading
+costs would be large enough to fully erode the expected return of the strategy" (FIM 2018,
+conclusion, about their companion study of anomalies). It is not the capacity of
+Novy-Marx and Velikov (2016, section 6), which is the capital new traders can add before the
+**last** of them loses money; that one needs a model of who trades first, which this engine does
+not have.
+
+- **Point estimate.** On the grid, find the first pair of consecutive capitals where the net
+  excess return changes sign. Bisect on $\log C$ between them, running the strategy at each
+  midpoint, until the bracket is narrower than 0.1 % in capital or after 30 runs. The result is the
+  midpoint of the last bracket.
+- **Interval.** The capitals at which each bound of the interval of the excess return crosses zero,
+  found the same way: the lower bound gives the lower end, the upper bound gives the upper end.
+  This is the set of capitals at which a zero excess return is not rejected (test inversion).
+- **Omitted, with the reason**, never extrapolated (principle 3):
+  - the net excess return does not change sign on the grid: "positive (or negative) at every
+    capital of the grid, from C_min to C_max";
+  - it changes sign more than once: "not monotone in capital on the grid";
+  - the lower bound is already negative at the smallest capital, or the upper bound still positive
+    at the largest: the interval is not bounded on the grid, and the figure is omitted with which
+    side is unbounded.
+
+### 1.2 The cost sensitivity curve
+
+Section 5.2 of the companion asks for the net Sharpe ratio as a function of the assumed cost, "a
+curve, not a point". `cost_sensitivity` reruns the strategy at one capital over a list of
+proportional costs (in basis points of the amount traded), with the same runner as section 1. It
+gives, for each cost, `sharpe` and `excess_return` with their intervals and `annual_cost_bps`. It
+stands next to `break_even_cost` of the cost report, which is the point where that curve's excess
+return crosses zero.
+
+### 1.3 Allocations and scripts
+
+The four entry points mirror `run_allocation` and `run_strategy`:
+
+| Python | Strategy |
+|---|---|
+| `capacity_curve(..., capitals=...)` | the built-in allocation, same arguments as `run_allocation` |
+| `strategy_capacity_curve(script, ..., capitals=...)` | a script, same arguments as `run_strategy` |
+| `cost_sensitivity(..., proportional_costs=...)` | the built-in allocation |
+| `strategy_cost_sensitivity(script, ..., proportional_costs=...)` | a script |
+
+`sizing`, `whole_shares`, the futures and the margins pass through unchanged. With `whole_shares`,
+a small capital holds fewer assets than a large one; the result says so in its conventions.
+
+## 2. In the report
+
+`strategy_report` gains `capacity=` and `cost_sensitivity=`, which take the dictionaries returned
+by section 1 as they are. The report does not run the strategy again: it lays out what it is given,
+like `trials=` for the validation section.
+
+- The costs section gains the figure `break_even_capital` (or its omission with the reason of
+  section 1.1), and the charts `capacity` (net Sharpe and its interval against capital, log scale)
+  and `cost_sensitivity` (net Sharpe and its interval against the proportional cost).
+- Without `capacity=`, the omission reads "the capacity curve was not given: run capacity_curve",
+  in place of today's "comes with work package B16".
+- The golden report changes only by those keys.
+
+## 3. The buy/hold spread
+
+Novy-Marx and Velikov (2016, section 5.1) find that a buy/hold spread is the most effective single
+way to cut the costs of an anomaly: "traders buy into a stock when it enters the buy range (e.g.,
+highest 10% on some signal), but do not sell the stock until it falls out of the hold range, which
+is larger than the buy range". On the short side the same rule holds from the bottom. Their
+momentum factor with a 10 %/20 % rule keeps a net return of 0.51 % a month against 0.31 % and
+0.37 % for the two other techniques (their Table 5).
+
+The overlay `buy_hold_band(buy, hold)` is already declared in the language. B16 runs it:
+
+- It applies to a `long_short` portfolio whose legs are given as fractions (`top 10%`,
+  `bottom 10%`). The checker refuses it, at its position, on any other portfolio and on a leg
+  given as a count.
+- `buy` must equal the fraction of each leg, and `hold` must be at least `buy`. The checker says
+  which one is wrong. Writing the fraction twice is redundant, but the alternative, letting one
+  override the other, is a silent choice (principle 3).
+- It must be the first overlay, because it changes which assets form the legs and every other
+  overlay acts on the weights.
+- **The rule, at each rebalancing.** An asset is in the long leg if it ranks in the top `buy`
+  fraction of the score, or if it is held long at the decision close and ranks in the top `hold`
+  fraction. The short leg is the same from the bottom. An asset that would be in both legs is in
+  neither, as in B13. The weights of each leg are then those of `long_short` (`equal`, `rank`,
+  `proportional`) over the assets of the leg.
+- **State.** "Held long" is read from the book of the strategy (`BookView`), a position above zero
+  at the decision close. The language gains no state of its own, so this does not wait for the ADR
+  on state of #61, and `decision_at` gives the same decision as the run on that day.
+- **What it does not do.** Novy-Marx and Velikov choose the thresholds so that the number of names
+  matches the decile portfolio (their Appendix C.1). The overlay takes the thresholds as given: the
+  number of names varies, and the report shows it in the exposure section.
+
+The corpus of B11 gains a script with the band, its fingerprint pinned. `operators.cpp` drops
+`.later("B16", "#38")` for `.delivered("B16")`, and `RefusesWhatComesInALaterWorkPackage` drops
+the operator.
+
+## 4. Calibrating the impact coefficient on real executions
+
+Frazzini, Israel and Moskowitz (2018) measure the costs of $1.7 trillion of trades of one large
+manager. Their model (Table VII, column 5) predicts the market impact, in basis points, from the
+size of the order as a percentage of the daily dollar volume, $x$. Their Table X, Panel A compares
+it to the costs reported by three brokers (2008-2011):
+
+| %DTV | Brokers' average (bp) | FIM model (bp) | FIM model $/\sqrt{x}$ |
+|---|---|---|---|
+| 0.25-0.5 % | 5.50 | 5.85 | 9.55 |
+| 0.5-1 % | 10.67 | 8.24 | 9.51 |
+| 1-1.5 % | 13.00 | 10.75 | 9.62 |
+| 1.5-2 % | 13.00 | 12.79 | 9.67 |
+| 2-5 % | 17.25 | 17.97 | 9.61 |
+| 5-10 % | 22.00 | 27.28 | 9.96 |
+
+(The last column divides by the square root of the middle of each bucket.) Their model is very
+close to a pure square root, $\text{MI} \approx 9.6\sqrt{x}$ bp with $x$ in percent. Our law gives
+$10^4\, Y \sigma_d \sqrt{x/100} = 10^3\, Y \sigma_d \sqrt{x}$ bp. The two agree when
+
+$$Y \sigma_d \approx 0.96\,\% .$$
+
+For a large capitalisation with a daily volatility of 1.5 % to 2 %, that is $Y \approx 0.5$ to
+$0.65$, half the "order of 1" of the companion. FIM also show that models fitted on TAQ data
+overstate these costs two to five times at large sizes (their section IV and Table X), which is the
+direction of the warning on the spread estimators in section 5.1 of the companion.
+
+Decision 2 (section 7): this is a **documented calibration**, not a second model. The engine keeps
+one impact law and no default $Y$. The spec, the companion and the docstring of
+`impact_coefficient` give the calibration and its limits:
+
+- FIM's volume is the average over one year; ours is the trailing window `impact_window`.
+- In FIM the volatility adds to the cost; in our law it multiplies it. The calibration holds for an
+  asset of the given volatility, not across assets of different volatilities.
+- FIM's impact is measured against the price at the order, before commissions.
+
+The test of section 6 runs one order per bucket through `SquareRootImpactCost` with
+$Y \sigma_d = 0.96\,\%$ and checks that the cost is within 5 % of the FIM model column and within a
+factor of 1.5 of the brokers' average.
+
+## 5. Borrow fees by asset
+
+Today a short position pays one `borrow_rate` series, the same for every asset. The companion
+(section 5.1) puts the fee at 0.25 % to 0.5 % a year for an easy stock and several tens of percent
+for a hard one, so one series hides exactly the stocks a short leg picks.
+
+- `MarketData` gains an optional table `borrow_fee`, one row per date and one column per asset,
+  with the convention of `borrow_rate`: the fee of the period that ends at the row's date, on the
+  value of the shares borrowed at the close of that date.
+- Giving both `borrow_rate` and `borrow_fee` is an error: one would silently win.
+- **NaN means not borrowable**, never "use the average" (principle 3):
+  - a short sale executing on a day whose fee is NaN is rejected with the status
+    `rejected_no_borrow`, and the journal keeps the line;
+  - a short held into a day whose fee is NaN is **recalled**: the shares are bought back at the
+    execution price of that day with the status `recalled`, before any other order of the day. No
+    fee is charged for that day, since nothing is borrowed at its close.
+- Point in time: the row of day $t$ must be known before the open of $t$. The data source decides
+  if it can promise that; data-ingest states it in its table description.
+- A short future borrows nothing, as today.
+- The conventions say which input was used: one rate for every asset, or a fee per asset with the
+  count of rejected and recalled orders.
+- **Data**: there is no source of borrow fees in Postgres today. The engine support ships without
+  it, and HadrienT/data-ingest#91 asks for one (decision 1).
+
+## 6. Acceptance
+
+- **Decreasing.** On a synthetic market where the strategy trades, the net excess return and the
+  net Sharpe ratio decrease with capital, with $Y > 0$ (property test, several seeds).
+- **Flat.** With $Y = 0$ and no cost that depends on size, every capital gives the same returns,
+  bit for bit when the run holds no whole shares.
+- **Root.** The net excess return of a run at the break-even capital is zero within the tolerance of
+  the bisection; the interval contains the point estimate; a strategy with a positive excess return
+  at every capital has no break-even capital and says why.
+- **Threads.** The curve is the same with one thread and with eight.
+- **Cost sensitivity.** The excess return falls linearly with the proportional cost when the trades
+  do not change with it, and crosses zero at `break_even_cost` of the cost report.
+- **Calibration.** The FIM test of section 4.
+- **Band.** `buy_hold_band(buy=b, hold=b)` gives the run of `long_short` without the overlay, bit
+  for bit. With `hold > buy`, every asset bought ranks inside the buy fraction, every asset sold
+  ranks outside the hold fraction, and the turnover on a persistent synthetic signal is lower than
+  without the band. `decision_at` agrees with the run on every day.
+- **Borrow fees.** A short in an asset with a NaN fee is rejected and the journal says why; a short
+  held into a NaN is recalled at that day's price; the book stays balanced (the conservation test
+  of section 16 of the companion) with fees that differ by asset; a single-rate run is unchanged
+  bit for bit.
+
+## 7. Decisions
+
+1. **Borrow fees.** B16 delivers the engine support for a table by asset (section 5). The data
+   source is HadrienT/data-ingest#91.
+2. **Frazzini, Israel and Moskowitz** calibrate $Y$ (section 4). Their regression is not added as a
+   second impact model: it needs the idiosyncratic volatility, the VIX and the market capitalisation
+   on each order, and it would give two answers to the same question.
+3. **Capacity is a separate call**, `capacity_curve`, whose output the report takes through
+   `capacity=`. A report that ran the strategy at ten capitals would take ten times as long and
+   would hide the runs it made.
+
+## 8. Delivery
+
+| PR | Content |
+|---|---|
+| 0 | This specification |
+| 1 | `capacity_curve`, the break-even capital, `cost_sensitivity`, their script versions, their property tests; the FIM calibration test and its note in the companion |
+| 2 | The report: `capacity=` and `cost_sensitivity=`, the costs section, the golden report |
+| 3 | `buy_hold_band` in the engine and the language, its corpus entry |
+| 4 | `borrow_fee` by asset, `rejected_no_borrow` and `recalled`, the contract |
+
+PR 2 needs PR 1. PR 3 and PR 4 are independent of the others.
+
+## References
+
+- Almgren, R., Thum, C., Hauptmann, E. and Li, H. (2005), "Direct Estimation of Equity Market
+  Impact", *Risk* 18(7).
+- Frazzini, A., Israel, R. and Moskowitz, T. J. (2018), "Trading Costs", working paper, SSRN 3229719.
+- Novy-Marx, R. and Velikov, M. (2016), "A Taxonomy of Anomalies and Their Trading Costs", *Review of
+  Financial Studies* 29(1), pp. 104-147.
+- Tóth, B., Lempérière, Y., Deremble, C., de Lataillade, J., Kockelkoren, J. and Bouchaud, J.-P.
+  (2011), "Anomalous Price Impact and the Critical Nature of Liquidity in Financial Markets",
+  *Physical Review X* 1, 021006.
