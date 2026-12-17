@@ -88,8 +88,7 @@ their own (an ADR on state in the language); the replication against `UMD` belon
 Available optimization constraints: per-asset bounds and budget, nothing else (ADR-010).
 
 The hedging backtest runs in a **simulated world** only (Black-Scholes or Heston); the version on
-historical surfaces awaits data (issue #15). It works around a defect of the `quantModeling` Heston
-pricer far from the strike (ADR-011): to be removed when `quant-modeling#168` is fixed.
+historical surfaces awaits data (issue #15).
 
 The accounting engine can sell short (`allow_short`, with a provided borrow rate), round to whole
 lots (`whole_shares`) and charge a square-root market impact. What it does **not** do yet (issue #9):
