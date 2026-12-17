@@ -210,6 +210,17 @@ quantity   = NUMBER , [ "%" | "bp" | "d" | "m" | "y" ] ;
              "portfolio long_short(c, long=top 50%, short=bottom 50%, window=21d)\n",
              "362e34616bf780fcfc6f85b373bd53947d5113c9b771430c3160343a0267feff",
              true},
+            {"Momentum with a buy/hold spread, as Novy-Marx and Velikov build it to cut its costs: each month buy the stocks that enter the "
+             "top decile of the 12-1 momentum and keep them until they leave the top quintile, and short the bottom decile the same way, "
+             "keeping the shorts until they leave the bottom quintile.",
+             "strategy \"Momentum with a buy/hold spread\"\n"
+             "universe all\n"
+             "schedule rebalance monthly\n"
+             "signal mom = momentum(lookback=12m, skip=1m)\n"
+             "portfolio long_short(mom, long=top 10%, short=bottom 10%)\n"
+             "overlay buy_hold_band(buy=10%, hold=20%)\n",
+             "3626169699ad01e795c5a5ab006d1638b4e138e0c53896102deef0b028bea75c",
+             true},
         };
         return entries;
     }

@@ -118,6 +118,17 @@ namespace quantBacktest
         virtual void signal(const MarketView &market, std::span<const std::uint8_t> flags, SignalDay &day) const;
     };
 
+    /// The buy/hold spread of Novy-Marx and Velikov ("A Taxonomy of
+    /// Anomalies and Their Trading Costs", Review of Financial Studies 29(1),
+    /// 2016, section 5.1): an asset enters a leg of `long_short` when it ranks
+    /// in the `buy` fraction of the score at that leg's end, and leaves it only
+    /// when it no longer ranks in the `hold` fraction.
+    struct BuyHoldBand
+    {
+        Real buy = 0.0;
+        Real hold = 0.0;
+    };
+
     struct AllocationConfig
     {
         AllocationMethod method = AllocationMethod::EqualWeight;
@@ -167,6 +178,11 @@ namespace quantBacktest
         /// earlier portfolio that can no longer be held is sold, its weight
         /// going to cash.
         Index cohorts = 1;
+        /// For long_short with its legs chosen by the strategy script: an
+        /// asset held on a side at the decision close stays in that leg while
+        /// it ranks in the hold fraction (B16). The legs the script chooses are
+        /// the buy fraction.
+        std::optional<BuyHoldBand> band;
 
         OnUndefined on_undefined = OnUndefined::Fail;
 
@@ -236,6 +252,7 @@ namespace quantBacktest
         void estimateOrThrow(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
         void checkTriggers(const MarketView &market, Decision &decision);
         std::vector<Real> signalWeights(const SignalDay &day, std::span<const Index> eligible) const;
+        void widenLegs(SignalDay &day, std::span<const Index> eligible) const;
         std::vector<Real> constrained(std::vector<Real> w, const SignalDay &day, std::span<const Index> eligible) const;
         void sizeFull(std::span<Real> weights, std::span<const Real> covariance, std::span<const Index> assets, std::vector<RebalanceReason> &reasons);
         bool emit(const MarketView &market, Decision &decision, std::vector<Real> weights, bool partial, std::vector<RebalanceReason> reasons, Real sharpe,
@@ -247,6 +264,9 @@ namespace quantBacktest
         std::vector<AllocationRecord> history_;
         std::vector<UndefinedDay> undefined_;
         std::vector<Real> held_;
+        /// The side of each position at the decision close: +1 long, -1
+        /// short, 0 none; what the buy/hold band reads.
+        std::vector<std::int8_t> heldSide_;
         /// Weights of the last estimation, before the caps.
         std::vector<Real> base_;
         /// What the triggers compare the book with: the last full target,

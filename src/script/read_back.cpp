@@ -536,6 +536,12 @@ namespace quantBacktest::script
                 {
                     return "Scale the portfolio down when the sum of its absolute weights is above " + w(o, "maximum") + ".";
                 }
+                if (o.text == "buy_hold_band")
+                {
+                    return "Buy an asset into a leg when it ranks in the " + w(o, "buy") + " of the score at that leg's end, and keep it while it ranks in "
+                                                                                           "the " +
+                           w(o, "hold") + " (the buy/hold spread of Novy-Marx and Velikov 2016), which cuts the trading.";
+                }
                 if (o.text == "overlapping")
                 {
                     return "Hold the mean of the last " + w(o, "holding") +

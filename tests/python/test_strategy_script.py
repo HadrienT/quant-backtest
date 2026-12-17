@@ -87,7 +87,8 @@ def test_the_grammar_is_exported_from_the_registry():
     assert by_name[("reversal", "expression")]["runs_in"] == "B12"
     assert by_name[("rank_weights", "portfolio")]["runs_in"] == "B13"
     assert by_name[("rank_weights", "portfolio")]["available"]
-    assert not by_name[("buy_hold_band", "overlay")]["available"]
+    assert by_name[("buy_hold_band", "overlay")]["available"]
+    assert by_name[("buy_hold_band", "overlay")]["runs_in"] == "B16"
     assert by_name[("lag", "expression")]["returns"] == "the type of x"
 
 

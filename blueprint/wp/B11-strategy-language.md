@@ -138,7 +138,7 @@ from the dates, before anything is decided.
 | Portfolio | `long_short` with a short leg or other weights, `rank_weights`, `proportional` | B13 |
 | Overlay | `target_volatility`, `volatility_cap`, `risk_contribution_cap`, `max_weight` (the rules of ADR-018); estimators `realized(window)`, `ewma(decay, window)` | B11 |
 | Overlay | `neutral(dollar \| beta \| sector)`, `max_gross` | B13 |
-| Overlay | `buy_hold_band(buy, hold)` (Novy-Marx & Velikov 2016) | B16 |
+| Overlay | `buy_hold_band(buy, hold)` (Novy-Marx & Velikov 2016) | B16 (delivered) |
 | Costs | `proportional(rate)`, `spread(estimator, window, min_pairs)`, `impact(sqrt, coefficient, window)` | B11 |
 | `on_undefined` | `fail` | B11 |
 | `on_undefined` | `hold`, `cash` | B13 |

@@ -499,8 +499,8 @@ namespace quantBacktest::script
                   "buys an asset when it enters the buy band and sells it only when it leaves the hold band, which cuts turnover")
                     .with(params({std::move(P("buy", Type::Fraction, "the share of the ranking an asset must enter to be bought").above(0.0).atMost(1.0)),
                                   std::move(P("hold", Type::Fraction, "the share of the ranking an asset must leave to be sold").above(0.0).atMost(1.0))}))
-                    .reference("Novy-Marx and Velikov (2016), Review of Financial Studies 29(1)")
-                    .later("B16", "#38"),
+                    .reference("Novy-Marx and Velikov (2016), Review of Financial Studies 29(1), section 5.1")
+                    .delivered("B16"),
 
                 // ---- Estimators ----
                 O("realized", Context::Estimator, "estimator", Type::Estimator, "the sample covariance of the daily total returns over the window")
