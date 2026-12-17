@@ -444,7 +444,7 @@ namespace quantBacktest
         std::vector<Real> a;
         std::vector<Real> b;
         correlatedPair(800, 0.0008, 0.0003, 0.6, rng, a, b);
-        const SharpeDifference d = sharpe_difference(a, b, 252.0, 0.95, noBootstrap());
+        const SharpeDifference d = sharpe_difference(a, b, 252.0, 0.95, noBootstrap(), 1);
         const Real s1 = sharpe_ratio(a);
         const Real s2 = sharpe_ratio(b);
         const Real rho = d.correlation;
@@ -458,12 +458,12 @@ namespace quantBacktest
         EXPECT_NE(d.analytical.method.find("Memmel"), std::string::npos);
 
         // A series against itself: no difference, nothing to reject.
-        const SharpeDifference same = sharpe_difference(a, a, 252.0, 0.95, noBootstrap());
+        const SharpeDifference same = sharpe_difference(a, a, 252.0, 0.95, noBootstrap(), 1);
         EXPECT_NEAR(same.analytical.value, 0.0, 1e-12);
         EXPECT_NEAR(same.p_value, 1.0, 1e-6);
 
-        EXPECT_THROW(sharpe_difference(a, std::vector<Real>(10, 0.0), 252.0, 0.95, noBootstrap()), Error);
-        EXPECT_THROW(sharpe_difference(a, std::vector<Real>(800, 0.0), 252.0, 0.95, noBootstrap()), Error);
+        EXPECT_THROW(sharpe_difference(a, std::vector<Real>(10, 0.0), 252.0, 0.95, noBootstrap(), 1), Error);
+        EXPECT_THROW(sharpe_difference(a, std::vector<Real>(800, 0.0), 252.0, 0.95, noBootstrap(), 1), Error);
     }
 
     // Two Sharpe ratios on the same period are correlated: the more the two
@@ -475,9 +475,9 @@ namespace quantBacktest
         std::vector<Real> a;
         std::vector<Real> b;
         correlatedPair(1500, 0.0006, 0.0006, 0.0, rng, a, b);
-        const Real loose = sharpe_difference(a, b, 252.0, 0.95, noBootstrap()).analytical.standard_error;
+        const Real loose = sharpe_difference(a, b, 252.0, 0.95, noBootstrap(), 1).analytical.standard_error;
         correlatedPair(1500, 0.0006, 0.0006, 0.95, rng, a, b);
-        const Real tight = sharpe_difference(a, b, 252.0, 0.95, noBootstrap()).analytical.standard_error;
+        const Real tight = sharpe_difference(a, b, 252.0, 0.95, noBootstrap(), 1).analytical.standard_error;
         EXPECT_LT(tight, 0.3 * loose);
     }
 
@@ -493,7 +493,7 @@ namespace quantBacktest
         for (int draw = 0; draw < draws; ++draw)
         {
             correlatedPair(750, 0.0005, 0.0005, 0.7, rng, a, b);
-            rejected += sharpe_difference(a, b, 252.0, 0.95, noBootstrap()).p_value < 0.05 ? 1 : 0;
+            rejected += sharpe_difference(a, b, 252.0, 0.95, noBootstrap(), 1).p_value < 0.05 ? 1 : 0;
         }
         EXPECT_NEAR(static_cast<Real>(rejected) / draws, 0.05, 0.02);
     }
@@ -512,7 +512,7 @@ namespace quantBacktest
         {
             correlatedPair(500, 0.0005, 0.0005, 0.7, rng, a, b);
             config.seed = static_cast<std::uint64_t>(draw);
-            const SharpeDifference d = sharpe_difference(a, b, 252.0, 0.95, config);
+            const SharpeDifference d = sharpe_difference(a, b, 252.0, 0.95, config, 1);
             ASSERT_TRUE(d.bootstrap.has_value());
             rejected += *d.bootstrap_p_value < 0.05 ? 1 : 0;
             // The interval and the p-value tell the same story, up to the
@@ -530,11 +530,135 @@ namespace quantBacktest
         // strategies, over six years: seen every time.
         correlatedPair(1500, 0.0020, 0.0005, 0.9, rng, a, b);
         config.seed = 1;
-        const SharpeDifference d = sharpe_difference(a, b, 252.0, 0.95, config);
+        const SharpeDifference d = sharpe_difference(a, b, 252.0, 0.95, config, 1);
         EXPECT_LT(d.p_value, 1e-6);
         EXPECT_LT(*d.bootstrap_p_value, 0.01);
         EXPECT_GT(d.bootstrap->lower, 0.0);
         EXPECT_NEAR(d.bootstrap->standard_error, d.analytical.standard_error, 0.25 * d.analytical.standard_error);
+    }
+
+    namespace
+    {
+
+        // Two series with the same mean and the same AR(1) dynamics, so the
+        // same Sharpe ratio, with correlated innovations: what Ledoit and
+        // Wolf (2008, section 4) simulate to show that Memmel's test is
+        // liberal on time series.
+        void autocorrelatedPair(Index count, Real meanFirst, Real meanSecond, Real phi, Real rho, std::mt19937_64 &rng, std::vector<Real> &first,
+                                std::vector<Real> &second)
+        {
+            std::normal_distribution<Real> normal(0.0, 1.0);
+            first.assign(count, 0.0);
+            second.assign(count, 0.0);
+            Real x = 0.0, y = 0.0;
+            for (Index t = 0; t < count + 50; ++t)
+            {
+                const Real common = normal(rng);
+                const Real own = normal(rng);
+                x = phi * x + 0.01 * common;
+                y = phi * y + 0.01 * (rho * common + std::sqrt(1.0 - rho * rho) * own);
+                if (t >= 50)
+                {
+                    first[t - 50] = meanFirst + x;
+                    second[t - 50] = meanSecond + y;
+                }
+            }
+        }
+
+    } // namespace
+
+    TEST(CircularBlockBootstrap, BlocksAreConsecutiveAndWrapAround)
+    {
+        Random random(3, 1);
+        std::vector<Index> indices(23);
+        circular_block_bootstrap_indices(20, 4, random, indices);
+        for (Index k = 0; k < indices.size(); ++k)
+        {
+            EXPECT_LT(indices[k], 20u);
+            if (k % 4 != 0)
+            {
+                EXPECT_EQ(indices[k], (indices[k - 1] + 1) % 20) << k;
+            }
+        }
+        EXPECT_THROW(circular_block_bootstrap_indices(20, 0, random, indices), Error);
+        EXPECT_THROW(circular_block_bootstrap_indices(20, 21, random, indices), Error);
+    }
+
+    // Section 3.1 of Ledoit and Wolf: the same difference with the 1/T
+    // variance, and on independent Gaussian returns a standard error close
+    // to the one of Memmel's formula, which is right there.
+    TEST(SharpeDifference, HacAgreesWithMemmelOnIndependentGaussianReturns)
+    {
+        std::mt19937_64 rng(31);
+        std::vector<Real> a;
+        std::vector<Real> b;
+        correlatedPair(4000, 0.0008, 0.0003, 0.6, rng, a, b);
+        const SharpeDifference d = sharpe_difference(a, b, 252.0, 0.95, noBootstrap(), 1);
+        const Real n = 4000.0;
+        EXPECT_NEAR(d.hac.value, (sharpe_ratio(a) - sharpe_ratio(b)) * std::sqrt(n / (n - 1.0)) * std::sqrt(252.0), 1e-9);
+        EXPECT_NEAR(d.hac.standard_error, d.analytical.standard_error, 0.1 * d.analytical.standard_error);
+        EXPECT_NEAR(d.hac_p_value, 2.0 * normal_cdf(-std::abs(d.hac.value) / d.hac.standard_error), 1e-12);
+        EXPECT_EQ(d.hac.unit, "annualised Sharpe ratio");
+        EXPECT_FALSE(d.studentized.has_value());
+    }
+
+    // Section 16: on autocorrelated returns with equal Sharpe ratios, the
+    // studentized bootstrap holds its level where Memmel's test does not
+    // (Ledoit and Wolf 2008, table 1).
+    TEST(SharpeDifference, StudentizedBootstrapHoldsItsLevelOnTimeSeries)
+    {
+        std::mt19937_64 rng(32);
+        std::vector<Real> a;
+        std::vector<Real> b;
+        BootstrapConfig config;
+        config.replications = 199;
+        config.threads = 4;
+        const int draws = 400;
+        int studentized = 0;
+        int memmel = 0;
+        for (int draw = 0; draw < draws; ++draw)
+        {
+            autocorrelatedPair(480, 0.0006, 0.0006, 0.4, 0.5, rng, a, b);
+            config.seed = static_cast<std::uint64_t>(draw);
+            const SharpeDifference d = sharpe_difference(a, b, 252.0, 0.95, config, 8);
+            ASSERT_TRUE(d.studentized.has_value());
+            EXPECT_EQ(d.block_size, 8u);
+            studentized += *d.studentized_p_value <= 0.05 ? 1 : 0;
+            memmel += d.p_value <= 0.05 ? 1 : 0;
+            // The interval and the p-value of eq. (9) tell the same story,
+            // up to one resample at the boundary.
+            const bool excludesZero = d.studentized->lower > 0.0 || d.studentized->upper < 0.0;
+            if (excludesZero != (*d.studentized_p_value <= 0.05))
+            {
+                EXPECT_NEAR(*d.studentized_p_value, 0.05, 0.01) << "draw " << draw;
+            }
+        }
+        // 400 draws: a sampling error of 1.1 %.
+        EXPECT_NEAR(static_cast<Real>(studentized) / draws, 0.05, 0.035);
+        EXPECT_GT(static_cast<Real>(memmel) / draws, 0.12);
+    }
+
+    TEST(SharpeDifference, StudentizedBootstrapSeesARealDifferenceAndIgnoresTheThreads)
+    {
+        std::mt19937_64 rng(33);
+        std::vector<Real> a;
+        std::vector<Real> b;
+        autocorrelatedPair(1500, 0.0025, 0.0003, 0.2, 0.9, rng, a, b);
+        BootstrapConfig config;
+        config.replications = 499;
+        config.seed = 5;
+        config.threads = 1;
+        const SharpeDifference one = sharpe_difference(a, b, 252.0, 0.95, config, 10);
+        config.threads = 3;
+        const SharpeDifference three = sharpe_difference(a, b, 252.0, 0.95, config, 10);
+        ASSERT_TRUE(one.studentized && three.studentized);
+        EXPECT_EQ(one.studentized->lower, three.studentized->lower);
+        EXPECT_EQ(*one.studentized_p_value, *three.studentized_p_value);
+        EXPECT_GT(one.studentized->lower, 0.0);
+        EXPECT_LE(*one.studentized_p_value, 2.0 / 500.0);
+        EXPECT_NE(one.studentized->method.find("blocks of 10"), std::string::npos);
+        EXPECT_THROW(sharpe_difference(a, b, 252.0, 0.95, config, 0), Error);
+        EXPECT_THROW(sharpe_difference(a, b, 252.0, 0.95, config, 1000), Error);
     }
 
     // ---- The report ----
