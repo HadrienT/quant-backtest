@@ -1256,7 +1256,10 @@ namespace quantBacktest
                 const HaircutSharpe h = haircut_sharpe_ratio(runSharpe, config, others);
                 const std::string how = "Harvey and Liu (2015), from the p-values of the " + std::to_string(others.size()) + " other trials" +
                                         (c.in.chosen_trial == npos ? " (the run was not identified among them: it counts as one more test)" : "") +
-                                        ", " + std::to_string(h.tests) + " tests";
+                                        ", " + std::to_string(h.tests) + " tests" +
+                                        (c.in.other_trials > 0 ? " (the " + std::to_string(c.in.other_trials) +
+                                                                     " trial(s) on other windows have no p-value on these periods and are not counted)"
+                                                               : "");
                 for (const auto &[name, adjustment] :
                      {std::pair<const char *, const HaircutAdjustment *>{"haircut_sharpe_ratio_bonferroni", &h.bonferroni},
                       {"haircut_sharpe_ratio_holm", &h.holm},
