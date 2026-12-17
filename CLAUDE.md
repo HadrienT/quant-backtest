@@ -87,11 +87,13 @@ volatility, on equities or futures products); the overlays `volatility_managed`,
 Titman holding periods). Pairs and residual statistical arbitrage are left for a work package of
 their own (an ADR on state in the language); the replication against `UMD` belongs to
 `quant-modeling`.
-**B16 is under way** ([`blueprint/wp/B16-costs-capacity.md`](blueprint/wp/B16-costs-capacity.md)): the
+**B16 is delivered** ([`blueprint/wp/B16-costs-capacity.md`](blueprint/wp/B16-costs-capacity.md)): the
 capacity curve, the break-even capital with its interval by test inversion and the cost sensitivity
-curve are delivered, and `strategy_report(capacity=..., cost_sensitivity=...)` lays them out in its
+curve, and `strategy_report(capacity=..., cost_sensitivity=...)` lays them out in its
 costs section; the overlay `buy_hold_band` (the buy/hold spread of Novy-Marx and Velikov) widens
-the legs of `long_short` with what the book holds. Borrow fees by asset remain.
+the legs of `long_short` with what the book holds; `borrow_rate` also takes a table of the fee of
+each asset, NaN where it cannot be borrowed (a short sale is then cut, `rejected_no_borrow`, and a
+short held is bought back, `recalled`). The fees on real data wait for HadrienT/data-ingest#91.
 
 Available optimization constraints: per-asset bounds and budget, nothing else (ADR-010).
 

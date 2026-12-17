@@ -309,6 +309,47 @@ def test_short_positions_whole_shares_and_impact():
     assert plain["cost_summary"]["participation"] is None
 
 
+def test_borrow_fee_by_asset():
+    dates, close, *_, cash = market()
+    returns0 = np.diff(close[:, 0]) / close[:-1, 0]
+    close[1:, 1] = close[0, 1] * np.cumprod(1.0 + 1.5 * returns0)
+    kwargs = dict(
+        method="minimum_variance",
+        lookback=60,
+        rebalance=20,
+        min_weight=-0.3,
+        max_weight=0.6,
+        initial_capital=1e6,
+        proportional_cost=0.0005,
+        cash_rate=cash,
+        allow_short=True,
+    )
+    # A table whose columns all hold the rate charges what the rate charges.
+    rate = np.full(len(dates), 0.02 / 252.0)
+    table = np.tile(rate[:, None], (1, close.shape[1]))
+    by_rate = qb.run_allocation(dates, close, borrow_rate=rate, **kwargs)["strategy"]
+    by_table = qb.run_allocation(dates, close, borrow_rate=table, **kwargs)["strategy"]
+    assert np.allclose(by_rate["borrow_cost"], by_table["borrow_cost"], atol=1e-9)
+    assert by_table["borrow_cost"].sum() > 0
+
+    # Hard to borrow on some days: never short then, and the book still adds up.
+    table[(np.arange(len(dates)) // 15) % 4 == 0, :] = np.nan
+    run = qb.run_allocation(dates, close, borrow_rate=table, **kwargs)["strategy"]
+    blocked = np.isnan(table)
+    assert (run["shares"][blocked] >= 0).all()
+    statuses = set(run["journal"]["status"])
+    assert "recalled" in statuses or "rejected_no_borrow" in statuses
+    change = np.diff(run["value"])
+    explained = (
+        run["position_pnl"]
+        + run["dividends"]
+        + run["interest"]
+        - run["costs"]
+        - run["borrow_cost"]
+    )[1:]
+    assert np.allclose(change, explained, rtol=0, atol=1e-6)
+
+
 def run_default():
     return run()
 

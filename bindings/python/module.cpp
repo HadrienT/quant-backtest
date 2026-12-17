@@ -341,6 +341,10 @@ namespace
                 return "liquidated";
             case qb::OrderStatus::ReducedForMargin:
                 return "reduced_for_margin";
+            case qb::OrderStatus::RejectedNoBorrow:
+                return "rejected_no_borrow";
+            case qb::OrderStatus::Recalled:
+                return "recalled";
         }
         return "";
     }
@@ -652,7 +656,13 @@ namespace
             {
                 market.cash_rate = vector(*cashRate, "cash_rate");
             }
-            if (borrowRate)
+            // One rate for every asset, or a table of the fee of each asset
+            // (B16): NaN where its shares cannot be borrowed.
+            if (borrowRate && borrowRate->ndim() == 2)
+            {
+                market.borrow_fee = table(borrowRate, "borrow_rate");
+            }
+            else if (borrowRate)
             {
                 market.borrow_rate = vector(*borrowRate, "borrow_rate");
             }
@@ -3260,7 +3270,11 @@ PYBIND11_MODULE(quantbacktest, m)
           "impact_coefficient: None, or Y of the square-root impact (needs volume). The costs\n"
           "    of Frazzini, Israel and Moskowitz (2018) give Y x daily volatility = 0.96 %.\n"
           "allow_short: negative weights (min_weight < 0), with borrow_rate, the fee of each\n"
-          "    period on the shares borrowed. whole_shares: orders rounded towards zero.\n"
+          "    period on the value borrowed at the previous close: one rate per date, or a\n"
+          "    table (dates x assets) of the fee of each asset, NaN where it cannot be\n"
+          "    borrowed: a short held is then recalled at the execution, and a short sale\n"
+          "    is cut to what borrows nothing (status rejected_no_borrow).\n"
+          "    whole_shares: orders rounded towards zero.\n"
           "sizing: 'execution' (weights sized at the execution price, the default) or\n"
           "    'decision_close': target = weight x (value - estimated costs) / (close x\n"
           "    multiplier) at the close of the decision day, towards zero for whole shares\n"

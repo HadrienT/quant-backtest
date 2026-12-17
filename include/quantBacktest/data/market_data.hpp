@@ -116,6 +116,13 @@ namespace quantBacktest
         /// Optional, required to sell short: the simple rate paid over each
         /// period on the value of the shares borrowed (the stock borrow fee).
         std::span<const Real> borrow_rate;
+        /// Optional, in place of `borrow_rate`: the fee of each asset, one row
+        /// per date and one column per asset, with the same convention (B16,
+        /// blueprint/wp/B16-costs-capacity.md section 5). NaN means the asset
+        /// cannot be borrowed over the period that ends on that date: a short
+        /// sale is cut to what borrows nothing, a short held is recalled. The
+        /// row of a date must be known before the executions of that date.
+        MatrixView borrow_fee;
 
         std::span<const Dividend> dividends;
         std::span<const Split> splits;

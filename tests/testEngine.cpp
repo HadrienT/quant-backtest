@@ -835,6 +835,157 @@ namespace quantBacktest
         EXPECT_GT(r.shares[m.at(m.days - 1, 0)], 0.0);
     }
 
+    // ---- Borrow fees by asset (B16, section 5) ----
+
+    // Each short pays the fee of its own asset, on the value borrowed at the
+    // previous close; a table whose columns all hold one rate charges what
+    // that rate charges.
+    TEST(Engine, ABorrowFeeByAssetChargesEachAssetItsOwnRate)
+    {
+        SyntheticMarket m;
+        m.days = 4;
+        m.assets = 2;
+        m.dates = {10959, 10960, 10961, 10962};
+        m.close = {100.0, 50.0, 100.0, 50.0, 100.0, 50.0, 100.0, 50.0};
+        const std::vector<Real> fee = {0.0, 0.0, 0.0, 0.0, 0.001, 0.01, 0.001, 0.01};
+        MarketData data = m.data();
+        data.borrow_fee = MatrixView(fee.data(), 4, 2);
+        BacktestConfig c = config();
+        c.allow_short = true;
+        Once sell(0, DecisionKind::Orders, {-10.0, -10.0});
+        const BacktestResult r = run_backtest(data, sell, c);
+        // 1000 borrowed at 0.1 %, 500 at 1 %.
+        EXPECT_DOUBLE_EQ(r.borrow_cost[2], 1.0 + 5.0);
+        expectConservation(m, r);
+        EXPECT_NE(r.conventions.cash.find("borrow fee of each asset"), std::string::npos);
+
+        const std::vector<Real> same(8, 0.002);
+        const std::vector<Real> rate(4, 0.002);
+        MarketData table = m.data();
+        table.borrow_fee = MatrixView(same.data(), 4, 2);
+        MarketData series = m.data();
+        series.borrow_rate = rate;
+        Once a(0, DecisionKind::Orders, {-10.0, -10.0});
+        Once b(0, DecisionKind::Orders, {-10.0, -10.0});
+        const BacktestResult byTable = run_backtest(table, a, c);
+        const BacktestResult bySeries = run_backtest(series, b, c);
+        for (Index k = 0; k < m.days; ++k)
+        {
+            EXPECT_NEAR(byTable.borrow_cost[k], bySeries.borrow_cost[k], 1e-12);
+        }
+
+        // One or the other, and never an infinite fee.
+        MarketData both = table;
+        both.borrow_rate = rate;
+        Once x(0, DecisionKind::Orders, {-10.0, -10.0});
+        EXPECT_THROW(run_backtest(both, x, c), Error);
+        std::vector<Real> infinite = same;
+        infinite[3] = std::numeric_limits<Real>::infinity();
+        MarketData bad = m.data();
+        bad.borrow_fee = MatrixView(infinite.data(), 4, 2);
+        EXPECT_THROW(run_backtest(bad, x, c), Error);
+    }
+
+    // A missing fee: the asset cannot be borrowed that day. A short held is
+    // recalled before any order, and pays no fee for the period; a sale that
+    // would borrow is cut to what borrows nothing.
+    TEST(Engine, AnAssetThatCannotBeBorrowedIsRecalledAndNotSoldShort)
+    {
+        SyntheticMarket m;
+        m.days = 6;
+        m.assets = 1;
+        m.dates = {10959, 10960, 10961, 10962, 10963, 10966};
+        m.close = {100.0, 100.0, 104.0, 102.0, 101.0, 100.0};
+        const std::vector<Real> fee = {0.001, 0.001, NaN, 0.001, NaN, 0.001};
+        MarketData data = m.data();
+        data.borrow_fee = MatrixView(fee.data(), 6, 1);
+        BacktestConfig c = config();
+        c.allow_short = true;
+
+        // Sold short at the close of day 1, recalled at the close of day 2.
+        Once sell(0, DecisionKind::Orders, {-50.0});
+        const BacktestResult r = run_backtest(data, sell, c);
+        EXPECT_EQ(r.shares[1], -50.0);
+        EXPECT_EQ(r.shares[2], 0.0);
+        EXPECT_EQ(r.borrow_cost[2], 0.0);
+        ASSERT_EQ(r.journal.size(), 2u);
+        EXPECT_EQ(r.journal[1].status, OrderStatus::Recalled);
+        EXPECT_EQ(r.journal[1].quantity, 50.0);
+        EXPECT_EQ(r.journal[1].price, 104.0);
+        EXPECT_EQ(r.journal[1].execution_date, m.dates[2]);
+        expectConservation(m, r);
+
+        // A short sale on that day is rejected; it goes through the next.
+        Once late(1, DecisionKind::Orders, {-50.0});
+        const BacktestResult rejected = run_backtest(data, late, c);
+        EXPECT_EQ(rejected.shares[2], 0.0);
+        ASSERT_EQ(rejected.journal.size(), 1u);
+        EXPECT_EQ(rejected.journal[0].status, OrderStatus::RejectedNoBorrow);
+        EXPECT_EQ(rejected.journal[0].requested, -50.0);
+        EXPECT_EQ(rejected.journal[0].quantity, 0.0);
+        Once next(2, DecisionKind::Orders, {-50.0});
+        EXPECT_EQ(run_backtest(data, next, c).shares[3], -50.0);
+
+        // From long to short on a day without a fee: the long is sold, the
+        // short part is not.
+        const std::vector<Real> targets = {0.3, NaN, NaN, -0.3};
+        Scheduled flip(targets, 1);
+        const BacktestResult flipped = run_backtest(data, flip, c);
+        EXPECT_GT(flipped.shares[3], 0.0);
+        EXPECT_EQ(flipped.shares[4], 0.0);
+        EXPECT_EQ(flipped.journal.back().status, OrderStatus::RejectedNoBorrow);
+        EXPECT_EQ(flipped.journal.back().quantity, -flipped.shares[3]);
+        expectConservation(m, flipped);
+    }
+
+    // A long-short strategy on a full market whose fees differ by asset and
+    // sometimes miss: the book stays balanced.
+    TEST(Engine, ConservationWithBorrowFeesByAsset)
+    {
+        SyntheticMarket m = eventfulMarket();
+        std::vector<Real> fee(m.days * m.assets);
+        for (Index t = 0; t < m.days; ++t)
+        {
+            for (Index i = 0; i < m.assets; ++i)
+            {
+                fee[m.at(t, i)] = (t / 7 + i) % 5 == 0 ? NaN : (0.005 + 0.05 * static_cast<Real>(i)) / 252.0;
+            }
+        }
+        MarketData data = m.data();
+        data.borrow_fee = MatrixView(fee.data(), m.days, m.assets);
+        const ProportionalCost cost(0.0005);
+        BacktestConfig c = config(ExecutionTiming::NextOpen, &cost);
+        c.allow_short = true;
+        std::vector<Real> weights(m.assets);
+        for (Index i = 0; i < m.assets; ++i)
+        {
+            weights[i] = i < m.assets / 2 ? 0.5 : -0.2;
+        }
+        testing::ConstantWeights strategy(weights, 10);
+        const BacktestResult r = run_backtest(data, strategy, c);
+        expectConservation(m, r);
+        Index recalled = 0;
+        Index rejected = 0;
+        for (const OrderRecord &order : r.journal)
+        {
+            recalled += order.status == OrderStatus::Recalled ? 1 : 0;
+            rejected += order.status == OrderStatus::RejectedNoBorrow ? 1 : 0;
+        }
+        EXPECT_GT(recalled, 0u);
+        EXPECT_GT(rejected, 0u);
+        for (Index k = 0; k < r.value.size(); ++k)
+        {
+            for (Index i = 0; i < m.assets; ++i)
+            {
+                // Never short on a day its shares cannot be borrowed.
+                if (is_missing(fee[m.at(k, i)]))
+                {
+                    ASSERT_GE(r.shares[k * m.assets + i], 0.0) << "asset " << i << " on day " << k;
+                }
+            }
+        }
+    }
+
     // ---- Whole shares ----
 
     TEST(Engine, WholeSharesRoundOrdersTowardsZero)
