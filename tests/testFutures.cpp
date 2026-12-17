@@ -354,7 +354,7 @@ namespace quantBacktest
             });
         const BacktestResult r = run_backtest(f.data(), strategy, config(1e6));
         const OrderRecord &buy = r.journal.front();
-        EXPECT_EQ(buy.status, OrderStatus::PartiallyFilled);
+        EXPECT_EQ(buy.status, OrderStatus::ReducedForMargin);
         EXPECT_EQ(buy.quantity, std::trunc(buy.quantity));
         EXPECT_LE(r.initial_margin[4], r.cash[4] + 1e-6);
         // Within one contract of the limit.
@@ -602,6 +602,174 @@ namespace quantBacktest
                 EXPECT_EQ(d.run.shares[day * f.assets + i], full.strategy.shares[day * f.assets + i]);
             }
         }
+    }
+
+    // ---- Sizing at the decision close (issue #45) ----
+
+    namespace
+    {
+
+        // Target weights that depend on the day only, so that a replay on
+        // the data cut at any day decides the same: the spot, and the
+        // nearest contract that does not expire in the next five rows.
+        struct DailyWeights
+        {
+            const FuturesMarket *f;
+
+            void operator()(const MarketView &m, const BookView &, Decision &d) const
+            {
+                const Index t = m.day();
+                if (t % 3 != 0)
+                {
+                    return;
+                }
+                const auto draw = [t](Index k)
+                {
+                    const std::uint64_t h = (static_cast<std::uint64_t>(t) * 2654435761u + k * 40503u) % 10007u;
+                    return static_cast<Real>(h) / 10007.0;
+                };
+                d.kind = DecisionKind::TargetWeights;
+                d.values[0] = 0.1 + 0.5 * draw(1);
+                for (Index c = 0; c < f->expiryRow.size(); ++c)
+                {
+                    if (f->expiryRow[c] > t + 5)
+                    {
+                        d.values[1 + c] = -2.0 + 4.0 * draw(2);
+                        if (c > 0)
+                        {
+                            d.values[c] = 0.0;
+                        }
+                        break;
+                    }
+                }
+            }
+        };
+
+    } // namespace
+
+    // The targets known after the close of P are the positions held after
+    // the next execution, unless the journal of that execution says why not.
+    TEST(DecisionCloseSizing, TheTargetsAreThePositionsAfterTheExecution)
+    {
+        const FuturesMarket f = makeFutures(170, 3, 81, 60, 0.10, 0.08);
+        const ProportionalCost cost(0.0005);
+        BacktestConfig c = config(1e6);
+        c.costs = &cost;
+        c.whole_shares = true;
+        c.sizing = Sizing::AtDecisionClose;
+        DailyWeights weights{&f};
+        auto strategy = scripted(weights);
+        const BacktestResult full = run_backtest(f.data(), strategy, c);
+        Index compared = 0, explained = 0;
+        for (Index p = 3; p + 1 < f.days; p += 3)
+        {
+            const FuturesMarket cut = f.through(p + 1);
+            auto replay = scripted(weights);
+            const BacktestResult r = run_backtest(cut.data(), replay, c);
+            ASSERT_EQ(r.decision_targets.size(), f.assets) << p;
+            const Index d = p + 1;
+            for (Index i = 0; i < f.assets; ++i)
+            {
+                const Real target = r.decision_targets[i];
+                if (std::isnan(target))
+                {
+                    continue;
+                }
+                EXPECT_EQ(target, std::trunc(target)) << p << " " << i;
+                const Real held = full.shares[d * f.assets + i];
+                const auto record = std::find_if(full.journal.begin(), full.journal.end(), [&](const OrderRecord &o)
+                                                 { return o.asset == i && o.execution_date == f.data().dates[d] && o.status != OrderStatus::Expired; });
+                if (record != full.journal.end() && record->status != OrderStatus::Filled)
+                {
+                    ++explained;
+                    continue;
+                }
+                EXPECT_EQ(held, target) << "decided on row " << p << ", asset " << i;
+                ++compared;
+            }
+        }
+        EXPECT_GT(compared, 80u);
+        EXPECT_LT(explained, compared / 4);
+    }
+
+    // Sized at the decision close, the count is that of the close of P;
+    // sized at execution, that of the close of D: they differ.
+    TEST(DecisionCloseSizing, SizesWithTheCloseOfTheDecisionDay)
+    {
+        const FuturesMarket f = makeFutures(40, 1, 82);
+        auto strategy = scripted(
+            [](const MarketView &m, const BookView &, Decision &d)
+            {
+                if (m.day() == 5)
+                {
+                    d.kind = DecisionKind::TargetWeights;
+                    d.values[0] = 0.9;
+                }
+            });
+        BacktestConfig c = config(1e6);
+        c.whole_shares = true;
+        c.sizing = Sizing::AtDecisionClose;
+        const BacktestResult atClose = run_backtest(f.data(), strategy, c);
+        c.sizing = Sizing::AtExecution;
+        const BacktestResult atExecution = run_backtest(f.data(), strategy, c);
+        const Real closeP = f.close[f.at(5, 0)];
+        const Real closeD = f.close[f.at(6, 0)];
+        const Real valueP = atClose.value[5];
+        EXPECT_EQ(atClose.shares[6 * f.assets], std::trunc(0.9 * valueP / closeP));
+        // Without costs the execution leaves the value as it is: value[6] is
+        // the value at the close of D, interest of the day included.
+        EXPECT_EQ(atExecution.shares[6 * f.assets], std::trunc(0.9 * atExecution.value[6] / closeD));
+        EXPECT_NE(atClose.shares[6 * f.assets], atExecution.shares[6 * f.assets]);
+        EXPECT_NE(atClose.conventions.execution.find("sized at the close of the decision day"), std::string::npos);
+    }
+
+    // Futures are rounded towards zero at the decision close, to the nearest
+    // at execution: a target of 0.6 contract holds none, or one.
+    TEST(DecisionCloseSizing, FuturesAreRoundedTowardsZero)
+    {
+        const FuturesMarket f = makeFutures(40, 1, 83);
+        const Real notional = f.close[f.at(5, 1)] * kMultiplier;
+        auto strategy = scripted(
+            [&](const MarketView &m, const BookView &book, Decision &d)
+            {
+                if (m.day() == 5)
+                {
+                    d.kind = DecisionKind::TargetWeights;
+                    d.values[1] = 0.6 * notional / book.value;
+                }
+            });
+        BacktestConfig c = config(1e6);
+        c.sizing = Sizing::AtDecisionClose;
+        const BacktestResult atClose = run_backtest(f.data(), strategy, c);
+        EXPECT_EQ(atClose.shares[6 * f.assets + 1], 0.0);
+        c.sizing = Sizing::AtExecution;
+        const BacktestResult atExecution = run_backtest(f.data(), strategy, c);
+        EXPECT_EQ(std::abs(atExecution.shares[6 * f.assets + 1]), 1.0);
+    }
+
+    // A split between the decision and the execution: the target follows it,
+    // in the new count of shares.
+    TEST(DecisionCloseSizing, ATargetFollowsASplitBeforeItsExecution)
+    {
+        testing::SyntheticMarket m = testing::makeMarket(30, 2, 84);
+        m.addSplit(0, 11, 4.0);
+        auto strategy = scripted(
+            [](const MarketView &v, const BookView &, Decision &d)
+            {
+                if (v.day() == 10)
+                {
+                    d.kind = DecisionKind::TargetWeights;
+                    d.values[0] = 0.5;
+                    d.values[1] = 0.3;
+                }
+            });
+        BacktestConfig c = config(1e6);
+        c.whole_shares = true;
+        c.sizing = Sizing::AtDecisionClose;
+        const BacktestResult r = run_backtest(m.data(), strategy, c);
+        const Real target = std::trunc(0.5 * r.value[10] / m.close[m.at(10, 0)]);
+        EXPECT_EQ(r.shares[11 * 2], 4.0 * target);
+        EXPECT_EQ(r.shares[11 * 2 + 1], std::trunc(0.3 * r.value[10] / m.close[m.at(10, 1)]));
     }
 
 } // namespace quantBacktest

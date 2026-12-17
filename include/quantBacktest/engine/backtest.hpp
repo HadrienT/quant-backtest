@@ -27,6 +27,22 @@ namespace quantBacktest
         SameClose,
     };
 
+    /// Which close turns a target weight into a number of shares or
+    /// contracts (issue #45).
+    enum class Sizing
+    {
+        /// At execution: weight x the value at the execution price, net of
+        /// the costs of the execution, over the execution price.
+        AtExecution,
+        /// At the close of the decision day, the last one the strategy saw:
+        /// target = weight x (value at that close - estimated costs) / (that
+        /// close x multiplier), rounded towards zero to whole shares or
+        /// contracts when they are whole. The order executed is the target
+        /// minus the position then held. What a live desk can do: it knows
+        /// the target before it trades.
+        AtDecisionClose,
+    };
+
     struct BacktestConfig
     {
         /// Cash on the first day.
@@ -51,9 +67,11 @@ namespace quantBacktest
         /// leave a fraction of a share.
         bool whole_shares = false;
         /// Futures trade in whole contracts: each order is rounded to the
-        /// nearest whole position (a target of 0.6 contract holds one). Off
-        /// only for property tests that need fractional contracts.
+        /// nearest whole position (a target of 0.6 contract holds one), or
+        /// towards zero when sized at the decision close. Off only for
+        /// property tests that need fractional contracts.
         bool whole_contracts = true;
+        Sizing sizing = Sizing::AtExecution;
         /// Not owned; null means no transaction cost.
         const CostModel *costs = nullptr;
         QualityThresholds quality;
@@ -82,6 +100,9 @@ namespace quantBacktest
         /// Forced reduction after a margin call. Not an order of the
         /// strategy.
         Liquidated,
+        /// Order that adds exposure, scaled down so that the cash left covers
+        /// the initial margin of the futures (a run that holds futures).
+        ReducedForMargin,
     };
 
     /// One line of the order journal (companion, section 4.3).
@@ -160,6 +181,12 @@ namespace quantBacktest
         /// futures are then reduced at the next execution, back to the
         /// initial margin (journal status `Liquidated`).
         std::vector<Date> margin_calls;
+        /// With `Sizing::AtDecisionClose`, the target shares or contracts of
+        /// the target weights decided after the last close of the data, in
+        /// the share count of that day: NaN for an asset left untouched or
+        /// that could not be sized (never quoted). Empty when no target
+        /// weights were decided on that day, or with the other sizing.
+        std::vector<Real> decision_targets;
 
         std::vector<OrderRecord> journal;
         QualityReport quality;

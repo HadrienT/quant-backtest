@@ -424,6 +424,49 @@ def test_decision_at_is_the_backtest_on_that_day():
         assert "replaying" in d["conventions"]["decision"]
 
 
+def test_decision_at_gives_the_target_quantities_the_run_then_holds():
+    """Issue #45: sized at the decision close, decision_at returns the shares
+    to hold after the next execution; run_allocation holds exactly them, unless
+    its journal says why not."""
+    dates, close, data = data_kwargs()
+    sized = dict(POLICY, sizing="decision_close", whole_shares=True)
+    result = qb.run_allocation(dates, close, **sized, **data)
+    shares = result["strategy"]["shares"]
+    journal = result["strategy"]["journal"]
+    names = [f"A{i}" for i in range(close.shape[1])]
+    compared = 0
+    for day in result["allocations"]["dates"]:
+        t = int(np.searchsorted(dates, day))
+        if t + 1 >= len(dates):
+            continue
+        d = qb.decision_at(dates, close, as_of=day, assets=names, **sized, **data)
+        assert d["rebalances"]
+        targets = d["target_quantities"]
+        assert set(d["target_quantities_by_asset"]) == set(names)
+        for i, target in enumerate(targets):
+            if np.isnan(target):
+                assert d["target_quantities_by_asset"][names[i]] is None
+                continue
+            assert target == np.trunc(target)
+            cut = [
+                status
+                for status, a, executed in zip(
+                    journal["status"], journal["asset"], journal["execution_date"]
+                )
+                if a == i and executed == dates[t + 1] and status != "filled"
+            ]
+            if not cut:
+                assert shares[t + 1, i] == target, (day, i)
+                compared += 1
+    assert compared > 20
+    assert "decision day" in result["conventions"]["execution"]
+    # Without the option, nothing changes and no target is given.
+    plain = qb.decision_at(dates, close, as_of=dates[200], **POLICY, **data)
+    assert plain["target_quantities"] is None
+    with pytest.raises(qb.Error, match="sizing"):
+        qb.run_allocation(dates, close, **dict(POLICY, sizing="open"), **data)
+
+
 def test_decision_at_does_not_read_after_as_of():
     dates, close, data = data_kwargs()
     day = dates[150]
