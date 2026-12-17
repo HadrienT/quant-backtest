@@ -4,6 +4,7 @@
 #include "quantBacktest/core/types.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <charconv>
 #include <cmath>
 #include <map>
@@ -1329,6 +1330,54 @@ namespace quantBacktest::script
 
             // ---- Checks across declarations ----
 
+            // The buy/hold band of Novy-Marx and Velikov (2016, section 5.1)
+            // widens the legs of long_short, given as fractions of the
+            // ranking, with what is held.
+            void band(const Node &portfolio, const Node &o)
+            {
+                if (portfolio.text != "long_short")
+                {
+                    error(o.at, "buy_hold_band applies to the legs of long_short: " + portfolio.text + " has no leg chosen on a ranking");
+                    return;
+                }
+                const Node &buy = o.argument("buy");
+                const Node &hold = o.argument("hold");
+                const auto percent = [](Real x)
+                {
+                    char text[32];
+                    std::snprintf(text, sizeof(text), "%g%%", 100.0 * x);
+                    return std::string(text);
+                };
+                const Node &shortLeg = portfolio.argument("short");
+                for (const Node *leg : {&portfolio.argument("long"), &shortLeg})
+                {
+                    if (leg->is_none())
+                    {
+                        continue;
+                    }
+                    const Node &size = leg->argument("size");
+                    if (size.type != Type::Fraction)
+                    {
+                        error(size.at, "buy_hold_band needs the legs as fractions of the ranking (" + leg->text + " 10%), not as a count");
+                        return;
+                    }
+                    if (size.number != buy.number)
+                    {
+                        error(buy.at, "the buy fraction is the fraction of each leg: " + percent(size.number) + " here, not " + percent(buy.number));
+                        return;
+                    }
+                }
+                if (hold.number < buy.number)
+                {
+                    error(hold.at, "the hold fraction must be at least the buy fraction: an asset leaves a leg later than it enters it");
+                }
+                else if (!shortLeg.is_none() && buy.number + hold.number > 1.0)
+                {
+                    error(hold.at, "with a short leg, buy and hold together take at most 100% of the ranking: otherwise an asset held in one leg "
+                                   "could be bought into the other");
+                }
+            }
+
             void domain(const Program &program)
             {
                 const Node &portfolio = program.portfolio;
@@ -1349,6 +1398,11 @@ namespace quantBacktest::script
                     if ((o.text == "volatility_managed" || o.text == "risk_managed") && rebalance.is_none())
                     {
                         error(o.at, o.text + " measures the unscaled portfolio between its rebalancings: it needs a rebalancing calendar");
+                    }
+                    if (o.text == "buy_hold_band")
+                    {
+                        band(portfolio, o);
+                        continue;
                     }
                     if (o.text == "overlapping")
                     {

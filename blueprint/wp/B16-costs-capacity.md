@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | In progress (issue #38): PR 1 and PR 2 delivered, section 8 |
+| **Status** | In progress (issue #38): PR 1 to PR 3 delivered, section 8 |
 | **Depends on** | B2 (the square-root impact of `costs/`), B11 (the language reserves `buy_hold_band`), B14 (the report omits `costs.capacity` until this package) |
 | **Blocks** | Nothing; the borrow fees on real data wait for HadrienT/data-ingest#91 (section 5) |
 | **Decision** | No ADR: the three choices of section 7 add to the contract without changing what exists |
@@ -133,13 +133,18 @@ The overlay `buy_hold_band(buy, hold)` is already declared in the language. B16 
 - `buy` must equal the fraction of each leg, and `hold` must be at least `buy`. The checker says
   which one is wrong. Writing the fraction twice is redundant, but the alternative, letting one
   override the other, is a silent choice (principle 3).
-- It must be the first overlay, because it changes which assets form the legs and every other
-  overlay acts on the weights.
+- With a short leg, `buy + hold` is at most 100 %, so that the hold range of one leg never meets
+  the buy range of the other: an asset is never in both legs.
+- It acts on the legs, before any overlay acts on the weights. The language sorts its overlays, so
+  their order in the script means nothing.
 - **The rule, at each rebalancing.** An asset is in the long leg if it ranks in the top `buy`
   fraction of the score, or if it is held long at the decision close and ranks in the top `hold`
-  fraction. The short leg is the same from the bottom. An asset that would be in both legs is in
-  neither, as in B13. The weights of each leg are then those of `long_short` (`equal`, `rank`,
-  `proportional`) over the assets of the leg.
+  fraction. The short leg is the same from the bottom. The hold count is the fraction of the
+  candidates rounded to the nearest count, at least one, ties in the order of the assets, as for
+  the legs. The weights of each leg are then those of `long_short` (`equal`, `rank`,
+  `proportional`) over the assets of the leg. A long leg alone in equal weights goes through the
+  long-short construction when it has a band; without spread it gives the same weights bit for
+  bit.
 - **State.** "Held long" is read from the book of the strategy (`BookView`), a position above zero
   at the decision close. The language gains no state of its own, so this does not wait for the ADR
   on state of #61, and `decision_at` gives the same decision as the run on that day.
@@ -147,9 +152,9 @@ The overlay `buy_hold_band(buy, hold)` is already declared in the language. B16 
   matches the decile portfolio (their Appendix C.1). The overlay takes the thresholds as given: the
   number of names varies, and the report shows it in the exposure section.
 
-The corpus of B11 gains a script with the band, its fingerprint pinned. `operators.cpp` drops
-`.later("B16", "#38")` for `.delivered("B16")`, and `RefusesWhatComesInALaterWorkPackage` drops
-the operator.
+The corpus of B11 gains a script with the band (momentum with the 10 %/20 % rule), its
+fingerprint pinned. `operators.cpp` drops `.later("B16", "#38")` for `.delivered("B16")`: no
+operator of the language is refused for a later package any more.
 
 ## 4. Calibrating the impact coefficient on real executions
 

@@ -797,6 +797,93 @@ namespace quantBacktest::script
         EXPECT_TRUE(differs);
     }
 
+    // B16, section 3: a band whose hold fraction is the buy fraction is the
+    // portfolio without it, bit for bit.
+    TEST(ScriptInterpreter, ABuyHoldBandWithoutSpreadChangesNothing)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(400, 20, 71);
+        const Tables tables = makeTables(market, 72);
+        for (const std::string legs : {"long=top 20%, short=bottom 20%, weights=rank", "long=top 20%, short=bottom 20%", "long=top 20%"})
+        {
+            const std::string base = "strategy \"t\"\nuniverse all\nschedule rebalance monthly\nsignal mom = momentum(3m, 5d)\n"
+                                     "portfolio long_short(mom, " +
+                                     legs + ", window=21d)\n";
+            const ShortRun plain = runShort(market, tables, base);
+            const ShortRun banded = runShort(market, tables, base + "overlay buy_hold_band(20%, 20%)\n");
+            ASSERT_GT(plain.history.size(), 8u);
+            ASSERT_EQ(plain.history.size(), banded.history.size()) << legs;
+            for (Index k = 0; k < plain.history.size(); ++k)
+            {
+                EXPECT_TRUE(identical(plain.history[k].weights, banded.history[k].weights)) << legs << ", rebalancing " << k;
+            }
+        }
+    }
+
+    // Novy-Marx and Velikov (2016, section 5.1): an asset is bought when it
+    // enters the buy range and sold only when it leaves the hold range, which
+    // cuts the turnover.
+    TEST(ScriptInterpreter, ABuyHoldBandBuysInItsBuyRangeAndSellsOutsideItsHoldRange)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(500, 20, 73);
+        const Tables tables = makeTables(market, 74);
+        const std::string base = "strategy \"t\"\nuniverse all\nschedule rebalance monthly\nsignal mom = momentum(3m, 5d)\n"
+                                 "portfolio long_short(mom, long=top 20%, short=bottom 20%, window=21d)\n";
+        const ShortRun plain = runShort(market, tables, base);
+        const ShortRun banded = runShort(market, tables, base + "overlay buy_hold_band(20%, 40%)\n");
+        ASSERT_GT(banded.history.size(), 15u);
+        const MarketData data = market.data();
+        const EventIndex events(data);
+        bool kept = false;
+        for (Index k = 1; k < banded.history.size(); ++k)
+        {
+            const AllocationRecord &r = banded.history[k];
+            const std::vector<Real> &before = banded.history[k - 1].weights;
+            const MarketView view(data, events, dayOf(market, r.date));
+            const std::vector<Real> mom = evaluate(banded.program, "mom", view, {}, 252.0);
+            std::vector<Index> order(market.assets);
+            std::iota(order.begin(), order.end(), Index{0});
+            std::stable_sort(order.begin(), order.end(), [&](Index a, Index b)
+                             { return mom[a] > mom[b]; });
+            for (Index j = 0; j < market.assets; ++j)
+            {
+                const Index i = order[j];
+                const Real now = r.weights[i];
+                // Four assets in each buy range, eight in each hold range.
+                if (now > 0.0)
+                {
+                    EXPECT_LT(j, before[i] > 0.0 ? 8u : 4u) << "long " << i << " at rebalancing " << k;
+                    kept = kept || (before[i] > 0.0 && j >= 4);
+                }
+                if (now < 0.0)
+                {
+                    EXPECT_GE(j, before[i] < 0.0 ? 12u : 16u) << "short " << i << " at rebalancing " << k;
+                }
+                if (now == 0.0 && before[i] > 0.0)
+                {
+                    EXPECT_GE(j, 8u) << "sold " << i << " at rebalancing " << k;
+                }
+                if (now == 0.0 && before[i] < 0.0)
+                {
+                    EXPECT_LT(j, 12u) << "covered " << i << " at rebalancing " << k;
+                }
+            }
+        }
+        EXPECT_TRUE(kept);
+        const auto turnover = [](const ShortRun &run)
+        {
+            Real total = 0.0;
+            for (Index k = 1; k < run.history.size(); ++k)
+            {
+                for (Index i = 0; i < run.history[k].weights.size(); ++i)
+                {
+                    total += std::abs(run.history[k].weights[i] - run.history[k - 1].weights[i]);
+                }
+            }
+            return total;
+        };
+        EXPECT_LT(turnover(banded), 0.8 * turnover(plain));
+    }
+
     // Acceptance criterion of B12: on a market with planted betas, betting
     // against beta is long the low betas and short the high ones, each leg at
     // a beta of one, so the portfolio has none: with the betas it estimates
@@ -995,6 +1082,10 @@ namespace quantBacktest::script
             "strategy \"t\"\nuniverse all\nschedule rebalance weekly\n"
             "portfolio ts_momentum(lookback=2m, target=40%, center_of_mass=20d, window=60d)\n"
             "overlay overlapping(3)\n",
+            // The buy/hold band (B16), which reads the book.
+            "strategy \"t\"\nuniverse all\nschedule rebalance weekly\nsignal v = volatility(21d)\n"
+            "portfolio long_short(v, long=bottom 20%, short=top 20%, weights=rank, window=30d)\n"
+            "overlay buy_hold_band(20%, 40%)\n",
         };
         for (const std::string &text : texts)
         {

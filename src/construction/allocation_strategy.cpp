@@ -205,6 +205,17 @@ namespace quantBacktest
         {
             throw Error("the number of overlapping portfolios must be at least one");
         }
+        if (config.band)
+        {
+            if (config.method != AllocationMethod::LongShort || !config.selection)
+            {
+                throw Error("a buy/hold band applies to the legs of a long-short portfolio chosen by a strategy script");
+            }
+            if (!(config.band->buy > 0.0 && config.band->buy <= config.band->hold && config.band->hold <= 1.0))
+            {
+                throw Error("a buy/hold band needs 0 < buy <= hold <= 1");
+            }
+        }
         if (config.cohorts > 1)
         {
             if (config.rebalancing.calendar.rule == CalendarRule::None)
@@ -311,6 +322,15 @@ namespace quantBacktest
             std::snprintf(cap, sizeof(cap), ", gross exposure at most %g %%", 100.0 * *config_.max_gross);
             text += cap;
         }
+        if (config_.band)
+        {
+            char band[192];
+            std::snprintf(band, sizeof(band),
+                          ", a buy/hold band: an asset enters a leg in the %g %% of the score at its end and stays while it is in the %g %% "
+                          "(Novy-Marx and Velikov 2016)",
+                          100.0 * config_.band->buy, 100.0 * config_.band->hold);
+            text += band;
+        }
         if (config_.cohorts > 1)
         {
             text += ", the mean of the last " + std::to_string(config_.cohorts) +
@@ -342,10 +362,12 @@ namespace quantBacktest
         const Index t = market.day();
         const Index assets = market.assets();
         held_.assign(assets, 0.0);
+        heldSide_.assign(assets, 0);
         for (Index i = 0; i < assets; ++i)
         {
             if (book.shares[i] != 0.0)
             {
+                heldSide_[i] = book.shares[i] > 0.0 ? 1 : -1;
                 held_[i] = book.value > 0.0 && !is_missing(book.prices[i]) ? book.exposure(i) / book.value : kNaN;
             }
         }
@@ -508,6 +530,10 @@ namespace quantBacktest
                 flags[i] = 1;
             }
             config_.selection->signal(market, flags, day);
+            if (config_.band)
+            {
+                widenLegs(day, eligible);
+            }
             if (config_.neutral.beta)
             {
                 // An asset whose beta is not known is not held.
@@ -748,6 +774,49 @@ namespace quantBacktest
             w = lever_legs(w, beta, *config_.leg_beta);
         }
         return w;
+    }
+
+    // The buy/hold band (Novy-Marx and Velikov 2016, section 5.1): the legs
+    // the script chose are the buy ranges; an asset held on a side at the
+    // decision close joins that leg while it ranks in the hold fraction of
+    // the candidates, counted from that leg's end of the score as the legs
+    // are (rounded to the nearest count, at least one, ties in the order of
+    // the assets).
+    void AllocationStrategy::widenLegs(SignalDay &day, std::span<const Index> eligible) const
+    {
+        std::vector<Index> candidates;
+        for (const Index i : eligible)
+        {
+            if (!std::isnan(day.score[i]))
+            {
+                candidates.push_back(i);
+            }
+        }
+        if (candidates.empty() || day.side.empty())
+        {
+            return;
+        }
+        const auto rounded = static_cast<Index>(std::llround(config_.band->hold * static_cast<Real>(candidates.size())));
+        const Index keep = std::clamp<Index>(rounded, 1, candidates.size());
+        const auto widen = [&](bool top, std::int8_t side)
+        {
+            std::vector<Index> order = candidates;
+            std::stable_sort(order.begin(), order.end(), [&](Index a, Index b)
+                             { return top ? day.score[a] > day.score[b] : day.score[a] < day.score[b]; });
+            for (Index k = 0; k < keep; ++k)
+            {
+                const Index i = order[k];
+                if (day.side[i] == 0 && i < heldSide_.size() && heldSide_[i] == side)
+                {
+                    day.side[i] = side;
+                }
+            }
+        };
+        widen(config_.long_at_top, 1);
+        if (config_.short_leg)
+        {
+            widen(!config_.long_at_top, -1);
+        }
     }
 
     std::vector<Real> AllocationStrategy::constrained(std::vector<Real> w, const SignalDay &day, std::span<const Index> eligible) const

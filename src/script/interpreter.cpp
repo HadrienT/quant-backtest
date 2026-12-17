@@ -1546,10 +1546,13 @@ namespace quantBacktest::script
         {
             a.method = AllocationMethod::TimeSeries;
         }
-        else if (p.text == "long_short" && (!p.argument("short").is_none() || p.argument("weights").text != "equal"))
+        else if (p.text == "long_short" && (!p.argument("short").is_none() || p.argument("weights").text != "equal" ||
+                                            std::any_of(program.overlays.begin(), program.overlays.end(), [](const Node &o)
+                                                        { return o.text == "buy_hold_band"; })))
         {
             // Long only in equal weights stays the equal-weight portfolio of
-            // the long leg, as in B11.
+            // the long leg, as in B11, unless a buy/hold band widens the leg
+            // with what is held.
             a.method = AllocationMethod::LongShort;
             const std::string &weights = p.argument("weights").text;
             a.leg_weighting = weights == "rank" ? LegWeighting::Rank : (weights == "proportional" ? LegWeighting::Proportional : LegWeighting::Equal);
@@ -1657,6 +1660,10 @@ namespace quantBacktest::script
             else if (o.text == "overlapping")
             {
                 a.cohorts = whole(o.argument("holding"));
+            }
+            else if (o.text == "buy_hold_band")
+            {
+                a.band = BuyHoldBand{o.argument("buy").number, o.argument("hold").number};
             }
         }
         const bool legs = p.text == "long_short" && a.method == AllocationMethod::EqualWeight;

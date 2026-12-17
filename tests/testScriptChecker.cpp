@@ -195,11 +195,31 @@ namespace quantBacktest::script
 
     TEST(ScriptChecker, RefusesWhatComesInALaterWorkPackage)
     {
-        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\noverlay buy_hold_band(20%, 40%)\n"),
-                  "line 5, column 9: buy_hold_band is not available yet: it comes with B16 (issue #38)\n");
         EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\non_undefined hold\n"), "");
         EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\non_undefined cash\n"), "");
         EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\non_undefined skip\n"), "line 5, column 14: on_undefined takes fail, hold or cash\n");
+    }
+
+    // B16: the buy/hold band widens the legs of long_short, given as
+    // fractions of the ranking.
+    TEST(ScriptChecker, ChecksTheBuyHoldBand)
+    {
+        CheckOptions shorts;
+        shorts.allow_short = true;
+        const std::string ls = "portfolio long_short(price(), long=top 10%, short=bottom 10%)\n";
+        EXPECT_EQ(errorsOf(kHead + ls + "overlay buy_hold_band(10%, 20%)\n", shorts), "");
+        EXPECT_EQ(errorsOf(kHead + "portfolio long_short(price(), long=top 10%)\noverlay buy_hold_band(buy=10%, hold=10%)\n"), "");
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\noverlay buy_hold_band(20%, 40%)\n"),
+                  "line 5, column 9: buy_hold_band applies to the legs of long_short: equal_weight has no leg chosen on a ranking\n");
+        EXPECT_EQ(errorsOf(kHead + ls + "overlay buy_hold_band(20%, 40%)\n", shorts),
+                  "line 5, column 23: the buy fraction is the fraction of each leg: 10% here, not 20%\n");
+        EXPECT_EQ(errorsOf(kHead + "portfolio long_short(price(), long=top 5)\noverlay buy_hold_band(10%, 20%)\n"),
+                  "line 4, column 40: buy_hold_band needs the legs as fractions of the ranking (top 10%), not as a count\n");
+        EXPECT_EQ(errorsOf(kHead + ls + "overlay buy_hold_band(10%, 5%)\n", shorts),
+                  "line 5, column 28: the hold fraction must be at least the buy fraction: an asset leaves a leg later than it enters it\n");
+        EXPECT_EQ(errorsOf(kHead + ls + "overlay buy_hold_band(10%, 95%)\n", shorts),
+                  "line 5, column 28: with a short leg, buy and hold together take at most 100% of the ranking: otherwise an asset held in one "
+                  "leg could be bought into the other\n");
     }
 
     TEST(ScriptChecker, ChecksTheSignalPortfolios)
