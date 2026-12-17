@@ -161,23 +161,95 @@ namespace quantBacktest
 
             // Stock borrow fee over the period that ends on day t, on the value
             // of the short positions at the previous close.
+            //
+            // With a fee by asset, a missing fee means the shares cannot be
+            // borrowed over the period: they are recalled today and pay
+            // nothing for it, the table giving no rate and the engine
+            // inventing none.
             void payBorrowFee(Index t)
             {
-                if (market_.borrow_rate.empty())
+                const bool byAsset = !market_.borrow_fee.empty();
+                if (market_.borrow_rate.empty() && !byAsset)
                 {
                     return;
                 }
                 Real borrowed = 0.0;
+                Real fee = 0.0;
                 for (Index i = 0; i < assets_; ++i)
                 {
                     // A short future borrows nothing.
                     if (shares_[i] < 0.0 && !future_[i])
                     {
                         borrowed -= shares_[i] * price_[i];
+                        if (byAsset && !is_missing(market_.borrow_fee(t, i)))
+                        {
+                            fee -= shares_[i] * price_[i] * market_.borrow_fee(t, i);
+                        }
                     }
                 }
-                day_.borrow = borrowed * market_.borrow_rate[t];
+                day_.borrow = byAsset ? fee : borrowed * market_.borrow_rate[t];
                 cash_ -= day_.borrow;
+            }
+
+            bool borrowable(Index asset, Index t) const
+            {
+                return market_.borrow_fee.empty() || future_[asset] || !is_missing(market_.borrow_fee(t, asset));
+            }
+
+            // The shares of a short position the lender recalls today are
+            // bought back at the execution price, before any order. Without a
+            // price today, the position stays until there is one.
+            void recall(Index t, const MatrixView &venue)
+            {
+                if (market_.borrow_fee.empty())
+                {
+                    return;
+                }
+                const std::span<const Real> prices = venue.row(t);
+                const MarketView view(market_, events_, t);
+                for (Index i = 0; i < assets_; ++i)
+                {
+                    if (shares_[i] >= 0.0 || borrowable(i, t) || is_missing(prices[i]))
+                    {
+                        continue;
+                    }
+                    const Real quantity = -shares_[i];
+                    const Real c = costOf(view, t, i, quantity, prices[i]);
+                    const Real paid = is_missing(c) ? 0.0 : c;
+                    reprice(i, prices[i]);
+                    shares_[i] = 0.0;
+                    cash_ -= quantity * prices[i] + paid;
+                    day_.costs += paid;
+                    day_.traded += quantity * prices[i];
+                    result_.journal.push_back({market_.dates[t], market_.dates[t], i, quantity, quantity, prices[i], paid, OrderStatus::Recalled});
+                }
+            }
+
+            // An order that would borrow more shares of an asset that cannot
+            // be borrowed today is cut to what borrows nothing: a sale down to
+            // zero, or no order at all.
+            void fitToBorrow(const MarketView &view, Index t, std::span<const Real> prices)
+            {
+                if (market_.borrow_fee.empty())
+                {
+                    return;
+                }
+                for (Trade &trade : trades_)
+                {
+                    const Index i = trade.asset;
+                    const Real after = shares_[i] + trade.quantity;
+                    if (borrowable(i, t) || !(after < 0.0 && after < std::min(shares_[i], 0.0)))
+                    {
+                        continue;
+                    }
+                    trade.quantity = std::min(shares_[i], 0.0) - shares_[i];
+                    trade.cost = costOf(view, t, i, trade.quantity, prices[i]);
+                    if (is_missing(trade.cost))
+                    {
+                        trade.cost = 0.0;
+                    }
+                    trade.status = OrderStatus::RejectedNoBorrow;
+                }
             }
 
             void applySplits(Index t)
@@ -535,6 +607,7 @@ namespace quantBacktest
 
             void executeDue(Index t, const MatrixView &venue)
             {
+                recall(t, venue);
                 if (liquidation_ == t)
                 {
                     liquidation_ = npos;
@@ -635,6 +708,7 @@ namespace quantBacktest
                         }
                     }
                 }
+                fitToBorrow(view, t, prices);
                 if (hasFutures_)
                 {
                     fitToMargin(view, t, prices, value);
@@ -965,7 +1039,13 @@ namespace quantBacktest
             c.cash += config.allow_borrowing ? "; a negative balance pays the debit rate" : "; no borrowing: purchases are scaled down to the cash available";
             if (config.allow_short)
             {
-                c.cash += "; short positions pay the borrow rate given for each period on the value of the shares borrowed, and the dividends detached";
+                c.cash += market.borrow_fee.empty()
+                              ? "; short positions pay the borrow rate given for each period, one for every asset, on the value of the shares borrowed at "
+                                "the previous close, and the dividends detached"
+                              : "; short positions pay the borrow fee of each asset for each period on the value of the shares borrowed at the previous "
+                                "close, and the dividends detached; an asset without a fee that day cannot be borrowed: a short sale is cut to what "
+                                "borrows nothing (rejected_no_borrow) and a short held is bought back before any order of the day (recalled), paying "
+                                "no fee for that period";
             }
             if (config.sizing == Sizing::AtDecisionClose)
             {
@@ -1020,9 +1100,10 @@ namespace quantBacktest
         {
             throw Error("executing at the close the signal was computed on needs an explicit cost model");
         }
-        if (config.allow_short && market.borrow_rate.empty())
+        if (config.allow_short && market.borrow_rate.empty() && market.borrow_fee.empty())
         {
-            throw Error("selling short needs the 'borrow_rate' series: the fee of each period, zero if the shares are free to borrow");
+            throw Error("selling short needs the borrow fee: the 'borrow_rate' series (one rate for every asset, zero if the shares are free to "
+                        "borrow) or the 'borrow_fee' table (one per asset, NaN where the shares cannot be borrowed)");
         }
         if (config.costs != nullptr)
         {

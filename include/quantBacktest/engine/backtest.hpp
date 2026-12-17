@@ -103,6 +103,14 @@ namespace quantBacktest
         /// Order that adds exposure, scaled down so that the cash left covers
         /// the initial margin of the futures (a run that holds futures).
         ReducedForMargin,
+        /// An order that would borrow shares of an asset whose borrow fee
+        /// is missing that day (not borrowable): the part that borrows is
+        /// rejected, the rest (a sale down to zero) executes.
+        RejectedNoBorrow,
+        /// A short position in an asset whose borrow fee is missing that day:
+        /// the lender recalls the shares, bought back at the execution price
+        /// before any order of the day. Not an order of the strategy.
+        Recalled,
     };
 
     /// One line of the order journal (companion, section 4.3).

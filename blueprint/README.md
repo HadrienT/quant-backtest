@@ -227,7 +227,7 @@ graph TD
 
 How to read it:
 
-- **B9 to B15 are delivered; B16 is specified ([`wp/B16-costs-capacity.md`](wp/B16-costs-capacity.md)).** Pairs and residual statistical arbitrage, taken out of
+- **B9 to B16 are delivered ([`wp/B16-costs-capacity.md`](wp/B16-costs-capacity.md); the borrow fees on real data wait for HadrienT/data-ingest#91).** Pairs and residual statistical arbitrage, taken out of
   B12, wait for an ADR on state in the language.
 - **B11 is the keystone** of the natural-language path. The assistant, the read-back, the
   promotion and the live decision all go through the script.

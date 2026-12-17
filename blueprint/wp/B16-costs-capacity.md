@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | In progress (issue #38): PR 1 to PR 3 delivered, section 8 |
+| **Status** | Delivered (issue #38): PR 1 to PR 4, section 8 |
 | **Depends on** | B2 (the square-root impact of `costs/`), B11 (the language reserves `buy_hold_band`), B14 (the report omits `costs.capacity` until this package) |
 | **Blocks** | Nothing; the borrow fees on real data wait for HadrienT/data-ingest#91 (section 5) |
 | **Decision** | No ADR: the three choices of section 7 add to the contract without changing what exists |
@@ -203,20 +203,27 @@ Today a short position pays one `borrow_rate` series, the same for every asset. 
 for a hard one, so one series hides exactly the stocks a short leg picks.
 
 - `MarketData` gains an optional table `borrow_fee`, one row per date and one column per asset,
-  with the convention of `borrow_rate`: the fee of the period that ends at the row's date, on the
-  value of the shares borrowed at the close of that date.
+  with the convention of `borrow_rate`: the simple fee of the period that ends at the row's date,
+  on the value of the shares borrowed at the **previous** close (the position held over the
+  period, valued when it was taken). In Python, `borrow_rate` takes either one rate per date or
+  this table (dates × assets): a second argument would have to be threaded through every call that
+  takes market data, for no gain in clarity.
 - Giving both `borrow_rate` and `borrow_fee` is an error: one would silently win.
 - **NaN means not borrowable**, never "use the average" (principle 3):
-  - a short sale executing on a day whose fee is NaN is rejected with the status
-    `rejected_no_borrow`, and the journal keeps the line;
+  - a sale executing on a day whose fee is NaN is cut to what borrows nothing, with the status
+    `rejected_no_borrow`: a long is still sold down to zero, the short part is not executed, and the
+    journal keeps the line with the quantity requested and the quantity executed;
   - a short held into a day whose fee is NaN is **recalled**: the shares are bought back at the
-    execution price of that day with the status `recalled`, before any other order of the day. No
-    fee is charged for that day, since nothing is borrowed at its close.
+    execution price of that day with the status `recalled` and its cost, before any other order
+    of the day. Its decision date is that day: the lender decides, not the strategy. No fee is
+    charged for the period that ends that day. Without a price that day, the position stays and
+    the recall is tried again at the next execution.
 - Point in time: the row of day $t$ must be known before the open of $t$. The data source decides
   if it can promise that; data-ingest states it in its table description.
 - A short future borrows nothing, as today.
-- The conventions say which input was used: one rate for every asset, or a fee per asset with the
-  count of rejected and recalled orders.
+- The conventions say which input was used: one rate for every asset, or a fee per asset and what
+  a missing fee does; the journal holds the rejected and recalled orders.
+- The quality report refuses an infinite fee, and a table whose shape is not dates × assets.
 - **Data**: there is no source of borrow fees in Postgres today. The engine support ships without
   it, and HadrienT/data-ingest#91 asks for one (decision 1).
 

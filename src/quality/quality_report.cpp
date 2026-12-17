@@ -97,6 +97,13 @@ namespace quantBacktest
             table(market.high, "high", false);
             table(market.low, "low", false);
             table(market.volume, "volume", false);
+            table(market.borrow_fee, "borrow_fee", false);
+            if (!market.borrow_fee.empty() && !market.borrow_rate.empty())
+            {
+                out.addGlobal(QualityCode::ShapeMismatch, Severity::Error,
+                              "give the borrow fee either as one rate for every asset ('borrow_rate') or as a table by asset ('borrow_fee'), not both");
+                ok = false;
+            }
             if (market.high.empty() != market.low.empty())
             {
                 out.addGlobal(QualityCode::ShapeMismatch, Severity::Error, "'high' and 'low' must be given together");
@@ -407,6 +414,18 @@ namespace quantBacktest
         checkRates(market.cash_rate, market.dates, "the cash rate is missing or infinite", out);
         checkRates(market.debit_rate, market.dates, "the debit rate is missing or infinite", out);
         checkRates(market.borrow_rate, market.dates, "the borrow rate is missing or infinite", out);
+        // A missing fee is an asset that cannot be borrowed; an infinite one
+        // is an error of the data.
+        for (Index t = 0; t < market.borrow_fee.rows(); ++t)
+        {
+            for (Index i = 0; i < market.borrow_fee.cols(); ++i)
+            {
+                if (std::isinf(market.borrow_fee(t, i)))
+                {
+                    out.add(QualityCode::InvalidRate, Severity::Error, i, market.dates[t], "the borrow fee is infinite");
+                }
+            }
+        }
         if (datesOk)
         {
             checkEvents(market, out);
