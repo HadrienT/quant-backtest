@@ -298,6 +298,8 @@ namespace quantBacktest
         EXPECT_TRUE(omitted("attribution.alpha"));
         EXPECT_TRUE(omitted("exposure.gross"));
         EXPECT_TRUE(omitted("costs.capacity"));
+        EXPECT_TRUE(omitted("costs.break_even_capital"));
+        EXPECT_TRUE(omitted("costs.cost_sensitivity"));
         EXPECT_TRUE(omitted("crises.windows"));
         // No bootstrap: the figures whose only interval is a bootstrap one
         // are omitted, never shown without an interval.
@@ -305,6 +307,80 @@ namespace quantBacktest
         EXPECT_TRUE(omitted("manipulation_proof.mppm"));
         EXPECT_EQ(report.section("validation")->figures.size(), 0u);
         EXPECT_EQ(report.section("manipulation_proof")->figures.size(), 0u);
+    }
+
+    // B16: the report lays out the curves it is given, with their intervals
+    // as bands, and says why the break-even capital is missing.
+    TEST(StrategyReport, LaysOutTheCapacityCurveAndTheCostSensitivity)
+    {
+        const Path p = path(400, 0.0002, 0.01, 14);
+        const auto point = [](Real at, Real sharpe, Real excess)
+        {
+            CostPoint out;
+            out.at = at;
+            out.sharpe = {sharpe, 0.1, sharpe - 0.2, sharpe + 0.2, 0.95, "m", "c", "annualised Sharpe ratio"};
+            out.excess_return = {excess, 0.05, excess - 0.1, excess + 0.1, 0.95, "m", "c", "annualised return"};
+            out.annual_cost_bps = 10.0 * at / 1e6;
+            out.annual_impact_bps = 8.0 * at / 1e6;
+            out.annualized_turnover = 4.0;
+            return out;
+        };
+        CapacityCurve capacity;
+        capacity.points = {point(1e6, 1.0, 0.1), point(1e8, 0.5, 0.05), point(1e10, -0.2, -0.02)};
+        capacity.break_even_capital = Estimate{3e9, std::numeric_limits<Real>::quiet_NaN(), 1e9, 6e9, 0.95, "test inversion", "c", "currency"};
+        capacity.convention = "one run per capital";
+        CostSensitivity sensitivity;
+        sensitivity.points = {point(0.0, 1.0, 0.1), point(0.001, 0.8, 0.08)};
+        sensitivity.convention = "one run per cost";
+
+        ReportInputs in;
+        in.dates = p.dates;
+        in.value = p.value;
+        in.capacity = &capacity;
+        in.cost_sensitivity = &sensitivity;
+        const StrategyReport report = strategy_report(in, config(0));
+        expectNamed(report);
+        const ReportSection &costs = *report.section("costs");
+        ASSERT_NE(costs.figure("break_even_capital"), nullptr);
+        EXPECT_EQ(costs.figure("break_even_capital")->value, 3e9);
+        const Series *chart = costs.chart("capacity");
+        ASSERT_NE(chart, nullptr);
+        EXPECT_EQ(chart->x_unit, "currency");
+        EXPECT_EQ(chart->x, (std::vector<Real>{1e6, 1e8, 1e10}));
+        EXPECT_EQ(chart->y, (std::vector<Real>{1.0, 0.5, -0.2}));
+        EXPECT_EQ(chart->lower[1], 0.3);
+        EXPECT_EQ(costs.chart("capacity_excess_return")->y[2], -0.02);
+        EXPECT_EQ(costs.chart("cost_sensitivity")->x, (std::vector<Real>{0.0, 0.001}));
+        const Table *table = costs.table("capacity");
+        ASSERT_NE(table, nullptr);
+        EXPECT_EQ(table->columns.front().name, "capital");
+        EXPECT_EQ(table->columns[5].name, "annual_cost_bps");
+        EXPECT_EQ(table->columns[5].values[1], 1000.0);
+        EXPECT_TRUE(std::isnan(table->columns.back().values[0]));
+        EXPECT_NE(costs.table("cost_sensitivity"), nullptr);
+
+        // A curve that does not bracket its break-even: the report says why.
+        capacity.break_even_capital.reset();
+        capacity.break_even_omitted = "the net excess return is positive at every capital of the grid";
+        in.cost_sensitivity = nullptr;
+        const StrategyReport partial = strategy_report(in, config(0));
+        const auto reason = [&](const std::string &name)
+        {
+            for (const OmittedMetric &o : partial.omitted)
+            {
+                if (o.name == name)
+                {
+                    return o.reason;
+                }
+            }
+            return std::string();
+        };
+        EXPECT_EQ(reason("costs.break_even_capital"), capacity.break_even_omitted);
+        EXPECT_NE(reason("costs.cost_sensitivity").find("run cost_sensitivity"), std::string::npos);
+
+        // Intervals at another level than the report's are refused.
+        capacity.points[1].sharpe.confidence = 0.9;
+        EXPECT_THROW(strategy_report(in, config(0)), Error);
     }
 
     TEST(StrategyReport, OneTrialIsNotDeflated)

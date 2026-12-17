@@ -927,6 +927,63 @@ namespace quantBacktest
             return s;
         }
 
+        // A curve of work package B16 as a chart: the net Sharpe ratio, or
+        // the net excess return, with its interval, against what varies.
+        Series alongCosts(std::string name, const std::vector<CostPoint> &points, std::string x_unit, bool excess, std::string convention)
+        {
+            Series out;
+            out.name = std::move(name);
+            out.x_unit = std::move(x_unit);
+            out.unit = excess ? "annualised return" : "annualised Sharpe ratio";
+            out.convention = std::move(convention);
+            for (const CostPoint &p : points)
+            {
+                const Estimate &e = excess ? p.excess_return : p.sharpe;
+                out.x.push_back(p.at);
+                out.y.push_back(e.value);
+                out.lower.push_back(e.lower);
+                out.upper.push_back(e.upper);
+            }
+            return out;
+        }
+
+        Table costTable(std::string name, std::string at, std::string at_unit, const std::vector<CostPoint> &points, std::string convention)
+        {
+            Table out;
+            out.name = std::move(name);
+            out.convention = std::move(convention);
+            const auto column = [&](std::string column_name, std::string unit, Real (*read)(const CostPoint &))
+            {
+                TableColumn col{std::move(column_name), std::move(unit), {}};
+                for (const CostPoint &p : points)
+                {
+                    col.values.push_back(read(p));
+                }
+                out.columns.push_back(std::move(col));
+            };
+            column(std::move(at), std::move(at_unit), [](const CostPoint &p)
+                   { return p.at; });
+            column("sharpe_ratio", "annualised Sharpe ratio", [](const CostPoint &p)
+                   { return p.sharpe.value; });
+            column("excess_return", "annualised return", [](const CostPoint &p)
+                   { return p.excess_return.value; });
+            column("excess_return_lower", "annualised return", [](const CostPoint &p)
+                   { return p.excess_return.lower; });
+            column("excess_return_upper", "annualised return", [](const CostPoint &p)
+                   { return p.excess_return.upper; });
+            column("annual_cost_bps", "basis points per year", [](const CostPoint &p)
+                   { return p.annual_cost_bps; });
+            column("annual_impact_bps", "basis points per year", [](const CostPoint &p)
+                   { return p.annual_impact_bps; });
+            column("annualized_turnover", "fraction of the value per year", [](const CostPoint &p)
+                   { return p.annualized_turnover; });
+            column("median_participation", "fraction of the daily traded amount", [](const CostPoint &p)
+                   { return p.participation ? p.participation->median : std::numeric_limits<Real>::quiet_NaN(); });
+            column("maximum_participation", "fraction of the daily traded amount", [](const CostPoint &p)
+                   { return p.participation ? p.participation->maximum : std::numeric_limits<Real>::quiet_NaN(); });
+            return out;
+        }
+
         // ---- Costs ----
 
         ReportSection costs(const Context &c)
@@ -980,7 +1037,39 @@ namespace quantBacktest
             {
                 omit(s, "cumulative_costs", "the costs of the run were not given");
             }
-            omit(s, "capacity", "the capacity curve and the break-even capital come with work package B16, not delivered");
+            if (c.in.capacity != nullptr)
+            {
+                const CapacityCurve &curve = *c.in.capacity;
+                if (curve.break_even_capital)
+                {
+                    s.figures.push_back({"break_even_capital", *curve.break_even_capital});
+                }
+                else
+                {
+                    omit(s, "break_even_capital", curve.break_even_omitted);
+                }
+                const std::string convention = curve.convention + "; the capital is best shown on a log scale";
+                s.charts.push_back(alongCosts("capacity", curve.points, "currency", false, convention + ". Net Sharpe ratio against the initial capital"));
+                s.charts.push_back(alongCosts("capacity_excess_return", curve.points, "currency", true,
+                                              convention + ". Net excess return against the initial capital: the break-even capital is where it crosses zero"));
+                s.tables.push_back(costTable("capacity", "capital", "currency", curve.points, curve.convention));
+            }
+            else
+            {
+                omit(s, "capacity", "the capacity curve was not given: run capacity_curve on this strategy and pass its result as capacity");
+                omit(s, "break_even_capital", "the capacity curve was not given: run capacity_curve on this strategy and pass its result as capacity");
+            }
+            if (c.in.cost_sensitivity != nullptr)
+            {
+                const CostSensitivity &curve = *c.in.cost_sensitivity;
+                s.charts.push_back(alongCosts("cost_sensitivity", curve.points, "fraction of the amount traded", false,
+                                              curve.convention + ". Net Sharpe ratio against the proportional cost (companion, section 5.2)"));
+                s.tables.push_back(costTable("cost_sensitivity", "proportional_cost", "fraction of the amount traded", curve.points, curve.convention));
+            }
+            else
+            {
+                omit(s, "cost_sensitivity", "the cost sensitivity was not given: run cost_sensitivity on this strategy and pass its result as cost_sensitivity");
+            }
             return s;
         }
 
@@ -1738,6 +1827,31 @@ namespace quantBacktest
         check(in.benchmark, days, "the benchmark");
         check(in.costs, days, "the costs");
         check(in.turnover, days, "the turnover");
+        // The curves of B16 are drawn with their intervals as the report's
+        // band: they must be at its level.
+        const auto curve = [&](const std::vector<CostPoint> &points, const char *what)
+        {
+            if (points.empty())
+            {
+                throw Error(std::string("strategy report: ") + what + " has no point");
+            }
+            for (const CostPoint &p : points)
+            {
+                if (p.sharpe.confidence != config.performance.confidence || p.excess_return.confidence != config.performance.confidence)
+                {
+                    throw Error(std::string("strategy report: ") + what + " was computed at a confidence of " + number(p.sharpe.confidence) +
+                                ", the report is at " + number(config.performance.confidence) + ": run it again at the report's level");
+                }
+            }
+        };
+        if (in.capacity != nullptr)
+        {
+            curve(in.capacity->points, "the capacity curve");
+        }
+        if (in.cost_sensitivity != nullptr)
+        {
+            curve(in.cost_sensitivity->points, "the cost sensitivity");
+        }
         if (!in.exposure.empty() && in.exposure.rows() != days)
         {
             throw Error("strategy report: the exposure must have one row per date of the run");

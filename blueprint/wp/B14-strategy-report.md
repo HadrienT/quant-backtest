@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Delivered (issue #36); the procedures of B15 are in its validation section (issue #37); capacity (B16) adds its section when it arrives |
+| **Status** | Delivered (issue #36); the procedures of B15 are in its validation section (issue #37); the capacity curve and the cost sensitivity of B16 are laid out in its costs section (`capacity=`, `cost_sensitivity=`) |
 | **Depends on** | B3, B5 (delivered); B15 and B16 add sections as they arrive |
 | **Blocks** | the report page in `quant-modeling` |
 | **Decision** | [ADR-016](../decisions.md#adr-016--the-report-is-data-the-drawing-is-done-by-the-page) |
@@ -30,7 +30,7 @@ with the sections below. Every figure is an `Estimate` (value, interval, method)
 | **Manipulation-proof** | MPPM at a declared risk aversion | — | Goetzmann, Ingersoll, Spiegel & Welch (2007, p. 4) |
 | **Exposure** | Average gross and net exposure, leverage, number of positions, turnover | Gross, net, number of positions, weights by asset or sector over time | — |
 | **Attribution** | Factor alphas and loadings with Newey-West intervals (existing `factor_regression`); market timing | Rolling loadings | Fama & French (1993, 2015); Carhart (1997); Treynor & Mazuy (1966) and Henriksson & Merton (1981), as set side by side by Goetzmann et al. (2007, appendix D, p. 31) |
-| **Costs** | Existing `cost_summary`; capacity curve and break-even capital (B16) | Gross against net, cumulative costs; net Sharpe against capital | Frazzini, Israel & Moskowitz (2018); Novy-Marx & Velikov (2016) |
+| **Costs** | Existing `cost_summary`; capacity curve and break-even capital, cost sensitivity (B16, given by the caller) | Gross against net, cumulative costs; net Sharpe and net excess return against capital; net Sharpe against the proportional cost | Frazzini, Israel & Moskowitz (2018); Novy-Marx & Velikov (2016) |
 | **Crises** | Return, drawdown and beta in each named period the caller passes (2008, August 2011, March 2020, 2022) | Wealth over each window | — |
 | **Validation** | Walk-forward, CPCV, PBO, deflated Sharpe ratio with the number of trials, and the procedures of B15 | IS against OOS scatter; bootstrap distribution of the Sharpe ratio | Bailey et al. (2014, 2017); Bailey & López de Prado (2014) |
 | **Data quality** | Existing `quality` list | — | — |

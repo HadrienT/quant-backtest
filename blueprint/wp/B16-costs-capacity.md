@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | In progress (issue #38): PR 1 delivered, section 8 |
+| **Status** | In progress (issue #38): PR 1 and PR 2 delivered, section 8 |
 | **Depends on** | B2 (the square-root impact of `costs/`), B11 (the language reserves `buy_hold_band`), B14 (the report omits `costs.capacity` until this package) |
 | **Blocks** | Nothing; the borrow fees on real data wait for HadrienT/data-ingest#91 (section 5) |
 | **Decision** | No ADR: the three choices of section 7 add to the contract without changing what exists |
@@ -104,10 +104,16 @@ by section 1 as they are. The report does not run the strategy again: it lays ou
 like `trials=` for the validation section.
 
 - The costs section gains the figure `break_even_capital` (or its omission with the reason of
-  section 1.1), and the charts `capacity` (net Sharpe and its interval against capital, log scale)
-  and `cost_sensitivity` (net Sharpe and its interval against the proportional cost).
-- Without `capacity=`, the omission reads "the capacity curve was not given: run capacity_curve",
-  in place of today's "comes with work package B16".
+  section 1.1); the charts `capacity` (net Sharpe and its interval against capital, best on a log
+  scale), `capacity_excess_return` (the net excess return and its interval, which crosses zero at
+  the break-even capital) and `cost_sensitivity` (net Sharpe and its interval against the
+  proportional cost); and the tables `capacity` and `cost_sensitivity`, one row per point with its
+  costs, turnover and participation.
+- Without `capacity=`, `capacity` and `break_even_capital` are omitted with "the capacity curve was
+  not given: run capacity_curve on this strategy and pass its result as capacity", in place of
+  "comes with work package B16"; `cost_sensitivity` likewise.
+- The bands of the charts are the intervals of the curves: a curve computed at another confidence
+  level than the report's is refused.
 - The golden report changes only by those keys.
 
 ## 3. The buy/hold spread

@@ -130,7 +130,8 @@ def test_every_section_is_there_and_every_figure_carries_its_convention(full):
             assert s["unit"] and s["convention"]
     assert out["crises"]["omitted"]["late"].startswith("the window")
     assert "covid return" in out["crises"]["figures"]
-    assert out["omitted"]["costs.capacity"]
+    assert "run capacity_curve" in out["omitted"]["costs.capacity"]
+    assert "run cost_sensitivity" in out["omitted"]["costs.cost_sensitivity"]
     assert out["identity"]["omitted"]["script"]
     assert out["identity"]["build_info"]["version"] == qb.__version__
     # B15: the four trials against cash, corrected for their number.
@@ -357,3 +358,80 @@ def test_golden_report(full):
     compare(expected, actual)
     # The report stays small enough for the page and the audit event.
     assert len(json.dumps(actual)) < 400_000
+
+
+def test_the_costs_section_lays_out_the_curves_of_b16():
+    dates, close, cash, benchmark = market()
+    volume = np.random.default_rng(5).uniform(1e5, 1e6, close.shape)
+    settings = dict(
+        method="minimum_variance",
+        lookback=60,
+        rebalance=20,
+        cash_rate=cash,
+        max_weight=0.4,
+        volume=volume,
+    )
+    run = qb.run_allocation(
+        dates,
+        close,
+        initial_capital=1e6,
+        proportional_cost=0.0005,
+        impact_coefficient=0.5,
+        **settings,
+    )
+    capitals = [1e6, 1e8, 1e10]
+    capacity = qb.capacity_curve(
+        dates,
+        close,
+        capitals=capitals,
+        proportional_cost=0.0005,
+        impact_coefficient=0.5,
+        **settings,
+    )
+    sensitivity = qb.cost_sensitivity(
+        dates,
+        close,
+        initial_capital=1e6,
+        proportional_costs=[0.0, 0.0005, 0.001],
+        impact_coefficient=0.5,
+        **settings,
+    )
+    out = report(
+        run,
+        cash,
+        benchmark,
+        bootstrap_replications=0,
+        capacity=capacity,
+        cost_sensitivity=sensitivity,
+    )
+    costs = out["costs"]
+    chart = costs["charts"]["capacity"]
+    assert list(chart["x"]) == capitals
+    assert chart["x_unit"] == "currency"
+    assert list(chart["y"]) == [p["sharpe"]["value"] for p in capacity["points"]]
+    assert list(chart["lower"]) == [p["sharpe"]["lower"] for p in capacity["points"]]
+    assert "capacity_excess_return" in costs["charts"]
+    assert list(costs["charts"]["cost_sensitivity"]["x"]) == [0.0, 0.0005, 0.001]
+    table = costs["tables"]["capacity"]
+    assert list(table["values"]["annual_cost_bps"]) == [
+        p["annual_cost_bps"] for p in capacity["points"]
+    ]
+    if capacity["break_even_capital"] is None:
+        assert costs["omitted"]["break_even_capital"] == capacity["break_even_omitted"]
+    else:
+        assert costs["figures"]["break_even_capital"]["unit"] == "currency"
+    assert "costs.capacity" not in out["omitted"]
+    assert "costs.cost_sensitivity" not in out["omitted"]
+
+    # The curves are drawn with the report's band: another level is refused.
+    with pytest.raises(qb.Error, match="confidence"):
+        report(
+            run,
+            cash,
+            benchmark,
+            bootstrap_replications=0,
+            capacity=capacity,
+            confidence=0.9,
+        )
+    with pytest.raises(qb.Error, match="needs the key"):
+        report(run, cash, benchmark, bootstrap_replications=0, capacity={"points": []})
