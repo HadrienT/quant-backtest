@@ -35,6 +35,14 @@ namespace quantBacktest
     /// `observations`.
     void stationary_bootstrap_indices(Index observations, Real mean_block_length, Random &random, std::span<Index> indices);
 
+    /// One resample of the circular block bootstrap of Politis and Romano, "A
+    /// Circular Block-Resampling Procedure for Stationary Data", in LePage
+    /// and Billard (eds.), Exploring the Limits of Bootstrap, Wiley, 1992:
+    /// blocks of `block_size` consecutive observations, each starting at a
+    /// uniform index and wrapping around the end, laid one after the other
+    /// until `indices` is full (the last block cut short).
+    void circular_block_bootstrap_indices(Index observations, Index block_size, Random &random, std::span<Index> indices);
+
     /// Computes `outputs` statistics on one resample, given as the indices of
     /// the observations to read. It is called from several threads at once:
     /// it must not write anywhere but in `out`.
@@ -49,6 +57,11 @@ namespace quantBacktest
     /// Progress is reported from the calling thread only.
     std::vector<Real> stationary_bootstrap(Index observations, Index outputs, const BootstrapStatistic &statistic,
                                            const BootstrapConfig &config, const RunControl &control = {});
+
+    /// The same with the circular block bootstrap, blocks of `block_size`
+    /// observations; `config.mean_block_length` is not read.
+    std::vector<Real> circular_block_bootstrap(Index observations, Index block_size, Index outputs, const BootstrapStatistic &statistic,
+                                               const BootstrapConfig &config, const RunControl &control = {});
 
     /// Mean block length of the stationary bootstrap that minimises the mean
     /// squared error of the bootstrap variance of the **sample mean** of the

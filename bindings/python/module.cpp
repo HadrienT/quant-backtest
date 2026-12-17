@@ -232,8 +232,8 @@ namespace
     }
 
     py::dict sharpeDifference(const Array &first, const Array &second, std::size_t bootstrapReplications, double meanBlockLength,
-                              std::uint64_t seed, double periodsPerYear, double confidence, std::size_t threads,
-                              const Callback &progress, const Callback &cancel)
+                              std::uint64_t seed, const std::optional<std::size_t> &blockSize, double periodsPerYear, double confidence,
+                              std::size_t threads, const Callback &progress, const Callback &cancel)
     {
         qb::BootstrapConfig bootstrap;
         bootstrap.replications = bootstrapReplications;
@@ -246,13 +246,21 @@ namespace
         qb::SharpeDifference d;
         {
             const py::gil_scoped_release release;
-            d = qb::sharpe_difference(a, b, periodsPerYear, confidence, bootstrap, control.get());
+            // Without a block size, the studentized bootstrap takes the mean
+            // block length of the stationary one, rounded.
+            const std::size_t block = blockSize ? *blockSize : static_cast<std::size_t>(std::max(1.0, std::round(meanBlockLength)));
+            d = qb::sharpe_difference(a, b, periodsPerYear, confidence, bootstrap, block, control.get());
         }
         py::dict out;
         out["analytical"] = toDict(d.analytical);
         out["z_statistic"] = d.z_statistic;
         out["p_value"] = d.p_value;
         out["correlation"] = d.correlation;
+        out["hac"] = toDict(d.hac);
+        out["hac_p_value"] = d.hac_p_value;
+        out["studentized"] = d.studentized ? py::object(toDict(*d.studentized)) : py::object(py::none());
+        out["studentized_p_value"] = d.studentized_p_value;
+        out["block_size"] = d.studentized ? py::object(py::int_(d.block_size)) : py::object(py::none());
         out["bootstrap"] = d.bootstrap ? py::object(toDict(*d.bootstrap)) : py::object(py::none());
         out["bootstrap_p_value"] = d.bootstrap_p_value;
         return out;
@@ -2906,15 +2914,21 @@ PYBIND11_MODULE(quantbacktest, m)
     m.def("sharpe_difference", &sharpeDifference,
           py::arg("first"), py::arg("second"),
           py::kw_only(),
-          py::arg("bootstrap_replications"), py::arg("mean_block_length"), py::arg("seed"),
+          py::arg("bootstrap_replications"), py::arg("mean_block_length"), py::arg("seed"), py::arg("block_size") = py::none(),
           py::arg("periods_per_year") = 252.0, py::arg("confidence") = 0.95,
           py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
           "Test of the difference between the Sharpe ratios of two series of excess returns\n"
           "over the same periods (first minus second, annualised).\n\n"
+          "block_size: blocks of the studentized circular block bootstrap; None takes\n"
+          "    mean_block_length, rounded. Ledoit and Wolf calibrate it (their algorithm 3.1).\n\n"
           "Returns a dict: analytical (Jobson-Korkie with Memmel's correction: value,\n"
-          "standard_error, lower, upper, confidence, method, convention), z_statistic,\n"
-          "p_value, correlation, and, unless bootstrap_replications is 0 (then None),\n"
-          "bootstrap (same shape, percentile interval) and bootstrap_p_value.");
+          "standard_error, lower, upper, confidence, method, convention, unit), z_statistic,\n"
+          "p_value, correlation; hac and hac_p_value (Ledoit and Wolf 2008, section 3.1:\n"
+          "prewhitened Parzen kernel, valid for heavy tails and time series); and, unless\n"
+          "bootstrap_replications is 0 (then None): studentized and studentized_p_value (the\n"
+          "studentized circular block bootstrap of their section 3.2.2, the test they\n"
+          "recommend), block_size, bootstrap and bootstrap_p_value (stationary bootstrap,\n"
+          "percentile interval).");
 
     m.def("run_allocation", &runAllocation,
           py::arg("dates"), py::arg("close"),

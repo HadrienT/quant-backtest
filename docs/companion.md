@@ -538,6 +538,15 @@ dans sa version robuste aux queues épaisses et à l'autocorrélation de Ledoit 
 Wolf (2008), par bootstrap de la **différence**. C'est le test à faire entre
 l'optimisé et l'équipondéré.
 
+`sharpe_difference()` returns the three: Memmel's formula (`analytical`, valid for
+independent Gaussian returns only), the HAC standard error of Ledoit and Wolf's
+section 3.1 (`hac`, prewhitened Parzen kernel), and their studentized circular
+block bootstrap of section 3.2.2 (`studentized`), the one to read. On
+autocorrelated returns with equal Sharpe ratios (AR(1) at 0.4, 480 periods),
+Memmel's test rejects 18.5 % of the time at 5 %, the studentized bootstrap
+3.5 % (`SharpeDifference.StudentizedBootstrapHoldsItsLevelOnTimeSeries`). The
+block size is given; the calibration of their algorithm 3.1 is not implemented.
+
 ---
 
 ## 9. Surajustement et essais multiples

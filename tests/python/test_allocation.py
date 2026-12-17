@@ -169,10 +169,28 @@ def test_sharpe_difference():
     assert d["bootstrap"]["lower"] > 0
     assert d["bootstrap_p_value"] < 0.05
     assert 0.8 < d["correlation"] < 1.0
+    # Ledoit and Wolf (2008): HAC inference and the studentized bootstrap.
+    assert d["hac"]["lower"] > 0 and d["hac_p_value"] < 0.01
+    assert d["studentized"]["lower"] > 0
+    assert d["studentized_p_value"] == 1 / 301
+    assert d["block_size"] == 5
+    assert d["studentized"]["unit"] == "annualised Sharpe ratio"
+    fixed = qb.sharpe_difference(
+        first,
+        second,
+        bootstrap_replications=300,
+        mean_block_length=5.0,
+        seed=2,
+        block_size=10,
+    )
+    assert fixed["block_size"] == 10
+    assert "blocks of 10" in fixed["studentized"]["method"]
     plain = qb.sharpe_difference(
         first, second, bootstrap_replications=0, mean_block_length=1.0, seed=0
     )
     assert plain["bootstrap"] is None and plain["bootstrap_p_value"] is None
+    assert plain["studentized"] is None and plain["block_size"] is None
+    assert plain["hac"] == d["hac"]
     assert plain["analytical"] == d["analytical"]
 
 
