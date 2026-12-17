@@ -78,6 +78,10 @@ namespace
         out["confidence"] = e.confidence;
         out["method"] = e.method;
         out["convention"] = e.convention;
+        if (!e.unit.empty())
+        {
+            out["unit"] = e.unit;
+        }
         return out;
     }
 
@@ -1893,6 +1897,10 @@ namespace
         e.confidence = py::cast<double>(d["confidence"]);
         e.method = py::cast<std::string>(d["method"]);
         e.convention = py::cast<std::string>(d["convention"]);
+        if (d.contains("unit"))
+        {
+            e.unit = py::cast<std::string>(d["unit"]);
+        }
         return e;
     }
 
@@ -2783,8 +2791,8 @@ PYBIND11_MODULE(quantbacktest, m)
           "progress: called with the completed fraction. cancel: called after each progress\n"
           "    report; a true value stops the run, which raises Cancelled.\n\n"
           "Returns a dict: observations, periods_per_year, years, metrics (name to value,\n"
-          "standard_error, lower, upper, confidence, method, convention), omitted (name to\n"
-          "reason), t_statistic, probabilistic_sharpe_ratio, minimum_track_record_years.");
+          "standard_error, lower, upper, confidence, method, convention, unit), omitted (name\n"
+          "to reason), t_statistic, probabilistic_sharpe_ratio, minimum_track_record_years.");
 
     m.def("strategy_report", &strategyReport,
           py::arg("run"),
@@ -2829,7 +2837,7 @@ PYBIND11_MODULE(quantbacktest, m)
           "    blocks (PBO; 16), max_clusters (effective number of trials; 0 is N - 1).\n"
           "script, data_fingerprint: copied into the identity section.\n\n"
           "Returns a dict: 'sections' (the names in order), one entry per section with\n"
-          "figures (name to estimate), charts (name to x, y, lower, upper, x_unit, unit,\n"
+          "figures (name to estimate, with its unit), charts (name to x, y, lower, upper, x_unit, unit,\n"
           "convention), tables (name to convention, units and values by column) and omitted\n"
           "(name to reason); 'data_quality'; and 'omitted', every omission as section.name.");
 
@@ -3226,7 +3234,7 @@ PYBIND11_MODULE(quantbacktest, m)
           "Regression of excess returns on factor returns (one row per period, one column\n"
           "per factor), with Newey-West (1987) standard errors.\n\n"
           "Returns a dict: alpha (annualised: value, standard_error, lower, upper,\n"
-          "confidence, method, convention), betas (one such dict per factor),\n"
+          "confidence, method, convention, unit), betas (one such dict per factor),\n"
           "alpha_t_statistic, beta_t_statistics, r_squared, residual_volatility\n"
           "(annualised), observations, newey_west_lags.");
 }

@@ -60,6 +60,7 @@ namespace quantBacktest
             estimate.confidence = confidence;
             estimate.method = "standard error of the mean excess return, independent returns, normal interval; the turnover is taken as known";
             estimate.convention = "fraction of the amount traded: annualised mean excess return without costs over the amount traded per year";
+            estimate.unit = "fraction of the amount traded";
             out.break_even_cost = estimate;
         }
         return out;

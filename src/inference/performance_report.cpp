@@ -21,6 +21,7 @@ namespace quantBacktest
             const char *name;
             const char *convention;
             const char *method;
+            const char *unit;
         };
 
         constexpr const char *kBootstrap = "percentile interval of the stationary bootstrap (Politis and Romano 1994)";
@@ -28,18 +29,18 @@ namespace quantBacktest
             "stationary bootstrap (Politis and Romano 1994): distribution of the statistic over resampled paths of the same length";
 
         constexpr std::array<MetricSpec, 12> kMetrics{{
-            {"annualized_return", "geometric: compounded growth to the power of periods per year over periods, minus one", kBootstrap},
-            {"annualized_volatility", "standard deviation of the arithmetic returns times the square root of the number of periods per year", kBootstrap},
-            {"sharpe_ratio_bootstrap", "mean over standard deviation of the arithmetic excess returns, times the square root of the number of periods per year", kBootstrap},
-            {"sortino_ratio", "mean excess return over the downside deviation, times the square root of the number of periods per year", kBootstrap},
-            {"max_drawdown", "deepest fall of the compounded value from a previous high, zero or negative; it deepens with the length of the history", kDrawdownBootstrap},
-            {"calmar_ratio", "annualized return over the absolute maximum drawdown", kDrawdownBootstrap},
-            {"skewness", "third central moment over the 1.5 power of the variance; 0 for a Gaussian", kBootstrap},
-            {"kurtosis", "fourth central moment over the squared variance; 3 for a Gaussian", kBootstrap},
-            {"value_at_risk", "historical, per period, as a positive loss: minus the tail quantile of the returns", kBootstrap},
-            {"expected_shortfall", "historical, per period, as a positive loss: minus the mean of the returns beyond the tail quantile", kBootstrap},
-            {"tracking_error", "standard deviation of the return minus the benchmark return, times the square root of the number of periods per year", kBootstrap},
-            {"information_ratio_bootstrap", "mean over standard deviation of the return minus the benchmark return, times the square root of the number of periods per year", kBootstrap},
+            {"annualized_return", "geometric: compounded growth to the power of periods per year over periods, minus one", kBootstrap, "annualised return"},
+            {"annualized_volatility", "standard deviation of the arithmetic returns times the square root of the number of periods per year", kBootstrap, "annualised volatility"},
+            {"sharpe_ratio_bootstrap", "mean over standard deviation of the arithmetic excess returns, times the square root of the number of periods per year", kBootstrap, "annualised Sharpe ratio"},
+            {"sortino_ratio", "mean excess return over the downside deviation, times the square root of the number of periods per year", kBootstrap, "annualised Sortino ratio"},
+            {"max_drawdown", "deepest fall of the compounded value from a previous high, zero or negative; it deepens with the length of the history", kDrawdownBootstrap, "return"},
+            {"calmar_ratio", "annualized return over the absolute maximum drawdown", kDrawdownBootstrap, "ratio"},
+            {"skewness", "third central moment over the 1.5 power of the variance; 0 for a Gaussian", kBootstrap, "dimensionless"},
+            {"kurtosis", "fourth central moment over the squared variance; 3 for a Gaussian", kBootstrap, "dimensionless"},
+            {"value_at_risk", "historical, per period, as a positive loss: minus the tail quantile of the returns", kBootstrap, "return per period"},
+            {"expected_shortfall", "historical, per period, as a positive loss: minus the mean of the returns beyond the tail quantile", kBootstrap, "return per period"},
+            {"tracking_error", "standard deviation of the return minus the benchmark return, times the square root of the number of periods per year", kBootstrap, "annualised volatility"},
+            {"information_ratio_bootstrap", "mean over standard deviation of the return minus the benchmark return, times the square root of the number of periods per year", kBootstrap, "annualised information ratio"},
         }};
         constexpr Index kWithoutBenchmark = 10;
 
@@ -159,6 +160,7 @@ namespace quantBacktest
             {
                 Estimate estimate = sharpe_estimate(activeReturns, config.periods_per_year, config.confidence);
                 estimate.convention = kMetrics[11].convention;
+                estimate.unit = kMetrics[11].unit;
                 report.metrics.push_back({"information_ratio", estimate});
             }
         }
@@ -213,6 +215,7 @@ namespace quantBacktest
             estimate.confidence = config.confidence;
             estimate.method = kMetrics[m].method;
             estimate.convention = kMetrics[m].convention;
+            estimate.unit = kMetrics[m].unit;
             report.metrics.push_back({kMetrics[m].name, std::move(estimate)});
         }
         return report;

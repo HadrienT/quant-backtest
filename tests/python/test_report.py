@@ -123,7 +123,7 @@ def test_every_section_is_there_and_every_figure_carries_its_convention(full):
     for name in out["sections"][:-1]:
         section = out[name]
         for figure, e in section["figures"].items():
-            assert e["method"] and e["convention"], (name, figure)
+            assert e["method"] and e["convention"] and e["unit"], (name, figure)
             assert e["confidence"] == 0.95
         for chart, s in section["charts"].items():
             assert len(s["x"]) == len(s["y"]), (name, chart)
@@ -321,6 +321,27 @@ def compare(expected, actual, path=""):
         ), f"{path}: {expected} != {actual}"
     else:
         assert expected == actual, path
+
+
+def test_factors_that_end_before_the_run_are_regressed_on_the_common_window(full):
+    """Issue #63: published factors end before the run; NaN rows are left out
+    of the regressions, never filled, and the window is stated."""
+    dates, close, cash, benchmark, run, _ = full
+    factors = np.column_stack([benchmark - cash, np.roll(benchmark, 1) - cash])
+    factors[-150:] = np.nan
+    out = report(
+        run,
+        cash,
+        benchmark,
+        bootstrap_replications=0,
+        factors=factors,
+        factor_names=["market", "lagged"],
+        market_factor="market",
+    )
+    alpha = out["attribution"]["figures"]["alpha"]
+    assert "periods where every factor is given" in alpha["convention"]
+    assert alpha["unit"] == "annualised return"
+    assert "beta market" in out["attribution"]["figures"]
 
 
 def test_golden_report(full):

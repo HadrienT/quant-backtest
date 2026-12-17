@@ -39,22 +39,24 @@ namespace quantBacktest
             return out.str();
         }
 
-        Estimate exact(Real value, Real confidence, std::string convention)
+        // Every figure of the report carries its unit (issue #63), as its
+        // charts and tables do.
+        Estimate exact(Real value, Real confidence, std::string convention, std::string unit)
         {
-            return {value, 0.0, value, value, confidence, kRealized, std::move(convention)};
+            return {value, 0.0, value, value, confidence, kRealized, std::move(convention), std::move(unit)};
         }
 
-        Estimate normal(Real value, Real se, Real confidence, std::string method, std::string convention)
+        Estimate normal(Real value, Real se, Real confidence, std::string method, std::string convention, std::string unit)
         {
             const Real z = normal_quantile(0.5 + 0.5 * confidence);
-            return {value, se, value - z * se, value + z * se, confidence, std::move(method), std::move(convention)};
+            return {value, se, value - z * se, value + z * se, confidence, std::move(method), std::move(convention), std::move(unit)};
         }
 
         // A probability or a test statistic: the figure is itself the
         // statement of uncertainty.
-        Estimate statistic(Real value, Real confidence, std::string method, std::string convention)
+        Estimate statistic(Real value, Real confidence, std::string method, std::string convention, std::string unit)
         {
-            return {value, 0.0, value, value, confidence, std::move(method), std::move(convention)};
+            return {value, 0.0, value, value, confidence, std::move(method), std::move(convention), std::move(unit)};
         }
 
         void omit(ReportSection &section, std::string name, std::string reason)
@@ -204,7 +206,7 @@ namespace quantBacktest
 
         // A figure whose only interval is the bootstrap one.
         void bootstrapped(ReportSection &s, const Context &c, const Resampled &boot, Index column, const char *name, Real value,
-                          std::string convention)
+                          std::string convention, std::string unit)
         {
             if (std::isnan(value))
             {
@@ -222,7 +224,7 @@ namespace quantBacktest
                 omit(s, name, "not defined on some bootstrap resamples: no interval");
                 return;
             }
-            s.figures.push_back({name, {value, interval.standard_error, interval.lower, interval.upper, c.confidence, kBootstrap, std::move(convention)}});
+            s.figures.push_back({name, {value, interval.standard_error, interval.lower, interval.upper, c.confidence, kBootstrap, std::move(convention), std::move(unit)}});
         }
 
         // Shares of `values` in `bins` bins of equal width between their
@@ -264,13 +266,13 @@ namespace quantBacktest
             s.figures = report.metrics;
             s.omitted = report.omitted;
             s.figures.push_back({"t_statistic", statistic(report.t_statistic, c.confidence, "mean excess return over its standard error (Lo 2002, Mertens 2002)",
-                                                          "per-period Sharpe ratio over its standard error")});
+                                                          "per-period Sharpe ratio over its standard error", "t-statistic")});
             s.figures.push_back({"probabilistic_sharpe_ratio",
                                  statistic(report.probabilistic_sharpe_ratio, c.confidence, "Bailey and Lopez de Prado (2012), threshold zero",
-                                           "probability that the true Sharpe ratio is positive")});
+                                           "probability that the true Sharpe ratio is positive", "probability")});
             s.figures.push_back({"minimum_track_record_years",
                                  statistic(report.minimum_track_record_years, c.confidence, "Bailey and Lopez de Prado (2012), threshold zero",
-                                           "years of history needed for the probabilistic Sharpe ratio to reach the confidence level")});
+                                           "years of history needed for the probabilistic Sharpe ratio to reach the confidence level", "years")});
             if (boot.replications == 0)
             {
                 omit(s, "sharpe_bootstrap_distribution", "no bootstrap replication was asked for");
@@ -334,8 +336,8 @@ namespace quantBacktest
                                           "drawdown at each close, V[t] / max(V[s], s <= t) - 1: its minimum is the maximum drawdown, its last point "
                                           "the current drawdown"));
             const Real deepest = *std::min_element(under.begin(), under.end());
-            s.figures.push_back({"max_drawdown", exact(deepest, c.confidence, "deepest drawdown of the run, zero or negative")});
-            s.figures.push_back({"current_drawdown", exact(under.back(), c.confidence, "drawdown at the last close, zero or negative")});
+            s.figures.push_back({"max_drawdown", exact(deepest, c.confidence, "deepest drawdown of the run, zero or negative", "return")});
+            s.figures.push_back({"current_drawdown", exact(under.back(), c.confidence, "drawdown at the last close, zero or negative", "return")});
 
             const std::vector<DrawdownEpisode> episodes = drawdown_episodes(c.in.value);
             Table table{"deepest", "the five deepest drawdowns: the high before the fall, the low, the first close back at the high (empty if not yet), "
@@ -384,12 +386,14 @@ namespace quantBacktest
             s.figures.push_back({"expected_max_drawdown",
                                  normal(std::expm1(-expected.mean), std::exp(-expected.mean) * expected.standard_error, c.confidence, method.str(),
                                         "maximum drawdown expected of a Brownian motion with the run's drift and volatility, as a simple return: "
-                                        "exp(-E[D]) - 1 with D the maximum drawdown of the log value")});
+                                        "exp(-E[D]) - 1 with D the maximum drawdown of the log value",
+                                        "return")});
             const Real p = expected.exceedance;
             s.figures.push_back({"max_drawdown_exceedance",
                                  normal(p, std::sqrt(p * (1.0 - p) / static_cast<Real>(paths)), c.confidence, method.str(),
                                         "share of the simulated paths with a maximum drawdown at least as deep as the run's: a small share says the "
-                                        "drawdown is deeper than its drift and volatility explain")});
+                                        "drawdown is deeper than its drift and volatility explain",
+                                        "fraction of the paths")});
             return s;
         }
 
@@ -525,8 +529,8 @@ namespace quantBacktest
         ReportSection distribution(const Context &c, const Resampled &boot)
         {
             ReportSection s{"distribution", {}, {}, {}, {}};
-            bootstrapped(s, c, boot, 1, "hit_rate", win_rate(c.returns), "share of the periods with a positive return");
-            bootstrapped(s, c, boot, 2, "gain_loss_ratio", gain_loss_ratio(c.returns), "mean gain over mean absolute loss, per period");
+            bootstrapped(s, c, boot, 1, "hit_rate", win_rate(c.returns), "share of the periods with a positive return", "fraction of the periods");
+            bootstrapped(s, c, boot, 2, "gain_loss_ratio", gain_loss_ratio(c.returns), "mean gain over mean absolute loss, per period", "ratio");
 
             std::vector<Real> sorted = c.returns;
             std::sort(sorted.begin(), sorted.end());
@@ -614,11 +618,12 @@ namespace quantBacktest
             s.figures.push_back({"first_autocorrelation",
                                  normal(rho[0], 1.0 / std::sqrt(static_cast<Real>(n)), c.confidence,
                                         "standard error 1 / sqrt(T) of an uncorrelated series (Bartlett 1946)",
-                                        "autocorrelation of the returns at lag 1: positive in smoothed or illiquid returns (Getmansky, Lo and Makarov 2004)")});
+                                        "autocorrelation of the returns at lag 1: positive in smoothed or illiquid returns (Getmansky, Lo and Makarov 2004)",
+                                        "autocorrelation")});
             const Real p = ljung_box_p_value(rho, n);
             s.figures.push_back({"ljung_box_p_value", statistic(p, c.confidence,
                                                                 "Ljung and Box (1978), chi-square with " + std::to_string(lags) + " degrees of freedom",
-                                                                "probability of autocorrelations at least this large in an uncorrelated series")});
+                                                                "probability of autocorrelations at least this large in an uncorrelated series", "probability")});
             if (!(p < 1.0 - c.confidence))
             {
                 omit(s, "smoothed_sharpe_ratio",
@@ -632,9 +637,10 @@ namespace quantBacktest
                                  {eta * sr, eta * se, eta * (sr - c.z * se), eta * (sr + c.z * se), c.confidence,
                                   "the interval of the per-period Sharpe ratio (Lo 2002, Mertens 2002) times eta, eta taken as known",
                                   "annualised Sharpe ratio eta(q) SR with q the periods per year and the " + std::to_string(lags) +
-                                      " autocorrelations of the returns, zero beyond (Lo 2002; Getmansky, Lo and Makarov 2004, eq. 80)"}});
+                                      " autocorrelations of the returns, zero beyond (Lo 2002; Getmansky, Lo and Makarov 2004, eq. 80)",
+                                  "annualised Sharpe ratio"}});
             s.figures.push_back({"time_aggregation_factor",
-                                 exact(eta, c.confidence, "eta(q) of Getmansky, Lo and Makarov (2004, eq. 80); sqrt(q) without autocorrelation")});
+                                 exact(eta, c.confidence, "eta(q) of Getmansky, Lo and Makarov (2004, eq. 80); sqrt(q) without autocorrelation", "dimensionless")});
             return s;
         }
 
@@ -645,14 +651,14 @@ namespace quantBacktest
             ReportSection s{"manipulation_proof", {}, {}, {}, {}};
             const std::string convention = "annualised certainty-equivalent excess return, in log terms, at relative risk aversion " +
                                            number(c.config.mppm_risk_aversion) + " (Goetzmann, Ingersoll, Spiegel and Welch 2007, eq. 18)";
-            bootstrapped(s, c, boot, 3, "mppm", mppm(c.returns, c.cash, c.config.mppm_risk_aversion, c.ppy), convention);
+            bootstrapped(s, c, boot, 3, "mppm", mppm(c.returns, c.cash, c.config.mppm_risk_aversion, c.ppy), convention, "annualised log return");
             if (c.benchmark.empty())
             {
                 omit(s, "mppm_benchmark", "no benchmark was given");
             }
             else
             {
-                bootstrapped(s, c, boot, 4, "mppm_benchmark", mppm(c.benchmark, c.cash, c.config.mppm_risk_aversion, c.ppy), convention + ", of the benchmark");
+                bootstrapped(s, c, boot, 4, "mppm_benchmark", mppm(c.benchmark, c.cash, c.config.mppm_risk_aversion, c.ppy), convention + ", of the benchmark", "annualised log return");
             }
             return s;
         }
@@ -685,16 +691,17 @@ namespace quantBacktest
             }
             const auto average = [](const std::vector<Real> &x)
             { return std::accumulate(x.begin(), x.end(), 0.0) / static_cast<Real>(x.size()); };
-            s.figures.push_back({"average_gross_exposure", exact(average(gross), c.confidence, "mean over the closes of sum |exposure| / value: the leverage")});
+            s.figures.push_back({"average_gross_exposure", exact(average(gross), c.confidence, "mean over the closes of sum |exposure| / value: the leverage", "fraction of the value")});
             s.figures.push_back({"maximum_gross_exposure", exact(*std::max_element(gross.begin(), gross.end()), c.confidence,
-                                                                 "largest sum |exposure| / value over the closes")});
-            s.figures.push_back({"average_net_exposure", exact(average(net), c.confidence, "mean over the closes of sum exposure / value")});
-            s.figures.push_back({"average_positions", exact(average(positions), c.confidence, "mean number of assets held at the close")});
+                                                                 "largest sum |exposure| / value over the closes", "fraction of the value")});
+            s.figures.push_back({"average_net_exposure", exact(average(net), c.confidence, "mean over the closes of sum exposure / value", "fraction of the value")});
+            s.figures.push_back({"average_positions", exact(average(positions), c.confidence, "mean number of assets held at the close", "count")});
             if (!c.in.turnover.empty())
             {
                 std::vector<Real> turnover(c.in.turnover.begin(), c.in.turnover.end());
                 s.figures.push_back({"annualized_turnover", exact(average(turnover) * c.ppy, c.confidence,
-                                                                  "mean daily one-way turnover (half the amount traded over the value) times periods per year")});
+                                                                  "mean daily one-way turnover (half the amount traded over the value) times periods per year",
+                                                                  "fraction of the value per year")});
             }
             else
             {
@@ -776,34 +783,77 @@ namespace quantBacktest
                 beta.convention = "loading on " + names[j] + " in the " + what;
                 s.figures.push_back({prefix + "beta " + names[j], beta});
             }
-            s.figures.push_back({prefix + "r_squared", exact(fit.r_squared, c.confidence, "share of the variance of the excess return the " + what + " explains")});
+            s.figures.push_back({prefix + "r_squared", exact(fit.r_squared, c.confidence, "share of the variance of the excess return the " + what + " explains", "fraction of the variance")});
         }
 
         ReportSection attribution(const Context &c)
         {
             ReportSection s{"attribution", {}, {}, {}, {}};
-            const Index n = c.returns.size();
             std::vector<std::vector<Real>> factors;
             std::vector<std::string> names;
+            // The regressions run on the periods where every factor is given:
+            // published factors often end before the run (issue #63). A NaN
+            // row is left out, never filled; the window is stated.
+            std::vector<Real> excess = c.excess;
+            std::vector<Date> dates = c.periodDates;
+            std::string window;
             if (!c.in.factors.empty())
             {
-                for (Index j = 0; j < c.in.factors.cols(); ++j)
+                const Index cols = c.in.factors.cols();
+                std::vector<Index> kept;
+                for (Index k = 0; k < c.returns.size(); ++k)
                 {
-                    std::vector<Real> column(n);
-                    for (Index k = 0; k < n; ++k)
+                    bool given = true;
+                    for (Index j = 0; j < cols; ++j)
                     {
-                        column[k] = c.in.factors(k + 1, j);
+                        given = given && !std::isnan(c.in.factors(k + 1, j));
+                    }
+                    if (given)
+                    {
+                        kept.push_back(k);
+                    }
+                }
+                if (kept.size() < cols + 3)
+                {
+                    const std::string reason = "the factors are given on " + std::to_string(kept.size()) + " of the " + std::to_string(c.returns.size()) +
+                                               " periods of the run, too few for a regression on " + std::to_string(cols) + " factors";
+                    for (const char *name : {"alpha", "timing", "rolling_loadings"})
+                    {
+                        omit(s, name, reason);
+                    }
+                    return s;
+                }
+                excess.clear();
+                dates.clear();
+                for (const Index k : kept)
+                {
+                    excess.push_back(c.excess[k]);
+                    dates.push_back(c.periodDates[k]);
+                }
+                for (Index j = 0; j < cols; ++j)
+                {
+                    std::vector<Real> column;
+                    column.reserve(kept.size());
+                    for (const Index k : kept)
+                    {
+                        column.push_back(c.in.factors(k + 1, j));
                     }
                     factors.push_back(std::move(column));
                     names.push_back(j < c.in.factor_names.size() ? c.in.factor_names[j] : "factor " + std::to_string(j));
                 }
-                regression(s, c, c.excess, factors, names, "", "factor regression (Fama and French 1993, 2015; Carhart 1997)");
+                if (kept.size() < c.returns.size())
+                {
+                    window = ", on the " + std::to_string(kept.size()) + " of the " + std::to_string(c.returns.size()) +
+                             " periods where every factor is given, from the period ending " + format_date(dates.front()) + " to that ending " +
+                             format_date(dates.back());
+                }
+                regression(s, c, excess, factors, names, "", "factor regression (Fama and French 1993, 2015; Carhart 1997)" + window);
             }
             else if (!c.benchmarkExcess.empty())
             {
                 factors.push_back(c.benchmarkExcess);
                 names.push_back("benchmark");
-                regression(s, c, c.excess, factors, names, "", "regression on the benchmark excess return (CAPM)");
+                regression(s, c, excess, factors, names, "", "regression on the benchmark excess return (CAPM)");
             }
             else
             {
@@ -833,6 +883,7 @@ namespace quantBacktest
             }
             else
             {
+                const Index n = excess.size();
                 std::vector<Real> square(n), put(n);
                 for (Index k = 0; k < n; ++k)
                 {
@@ -840,10 +891,11 @@ namespace quantBacktest
                     put[k] = std::max(-(*market)[k], 0.0);
                 }
                 const std::string m = c.in.factors.empty() ? "benchmark" : names[c.in.market_factor];
-                regression(s, c, c.excess, {*market, square}, {m, m + " squared"}, "treynor_mazuy ", "Treynor-Mazuy (1966) timing regression");
-                regression(s, c, c.excess, {*market, put}, {m, "max(-" + m + ", 0)"}, "henriksson_merton ", "Henriksson-Merton (1981) timing regression");
+                regression(s, c, excess, {*market, square}, {m, m + " squared"}, "treynor_mazuy ", "Treynor-Mazuy (1966) timing regression" + window);
+                regression(s, c, excess, {*market, put}, {m, "max(-" + m + ", 0)"}, "henriksson_merton ", "Henriksson-Merton (1981) timing regression" + window);
             }
 
+            const Index n = excess.size();
             const Index w = c.config.rolling_window;
             if (n < w || w <= factors.size() + 1)
             {
@@ -858,9 +910,9 @@ namespace quantBacktest
                     x[k * factors.size() + j] = factors[j][k];
                 }
             }
-            const std::vector<Real> betas = rolling_betas(c.excess, MatrixView(x.data(), n, factors.size()), w);
+            const std::vector<Real> betas = rolling_betas(excess, MatrixView(x.data(), n, factors.size()), w);
             const Index points = n - w + 1;
-            const std::span<const Date> dates(c.periodDates.data() + (w - 1), points);
+            const std::span<const Date> ends(dates.data() + (w - 1), points);
             for (Index j = 0; j < factors.size(); ++j)
             {
                 std::vector<Real> y(points);
@@ -868,8 +920,9 @@ namespace quantBacktest
                 {
                     y[k] = betas[(k + w - 1) * factors.size() + j];
                 }
-                s.charts.push_back(c.overTime("rolling_beta " + names[j], dates, y, "loading",
-                                              "loading on " + names[j] + " over the last " + std::to_string(w) + " periods, ordinary least squares"));
+                s.charts.push_back(c.overTime("rolling_beta " + names[j], ends, y, "loading",
+                                              "loading on " + names[j] + " over the last " + std::to_string(w) + " periods, ordinary least squares" +
+                                                  (window.empty() ? "" : " (periods without every factor left out)")));
             }
             return s;
         }
@@ -883,8 +936,9 @@ namespace quantBacktest
             {
                 const CostSummary &summary = *c.in.cost_summary;
                 s.figures.push_back({"annualized_turnover", exact(summary.annualized_turnover, c.confidence,
-                                                                  "mean daily one-way turnover times periods per year (companion, section 5.2)")});
-                s.figures.push_back({"annual_cost_bps", exact(summary.annual_cost_bps, c.confidence, "costs paid over the value, per year, in basis points")});
+                                                                  "mean daily one-way turnover times periods per year (companion, section 5.2)",
+                                                                  "fraction of the value per year")});
+                s.figures.push_back({"annual_cost_bps", exact(summary.annual_cost_bps, c.confidence, "costs paid over the value, per year, in basis points", "basis points per year")});
                 if (summary.break_even_cost)
                 {
                     s.figures.push_back({"break_even_cost", *summary.break_even_cost});
@@ -902,7 +956,7 @@ namespace quantBacktest
             {
                 const std::vector<Real> grossReturns = simple_returns(c.in.gross_value);
                 s.figures.push_back({"cost_drag", exact(cagr(grossReturns, c.ppy) - cagr(c.returns, c.ppy), c.confidence,
-                                                        "annualised return of the run without costs minus that of the run with them")});
+                                                        "annualised return of the run without costs minus that of the run with them", "annualised return")});
                 s.charts.push_back(c.overTime("gross", c.in.dates, logWealth(c.in.gross_value), "log of the value over the first value", "log wealth without costs"));
                 s.charts.push_back(c.overTime("net", c.in.dates, logWealth(c.in.value), "log of the value over the first value", "log wealth with costs"));
             }
@@ -958,8 +1012,8 @@ namespace quantBacktest
                 }
                 const std::span<const Real> values = c.in.value.subspan(first, last - first + 1);
                 const std::string where = " from the close of " + format_date(c.in.dates[first]) + " to that of " + format_date(c.in.dates[last]);
-                s.figures.push_back({window.name + " return", exact(values.back() / values.front() - 1.0, c.confidence, "return of the run" + where)});
-                s.figures.push_back({window.name + " max_drawdown", exact(max_drawdown(values), c.confidence, "deepest drawdown of the run" + where)});
+                s.figures.push_back({window.name + " return", exact(values.back() / values.front() - 1.0, c.confidence, "return of the run" + where, "return")});
+                s.figures.push_back({window.name + " max_drawdown", exact(max_drawdown(values), c.confidence, "deepest drawdown of the run" + where, "return")});
                 std::vector<Real> path(values.size());
                 for (Index t = 0; t < values.size(); ++t)
                 {
@@ -977,7 +1031,7 @@ namespace quantBacktest
                 {
                     growth *= 1.0 + c.benchmark[k];
                 }
-                s.figures.push_back({window.name + " benchmark_return", exact(growth - 1.0, c.confidence, "return of the benchmark" + where)});
+                s.figures.push_back({window.name + " benchmark_return", exact(growth - 1.0, c.confidence, "return of the benchmark" + where, "return")});
                 const Index n = last - first;
                 if (n < 3)
                 {
@@ -1012,7 +1066,7 @@ namespace quantBacktest
                 }
                 s.figures.push_back({window.name + " beta", normal(b, std::sqrt(rss / static_cast<Real>(n - 2) / sxx), c.confidence,
                                                                    "ordinary least squares standard error, homoskedastic, normal interval",
-                                                                   "slope of the excess return on the benchmark excess return" + where)});
+                                                                   "slope of the excess return on the benchmark excess return" + where, "loading")});
             }
             return s;
         }
@@ -1085,13 +1139,14 @@ namespace quantBacktest
                                  statistic(significant(table.columns[4].values), c.confidence,
                                            "Benjamini and Hochberg (1995): valid for independent or positively dependent trials",
                                            "number of trials whose Sharpe ratio is significant " + against + " with the false discovery rate held at " +
-                                               number(level))});
+                                               number(level),
+                                           "count")});
             s.figures.push_back({"benjamini_yekutieli_discoveries",
                                  statistic(significant(table.columns[5].values), c.confidence, "Benjamini and Yekutieli (2001), theorem 1.3: valid under any dependence",
-                                           "number of trials significant with the false discovery rate held at " + number(level) + ", whatever their dependence")});
+                                           "number of trials significant with the false discovery rate held at " + number(level) + ", whatever their dependence", "count")});
             s.figures.push_back({"holm_discoveries",
                                  statistic(significant(table.columns[3].values), c.confidence, "Holm (1979): familywise error rate",
-                                           "number of trials significant with the familywise error rate held at " + number(level))});
+                                           "number of trials significant with the familywise error rate held at " + number(level), "count")});
 
             // The run's haircut Sharpe ratio, from the real p-values of the
             // other trials (Harvey and Liu 2015).
@@ -1120,7 +1175,8 @@ namespace quantBacktest
                 {
                     s.figures.push_back({name, statistic(adjustment->sharpe, c.confidence, how + ", adjusted p-value " + number(adjustment->p_value),
                                                          "annualised Sharpe ratio of the run once its p-value is adjusted for the number of tests; haircut " +
-                                                             number(adjustment->haircut))});
+                                                             number(adjustment->haircut),
+                                                         "annualised Sharpe ratio")});
                 }
             }
             catch (const Error &e)
@@ -1138,7 +1194,8 @@ namespace quantBacktest
                                                    "Bailey, Borwein, Lopez de Prado and Zhu (2014), theorem 2, for " + std::to_string(cols) + " trials",
                                                    "years of data under which the best of that many trials of no skill reaches the run's annualised Sharpe "
                                                    "ratio on average; the run has " +
-                                                       number(static_cast<Real>(c.excess.size()) / c.ppy) + " years")});
+                                                       number(static_cast<Real>(c.excess.size()) / c.ppy) + " years",
+                                                   "years")});
                 }
                 else
                 {
@@ -1157,7 +1214,7 @@ namespace quantBacktest
                 const std::string how = "optimal number of clusters of Lopez de Prado and Lewis (2019), " + std::to_string(cols) + " trials, quality " +
                                         number(e.quality);
                 s.figures.push_back({"effective_trials",
-                                     statistic(static_cast<Real>(e.clusters), c.confidence, how, "number of clusters of correlated trials: the trials that count as independent")});
+                                     statistic(static_cast<Real>(e.clusters), c.confidence, how, "number of clusters of correlated trials: the trials that count as independent", "count")});
                 std::vector<Real> labels(e.labels.begin(), e.labels.end());
                 table.columns.push_back({"cluster", "cluster of correlated trials", labels});
                 if (e.clusters >= 2 && std::isfinite(e.sharpe_deviation))
@@ -1167,7 +1224,8 @@ namespace quantBacktest
                         {"effective_deflated_sharpe_ratio",
                          statistic(deflated_sharpe_ratio(sr, skewness(c.excess), kurtosis(c.excess), c.excess.size(), e.clusters, e.sharpe_deviation),
                                    c.confidence, how + ", dispersion of the Sharpe ratios of the clusters (inverse-variance weights within each)",
-                                   "probability that the run's true Sharpe ratio is positive, with the effective number of trials in place of their count")});
+                                   "probability that the run's true Sharpe ratio is positive, with the effective number of trials in place of their count",
+                                   "probability")});
                 }
                 else
                 {
@@ -1196,19 +1254,20 @@ namespace quantBacktest
                 const DataSnooping d = data_snooping(trials, {}, level, bootstrap, c.control);
                 s.figures.push_back({"reality_check_p_value",
                                      statistic(d.reality_check.p_value, c.confidence, "White (2000), " + setup.str(),
-                                               "probability that the best of the trials looks this good " + against + " when none has a positive mean")});
+                                               "probability that the best of the trials looks this good " + against + " when none has a positive mean", "probability")});
                 const SuperiorPredictiveAbility &spa = d.superior_predictive_ability;
                 s.figures.push_back({"spa_p_value",
                                      statistic(spa.p_consistent, c.confidence,
                                                "Hansen (2005), consistent p-value, " + setup.str() + "; liberal " + number(spa.p_lower) + ", upper " +
                                                    number(spa.p_upper),
-                                               "the reality check studentized, less sensitive to poor trials")});
+                                               "the reality check studentized, less sensitive to poor trials", "probability")});
                 s.figures.push_back({"stepm_discoveries",
                                      statistic(static_cast<Real>(d.stepm.rejected.size()), c.confidence,
                                                "Romano and Wolf (2005), studentized StepM, " + setup.str() + ", in " + std::to_string(d.stepm.critical_values.size()) +
                                                    " steps",
                                                "number of trials whose mean return " + against + " is positive, with the familywise error rate held at " +
-                                                   number(level))});
+                                                   number(level),
+                                               "count")});
                 std::vector<Real> rejected(cols, 0.0);
                 for (const Index k : d.stepm.rejected)
                 {
@@ -1231,7 +1290,7 @@ namespace quantBacktest
                 s.figures.push_back({"model_confidence_set_size",
                                      statistic(static_cast<Real>(mcs.included.size()), c.confidence,
                                                "Hansen, Lunde and Nason (2011), T_max statistic, loss = minus the return, " + setup.str(),
-                                               "number of trials in the set that contains the best one with probability " + number(c.confidence))});
+                                               "number of trials in the set that contains the best one with probability " + number(c.confidence), "count")});
                 table.columns.push_back({"mcs_p_value", "probability", mcs.p_values});
             }
             catch (const Error &e)
@@ -1247,13 +1306,17 @@ namespace quantBacktest
             const MatrixView trials = c.in.trials;
             if (trials.empty() || trials.cols() < 2)
             {
-                const std::string reason = trials.empty() ? "no table of trials was given: a deflated Sharpe ratio needs every trial of the research family"
-                                                          : "one trial only: there is nothing to correct for, and a deflated Sharpe ratio on one trial "
-                                                            "would not be a correction";
-                for (const char *name : {"deflated_sharpe_ratio", "walk_forward", "cpcv", "probability_of_backtest_overfitting"})
-                {
-                    omit(s, name, reason);
-                }
+                // Each omission states its own reason (issue #63).
+                const std::string why = trials.empty() ? "no table of trials was given: " : "one trial only: ";
+                omit(s, "deflated_sharpe_ratio",
+                     why + (trials.empty() ? "a deflated Sharpe ratio needs every trial of the research family"
+                                           : "there is nothing to correct for, and a deflated Sharpe ratio on one trial would not be a correction"));
+                omit(s, "walk_forward",
+                     why + "a walk-forward chooses a trial on each training window among several, and applies the choice to the next window");
+                omit(s, "cpcv", why + "combinatorial purged cross-validation measures the trial chosen in sample out of sample, which needs several to "
+                                      "choose from");
+                omit(s, "probability_of_backtest_overfitting",
+                     why + "the probability of backtest overfitting ranks out of sample the trial best in sample among several");
                 return s;
             }
             const Index rows = trials.rows();
@@ -1277,20 +1340,20 @@ namespace quantBacktest
             const Real deviation = standard_deviation(sharpes);
             const Real sr = sharpe_ratio(c.excess);
             const Real threshold = expected_maximum_sharpe(cols, deviation);
-            s.figures.push_back({"trials", exact(static_cast<Real>(cols), c.confidence, "number of trials of the research family (columns of the table)")});
+            s.figures.push_back({"trials", exact(static_cast<Real>(cols), c.confidence, "number of trials of the research family (columns of the table)", "count")});
             s.figures.push_back({"expected_maximum_sharpe",
                                  statistic(threshold * annual, c.confidence, "Bailey and Lopez de Prado (2014), from the " + family,
-                                           "annualised Sharpe ratio the best of that many trials of no skill reaches on average")});
+                                           "annualised Sharpe ratio the best of that many trials of no skill reaches on average", "annualised Sharpe ratio")});
             s.figures.push_back({"deflated_sharpe_ratio",
                                  statistic(deflated_sharpe_ratio(sr, skewness(c.excess), kurtosis(c.excess), c.excess.size(), cols, deviation), c.confidence,
                                            "Bailey and Lopez de Prado (2014): the probabilistic Sharpe ratio of the run at the expected maximum of the " + family,
-                                           "probability that the run's true Sharpe ratio is positive, given the trials made")});
+                                           "probability that the run's true Sharpe ratio is positive, given the trials made", "probability")});
             try
             {
                 const DeflatedSharpe best = deflated_sharpe_of_best(trials);
                 s.figures.push_back({"best_trial_deflated_sharpe_ratio",
                                      statistic(best.deflated_sharpe_ratio, c.confidence, "Bailey and Lopez de Prado (2014), on the best column of the " + family,
-                                               "probability that the true Sharpe ratio of the best trial is positive")});
+                                               "probability that the true Sharpe ratio of the best trial is positive", "probability")});
             }
             catch (const Error &e)
             {
@@ -1343,7 +1406,7 @@ namespace quantBacktest
                                       quantileSorted(sorted, 0.5 + 0.5 * c.confidence), c.confidence,
                                       "spread of the out-of-sample paths of combinatorial purged cross-validation (Lopez de Prado 2018), " + setup +
                                           ": the paths share their data, so the bounds are quantiles, not a confidence interval",
-                                      "median annualised Sharpe ratio of the rebuilt out-of-sample paths"}});
+                                      "median annualised Sharpe ratio of the rebuilt out-of-sample paths", "annualised Sharpe ratio"}});
                 Series scatter;
                 scatter.name = "in_sample_vs_out_of_sample";
                 scatter.x_unit = "annualised Sharpe ratio in sample";
@@ -1364,7 +1427,7 @@ namespace quantBacktest
                                      statistic(pbo.probability, c.confidence,
                                                "Bailey, Borwein, Lopez de Prado and Zhu (2017), " + std::to_string(pbo.splits) + " splits of " +
                                                    std::to_string(v.blocks) + " blocks: a frequency over splits that share their data",
-                                               "share of the splits where the trial best in sample ranks below the median out of sample")});
+                                               "share of the splits where the trial best in sample ranks below the median out of sample", "probability")});
                 s.charts.push_back(histogram("pbo_logits", pbo.logits, 20, "logit of the out-of-sample rank",
                                              "distribution over the splits of ln(w / (1 - w)), w the out-of-sample rank of the in-sample champion"));
             }

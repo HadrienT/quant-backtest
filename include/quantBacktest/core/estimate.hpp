@@ -23,6 +23,10 @@ namespace quantBacktest
         std::string method;
         /// Units, annualisation and definition of the value.
         std::string convention;
+        /// The unit of `value`, `lower` and `upper`, short, ready to label an
+        /// axis or a cell ("annualised Sharpe ratio", "return", "probability",
+        /// "count"...). Empty where the caller states it elsewhere.
+        std::string unit;
     };
 
     /// Standard normal distribution function, and its inverse for p in (0, 1).
