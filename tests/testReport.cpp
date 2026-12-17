@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
 #include <random>
 
 namespace quantBacktest
@@ -69,6 +70,7 @@ namespace quantBacktest
                 {
                     EXPECT_FALSE(f.estimate.method.empty()) << section.name << "." << f.name;
                     EXPECT_FALSE(f.estimate.convention.empty()) << section.name << "." << f.name;
+                    EXPECT_FALSE(f.estimate.unit.empty()) << section.name << "." << f.name;
                     // A percentile interval of the bootstrap may leave out a
                     // biased statistic such as the drawdown; the others hold it.
                     if (f.estimate.method.find("bootstrap") == std::string::npos)
@@ -316,6 +318,104 @@ namespace quantBacktest
         const StrategyReport report = strategy_report(in, config(0));
         EXPECT_EQ(report.section("validation")->figure("deflated_sharpe_ratio"), nullptr);
         EXPECT_FALSE(report.section("validation")->omitted.empty());
+    }
+
+    // Issue #63: each omission says why that figure is missing, not why
+    // another one is.
+    TEST(StrategyReport, EachOmissionStatesItsOwnReason)
+    {
+        const Path p = path(600, 0.0002, 0.01, 16);
+        std::vector<Real> returns = simple_returns(p.value);
+        ReportInputs in;
+        in.dates = p.dates;
+        in.value = p.value;
+        const StrategyReport without = strategy_report(in, config(0));
+        in.trials = MatrixView(returns.data(), returns.size(), 1);
+        const StrategyReport one = strategy_report(in, config(0));
+        const std::vector<std::pair<std::string, std::string>> subjects{{"deflated_sharpe_ratio", "deflated Sharpe ratio"},
+                                                                        {"walk_forward", "walk-forward"},
+                                                                        {"cpcv", "cross-validation"},
+                                                                        {"probability_of_backtest_overfitting", "probability of backtest overfitting"}};
+        for (const StrategyReport *report : {&without, &one})
+        {
+            const ReportSection *validation = report->section("validation");
+            for (const OmittedMetric &o : validation->omitted)
+            {
+                for (const auto &[name, subject] : subjects)
+                {
+                    const bool mentions = o.reason.find(subject) != std::string::npos;
+                    EXPECT_EQ(mentions, o.name == name) << o.name << ": " << o.reason;
+                }
+            }
+            EXPECT_EQ(validation->omitted.size(), subjects.size());
+        }
+        // Over every omission of the report: a reason is never empty.
+        for (const ReportSection &section : without.sections)
+        {
+            for (const OmittedMetric &o : section.omitted)
+            {
+                EXPECT_FALSE(o.reason.empty()) << section.name << "." << o.name;
+            }
+        }
+    }
+
+    // Issue #63: published factors end before the run. The regressions run on
+    // the periods where every factor is given, and say so; the result is
+    // that of the run cut to those periods.
+    TEST(StrategyReport, FactorsThatEndBeforeTheRunAreRegressedOnTheCommonWindow)
+    {
+        const Path p = path(700, 0.0002, 0.01, 17);
+        const Index days = p.dates.size();
+        const Index given = 560;
+        std::vector<Real> factors(days * 2, std::numeric_limits<Real>::quiet_NaN());
+        for (Index t = 1; t < given; ++t)
+        {
+            factors[t * 2] = p.benchmark[t] - p.cash[t];
+            factors[t * 2 + 1] = 0.01 * std::sin(static_cast<Real>(t));
+        }
+        ReportInputs in;
+        in.dates = p.dates;
+        in.value = p.value;
+        in.cash_rate = p.cash;
+        in.factors = MatrixView(factors.data(), days, 2);
+        in.factor_names = {"market", "other"};
+        in.market_factor = 0;
+        ReportConfig c = config(0);
+        c.rolling_window = 100;
+        c.newey_west_lags = 3;
+        const StrategyReport report = strategy_report(in, c);
+        const ReportSection *attribution = report.section("attribution");
+        const Estimate *alpha = attribution->figure("alpha");
+        ASSERT_NE(alpha, nullptr);
+        EXPECT_NE(alpha->convention.find("on the " + std::to_string(given - 1) + " of the " + std::to_string(days - 1) + " periods"), std::string::npos)
+            << alpha->convention;
+        EXPECT_NE(attribution->figure("treynor_mazuy beta market squared"), nullptr);
+        ASSERT_NE(attribution->chart("rolling_beta market"), nullptr);
+        EXPECT_LE(attribution->chart("rolling_beta market")->x.back(), static_cast<Real>(p.dates[given - 1]));
+
+        // The same regression on the run cut where the factors end.
+        ReportInputs cut = in;
+        cut.dates = std::span<const Date>(p.dates.data(), given);
+        cut.value = std::span<const Real>(p.value.data(), given);
+        cut.cash_rate = std::span<const Real>(p.cash.data(), given);
+        cut.factors = MatrixView(factors.data(), given, 2);
+        const StrategyReport reference = strategy_report(cut, c);
+        for (const char *name : {"alpha", "beta market", "beta other", "r_squared", "henriksson_merton alpha"})
+        {
+            const Estimate *a = attribution->figure(name);
+            const Estimate *b = reference.section("attribution")->figure(name);
+            ASSERT_NE(a, nullptr) << name;
+            ASSERT_NE(b, nullptr) << name;
+            EXPECT_EQ(a->value, b->value) << name;
+            EXPECT_EQ(a->standard_error, b->standard_error) << name;
+        }
+
+        // Too few periods with every factor: omitted with the count.
+        std::fill(factors.begin() + 2 * 4, factors.end(), std::numeric_limits<Real>::quiet_NaN());
+        const StrategyReport sparse = strategy_report(in, c);
+        EXPECT_EQ(sparse.section("attribution")->figure("alpha"), nullptr);
+        ASSERT_FALSE(sparse.section("attribution")->omitted.empty());
+        EXPECT_NE(sparse.section("attribution")->omitted.front().reason.find("3 of the"), std::string::npos);
     }
 
     TEST(StrategyReport, SmoothedReturnsGetTheAdjustedSharpeRatio)

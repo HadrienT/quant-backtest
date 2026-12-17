@@ -79,7 +79,7 @@ namespace quantBacktest
             return factorisation.solve(x.transpose() * y);
         }
 
-        Estimate estimate(Real value, Real error, Real confidence, const std::string &method, const std::string &convention)
+        Estimate estimate(Real value, Real error, Real confidence, const std::string &method, const std::string &convention, const char *unit)
         {
             const Real z = normal_quantile(0.5 + 0.5 * confidence);
             Estimate out;
@@ -90,6 +90,7 @@ namespace quantBacktest
             out.confidence = confidence;
             out.method = method;
             out.convention = convention;
+            out.unit = unit;
             return out;
         }
 
@@ -150,13 +151,13 @@ namespace quantBacktest
         out.newey_west_lags = config.newey_west_lags;
         const Real alphaError = std::sqrt(covariance(0, 0));
         out.alpha = estimate(coefficients(0) * config.periods_per_year, alphaError * config.periods_per_year, config.confidence, method,
-                             "intercept of the regression of the excess returns on the factors, times the number of periods per year");
+                             "intercept of the regression of the excess returns on the factors, times the number of periods per year", "annualised return");
         out.alpha_t_statistic = coefficients(0) / alphaError;
         for (Index k = 1; k < parameters; ++k)
         {
             const Eigen::Index j = static_cast<Eigen::Index>(k);
             const Real error = std::sqrt(covariance(j, j));
-            out.betas.push_back(estimate(coefficients(j), error, config.confidence, method, "slope of the excess returns on the factor, the other factors held fixed"));
+            out.betas.push_back(estimate(coefficients(j), error, config.confidence, method, "slope of the excess returns on the factor, the other factors held fixed", "loading"));
             out.beta_t_statistics.push_back(coefficients(j) / error);
         }
         const Real total = (y.array() - y.mean()).square().sum();

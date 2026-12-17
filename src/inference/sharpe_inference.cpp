@@ -64,6 +64,7 @@ namespace quantBacktest
         out.confidence = confidence;
         out.method = "Lo (2002) standard error with the Mertens (2002) correction for skewness and kurtosis, independent returns, normal interval";
         out.convention = "mean over standard deviation of the arithmetic excess returns, times the square root of the number of periods per year";
+        out.unit = "annualised Sharpe ratio";
         return out;
     }
 

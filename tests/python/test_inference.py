@@ -14,6 +14,7 @@ ESTIMATE_KEYS = {
     "confidence",
     "method",
     "convention",
+    "unit",
 }
 
 
