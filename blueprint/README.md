@@ -158,7 +158,7 @@ graph LR
 | B13 | Construction for signals | #35 | [`wp/B13-signal-construction.md`](wp/B13-signal-construction.md) | Quantile long-short, rank weights, signal-proportional weights, dollar and beta neutrality (general linear equalities, which supersedes the limit of ADR-010), a declared rule for days without a solution (#24) |
 | B14 | The strategy report | #36 | delivered ([`wp/B14-strategy-report.md`](wp/B14-strategy-report.md)) | One call that returns every metric with its interval and every chart as series: wealth, drawdowns, rolling statistics, monthly table, distribution, exposures, attribution, costs, crises, validation |
 | B15 | Multiple testing and forecast evaluation | #37 | delivered ([`wp/B15-multiple-testing.md`](wp/B15-multiple-testing.md)) | White's reality check, Hansen's SPA, Romano-Wolf, model confidence set, FDR, Harvey-Liu-Zhu haircut, effective number of trials; Diebold-Mariano, Clark-West, Giacomini-White |
-| B16 | Costs and capacity | #38 | this section | Capacity curve (net Sharpe against capital, square-root impact), break-even capital, trading rules that cut costs (buy/hold spread), borrow cost from data |
+| B16 | Costs and capacity | #38 | [`wp/B16-costs-capacity.md`](wp/B16-costs-capacity.md) | Capacity curve (net Sharpe against capital, square-root impact), break-even capital, trading rules that cut costs (buy/hold spread), borrow cost from data |
 | B17 | Data biases | #9 | this section | Delisting returns once the data exists, fundamentals read at their filing date, liquidity filters as script operators |
 | B18 | Listed option strategies on historical chains | #15 | [`wp/B18-option-strategies.md`](wp/B18-option-strategies.md) | Option book accounting, put-write and buy-write against the Cboe benchmarks, delta-hedged options, costs as a share of the quoted spread |
 
@@ -227,7 +227,7 @@ graph TD
 
 How to read it:
 
-- **B9 to B15 are delivered; B16 can go on.** Pairs and residual statistical arbitrage, taken out of
+- **B9 to B15 are delivered; B16 is specified ([`wp/B16-costs-capacity.md`](wp/B16-costs-capacity.md)).** Pairs and residual statistical arbitrage, taken out of
   B12, wait for an ADR on state in the language.
 - **B11 is the keystone** of the natural-language path. The assistant, the read-back, the
   promotion and the live decision all go through the script.
