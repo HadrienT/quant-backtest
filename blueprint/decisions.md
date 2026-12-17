@@ -298,7 +298,8 @@ trajectoire, donc le même résultat quel que soit le nombre de threads.
   une ligne de temps et un produit factice pour lire les spots, et la variance
   n'en sortirait pas.
 - *Écrire aussi les pricers ici* : c'est précisément ce que ce dépôt ne fait
-  pas. Le seul calcul de pricing ajouté est un garde-fou, celui qui suit.
+  pas. No pricing computation is added here; the only one there was, a
+  guard, has been removed (below).
 
 **Guard removed.** Until December 17, 2026, `hedging/` did not call
 `heston_cos_price` beyond eight standard deviations from the strike and took the
