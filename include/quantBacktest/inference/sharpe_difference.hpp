@@ -85,7 +85,7 @@ namespace quantBacktest
     /// The two series are excess returns over the same periods.
     /// `bootstrap.replications` at zero skips both bootstraps; the stationary
     /// one reads `bootstrap.mean_block_length`, the studentized one
-    /// `block_size`.
+    /// `block_size`, which at zero skips it.
     SharpeDifference sharpe_difference(std::span<const Real> first, std::span<const Real> second, Real periods_per_year, Real confidence,
                                        const BootstrapConfig &bootstrap, Index block_size, const RunControl &control = {});
 

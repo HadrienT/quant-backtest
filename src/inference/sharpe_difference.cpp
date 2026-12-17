@@ -5,6 +5,7 @@
 #include <Eigen/Dense>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <sstream>
@@ -18,20 +19,23 @@ namespace quantBacktest
 
         using Matrix4 = Eigen::Matrix4d;
         using Vector4 = Eigen::Vector4d;
-        using Rows = Eigen::Matrix<Real, Eigen::Dynamic, 4, Eigen::RowMajor>;
 
         constexpr Real kNaN = std::numeric_limits<Real>::quiet_NaN();
 
         // Ledoit and Wolf (2008), section 3.1: v = (mu1, mu2, gamma1, gamma2),
-        // the means and the uncentred second moments, over the indices given.
-        Vector4 moments(std::span<const Real> first, std::span<const Real> second, std::span<const Index> indices)
+        // the means and the uncentred second moments.
+        Vector4 moments(std::span<const Real> first, std::span<const Real> second)
         {
-            Vector4 v = Vector4::Zero();
-            for (const Index k : indices)
+            Real m1 = 0.0, m2 = 0.0, g1 = 0.0, g2 = 0.0;
+            for (Index t = 0; t < first.size(); ++t)
             {
-                v += Vector4(first[k], second[k], first[k] * first[k], second[k] * second[k]);
+                m1 += first[t];
+                m2 += second[t];
+                g1 += first[t] * first[t];
+                g2 += second[t] * second[t];
             }
-            return v / static_cast<Real>(indices.size());
+            const Real n = static_cast<Real>(first.size());
+            return {m1 / n, m2 / n, g1 / n, g2 / n};
         }
 
         // f(a, b, c, d) = a / sqrt(c - a^2) - b / sqrt(d - b^2); NaN without
@@ -52,19 +56,54 @@ namespace quantBacktest
             return {v(2) / first, -v(3) / second, -0.5 * v(0) / first, 0.5 * v(1) / second};
         }
 
+        // Rows of four, in plain loops: the estimate is computed on every
+        // call, and runs fast without optimisation too.
+        using Row = std::array<Real, 4>;
+        using Rows = std::vector<Row>;
+
         // y_t of the paper, one row per observation.
-        Rows centred(std::span<const Real> first, std::span<const Real> second, std::span<const Index> indices, const Vector4 &v)
+        Rows centred(std::span<const Real> first, std::span<const Real> second, const Vector4 &v)
         {
-            Rows y(static_cast<Eigen::Index>(indices.size()), 4);
-            for (Index k = 0; k < indices.size(); ++k)
+            Rows y(first.size());
+            for (Index t = 0; t < first.size(); ++t)
             {
-                const Index t = indices[k];
-                y.row(static_cast<Eigen::Index>(k)) << first[t] - v(0), second[t] - v(1), first[t] * first[t] - v(2), second[t] * second[t] - v(3);
+                y[t] = {first[t] - v(0), second[t] - v(1), first[t] * first[t] - v(2), second[t] * second[t] - v(3)};
             }
             return y;
         }
 
-        // Parzen kernel (Andrews 1991, eq. 2.4 of section 2).
+        // (1/n) sum_t x[t + lag] y[t]', the sum over the rows both cover.
+        // Raw pointers and local sums: the loop runs on every call.
+        Matrix4 crossProduct(const Rows &x, const Rows &y, Index lag, Real n)
+        {
+            Real sum[16] = {};
+            const Real *a = x.data()->data();
+            const Real *b = y.data()->data();
+            const Index rows = x.size() - lag;
+            for (Index t = 0; t < rows; ++t)
+            {
+                const Real *u = a + 4 * (t + lag);
+                const Real *v = b + 4 * t;
+                for (int i = 0; i < 4; ++i)
+                {
+                    sum[4 * i] += u[i] * v[0];
+                    sum[4 * i + 1] += u[i] * v[1];
+                    sum[4 * i + 2] += u[i] * v[2];
+                    sum[4 * i + 3] += u[i] * v[3];
+                }
+            }
+            Matrix4 out;
+            for (int i = 0; i < 4; ++i)
+            {
+                for (int k = 0; k < 4; ++k)
+                {
+                    out(i, k) = sum[4 * i + k] / n;
+                }
+            }
+            return out;
+        }
+
+        // Parzen kernel (Andrews 1991, section 2).
         Real parzen(Real x)
         {
             x = std::abs(x);
@@ -84,28 +123,47 @@ namespace quantBacktest
         //     S = 2.6614 (alpha(2) T)^(1/5)   (Parzen)
         Matrix4 kernelCovariance(const Rows &e)
         {
-            const Eigen::Index n = e.rows();
+            const Index n = e.size();
             Real numerator = 0.0;
             Real denominator = 0.0;
-            for (Eigen::Index a = 0; a < 4; ++a)
+            const Real *data = e.data()->data();
+            for (Index a = 0; a < 4; ++a)
             {
-                const Eigen::VectorXd x = e.col(a).array() - e.col(a).mean();
-                const Real lagged = x.head(n - 1).squaredNorm();
-                const Real rho = lagged > 0.0 ? x.tail(n - 1).dot(x.head(n - 1)) / lagged : 0.0;
-                const Real residual = (x.tail(n - 1) - rho * x.head(n - 1)).squaredNorm() / static_cast<Real>(n - 1);
+                Real mean = 0.0;
+                for (Index t = 0; t < n; ++t)
+                {
+                    mean += data[4 * t + a];
+                }
+                mean /= static_cast<Real>(n);
+                Real lagged = 0.0, cross = 0.0;
+                for (Index t = 1; t < n; ++t)
+                {
+                    const Real before = data[4 * (t - 1) + a] - mean;
+                    lagged += before * before;
+                    cross += (data[4 * t + a] - mean) * before;
+                }
+                const Real rho = lagged > 0.0 ? cross / lagged : 0.0;
+                Real residual = 0.0;
+                for (Index t = 1; t < n; ++t)
+                {
+                    const Real u = (data[4 * t + a] - mean) - rho * (data[4 * (t - 1) + a] - mean);
+                    residual += u * u;
+                }
+                residual /= static_cast<Real>(n - 1);
                 const Real sigma4 = residual * residual;
                 numerator += 4.0 * rho * rho * sigma4 / std::pow(1.0 - rho, 8);
                 denominator += sigma4 / std::pow(1.0 - rho, 4);
             }
             const Real alpha = denominator > 0.0 ? numerator / denominator : 0.0;
             const Real bandwidth = 2.6614 * std::pow(alpha * static_cast<Real>(n), 0.2);
-            Matrix4 psi = e.transpose() * e / static_cast<Real>(n);
-            for (Eigen::Index j = 1; j < n && static_cast<Real>(j) < bandwidth; ++j)
+            const Real count = static_cast<Real>(n);
+            Matrix4 psi = crossProduct(e, e, 0, count);
+            for (Index j = 1; j < n && static_cast<Real>(j) < bandwidth; ++j)
             {
-                const Matrix4 gamma = e.bottomRows(n - j).transpose() * e.topRows(n - j) / static_cast<Real>(n);
+                const Matrix4 gamma = crossProduct(e, e, j, count);
                 psi += parzen(static_cast<Real>(j) / bandwidth) * (gamma + gamma.transpose());
             }
-            return psi * static_cast<Real>(n) / static_cast<Real>(n - 4);
+            return psi * count / (count - 4.0);
         }
 
         // Prewhitened (Andrews and Monahan 1992): a VAR(1) y_t = A y_{t-1} + e_t
@@ -113,14 +171,37 @@ namespace quantBacktest
         // estimate on the residuals, recoloured by (I - A)^-1.
         Matrix4 prewhitenedCovariance(const Rows &y)
         {
-            const Eigen::Index n = y.rows();
-            const Rows lagged = y.topRows(n - 1);
-            const Rows current = y.bottomRows(n - 1);
-            Matrix4 a = (lagged.transpose() * lagged).ldlt().solve(lagged.transpose() * current).transpose();
+            const Index n = y.size();
+            const Rows lagged(y.begin(), y.end() - 1);
+            const Rows current(y.begin() + 1, y.end());
+            const Real count = static_cast<Real>(n - 1);
+            const Matrix4 xx = crossProduct(lagged, lagged, 0, count);
+            const Matrix4 xy = crossProduct(lagged, current, 0, count);
+            Matrix4 a = xx.ldlt().solve(xy).transpose();
             const Eigen::JacobiSVD<Matrix4> svd(a, Eigen::ComputeFullU | Eigen::ComputeFullV);
             const Vector4 capped = svd.singularValues().cwiseMin(0.97);
             a = svd.matrixU() * capped.asDiagonal() * svd.matrixV().transpose();
-            const Rows residuals = current - lagged * a.transpose();
+            Rows residuals(n - 1);
+            Real coefficients[16];
+            for (int i = 0; i < 4; ++i)
+            {
+                for (int k = 0; k < 4; ++k)
+                {
+                    coefficients[4 * i + k] = a(i, k);
+                }
+            }
+            const Real *before = lagged.data()->data();
+            const Real *now = current.data()->data();
+            Real *out = residuals.data()->data();
+            for (Index t = 0; t + 1 < n; ++t)
+            {
+                for (Index i = 0; i < 4; ++i)
+                {
+                    const Real *c = coefficients + 4 * i;
+                    const Real *x = before + 4 * t;
+                    out[4 * t + i] = now[4 * t + i] - (c[0] * x[0] + c[1] * x[1] + c[2] * x[2] + c[3] * x[3]);
+                }
+            }
             const Matrix4 recolour = (Matrix4::Identity() - a).inverse();
             return recolour * kernelCovariance(residuals) * recolour.transpose();
         }
@@ -192,15 +273,10 @@ namespace quantBacktest
         }
 
         // Ledoit and Wolf (2008), section 3.1: HAC inference.
-        std::vector<Index> all(T);
-        for (Index t = 0; t < T; ++t)
-        {
-            all[t] = t;
-        }
-        const Vector4 v = moments(first, second, all);
+        const Vector4 v = moments(first, second);
         const Real delta = sharpeGap(v);
         const Vector4 grad = gradient(v);
-        const Real hacError = std::sqrt(grad.dot(prewhitenedCovariance(centred(first, second, all, v)) * grad) / static_cast<Real>(T));
+        const Real hacError = std::sqrt(grad.dot(prewhitenedCovariance(centred(first, second, v)) * grad) / static_cast<Real>(T));
         const char *lwConvention = "annualised Sharpe ratio of the first series minus the one of the second, on the same periods, each mean over the "
                                    "square root of the uncentred second moment minus the squared mean (Ledoit and Wolf 2008, eq. 2)";
         out.hac.value = delta * annual;
@@ -219,59 +295,82 @@ namespace quantBacktest
             return out;
         }
 
-        // Section 3.2.2: the studentized circular block bootstrap.
-        if (block_size == 0 || block_size > T / 2)
+        // Section 3.2.2: the studentized circular block bootstrap; a block
+        // size of zero skips it.
+        if (block_size > T / 2)
         {
-            throw Error("the block size of the studentized bootstrap must be between 1 and half the number of returns");
+            throw Error("the block size of the studentized bootstrap must be at most half the number of returns");
         }
         out.block_size = block_size;
-        const Index blocks = T / block_size;
-        const BootstrapStatistic studentized = [&](std::span<const Index> indices, std::span<Real> result)
+        if (block_size > 0)
         {
-            const Vector4 w = moments(first, second, indices);
-            const Rows y = centred(first, second, indices, w);
-            Matrix4 psi = Matrix4::Zero();
-            for (Index j = 0; j < blocks; ++j)
+            const Index blocks = T / block_size;
+            // g' Psi* g = (1/l) sum_j (g' zeta_j)^2: one number per block, no
+            // matrix, which keeps the resamples cheap.
+            const BootstrapStatistic studentized = [&](std::span<const Index> indices, std::span<Real> result)
             {
-                const Vector4 zeta = y.middleRows(static_cast<Eigen::Index>(j * block_size), static_cast<Eigen::Index>(block_size)).colwise().sum().transpose() /
-                                     std::sqrt(static_cast<Real>(block_size));
-                psi += zeta * zeta.transpose();
+                Real m1 = 0.0, m2 = 0.0, g1 = 0.0, g2 = 0.0;
+                for (const Index t : indices)
+                {
+                    m1 += first[t];
+                    m2 += second[t];
+                    g1 += first[t] * first[t];
+                    g2 += second[t] * second[t];
+                }
+                const Real n = static_cast<Real>(indices.size());
+                const Vector4 w(m1 / n, m2 / n, g1 / n, g2 / n);
+                const Real resampled = sharpeGap(w);
+                if (std::isnan(resampled))
+                {
+                    result[0] = kNaN;
+                    return;
+                }
+                const Vector4 g = gradient(w);
+                Real sum = 0.0;
+                for (Index j = 0; j < blocks; ++j)
+                {
+                    Real projected = 0.0;
+                    for (Index k = j * block_size; k < (j + 1) * block_size; ++k)
+                    {
+                        const Index t = indices[k];
+                        projected += g(0) * (first[t] - w(0)) + g(1) * (second[t] - w(1)) + g(2) * (first[t] * first[t] - w(2)) +
+                                     g(3) * (second[t] * second[t] - w(3));
+                    }
+                    sum += projected * projected / static_cast<Real>(block_size);
+                }
+                const Real se = std::sqrt(sum / static_cast<Real>(blocks) / static_cast<Real>(T));
+                result[0] = se > 0.0 ? std::abs(resampled - delta) / se : kNaN;
+            };
+            std::vector<Real> d = circular_block_bootstrap(T, block_size, 1, studentized, bootstrap, control);
+            if (std::none_of(d.begin(), d.end(), [](Real x)
+                             { return std::isnan(x); }) &&
+                hacError > 0.0)
+            {
+                std::sort(d.begin(), d.end());
+                const Real position = confidence * static_cast<Real>(d.size() - 1);
+                const Index below = static_cast<Index>(std::floor(position));
+                const Index above = std::min(below + 1, d.size() - 1);
+                const Real quantile = d[below] + (position - static_cast<Real>(below)) * (d[above] - d[below]);
+                Estimate estimate;
+                estimate.value = delta * annual;
+                estimate.standard_error = hacError * annual;
+                estimate.lower = (delta - quantile * hacError) * annual;
+                estimate.upper = (delta + quantile * hacError) * annual;
+                estimate.confidence = confidence;
+                std::ostringstream method;
+                method << "Ledoit and Wolf (2008), section 3.2.2: symmetric studentized interval of the circular block bootstrap (Politis and Romano "
+                          "1992), "
+                       << bootstrap.replications << " resamples in blocks of " << block_size << ", critical value " << quantile
+                       << " in place of the normal one";
+                estimate.method = method.str();
+                estimate.convention = lwConvention;
+                estimate.unit = "annualised Sharpe ratio";
+                out.studentized = estimate;
+                const Real observed = std::abs(delta) / hacError;
+                const auto beyond = std::count_if(d.begin(), d.end(), [&](Real x)
+                                                  { return x >= observed; });
+                out.studentized_p_value = (static_cast<Real>(beyond) + 1.0) / (static_cast<Real>(d.size()) + 1.0);
             }
-            psi /= static_cast<Real>(blocks);
-            const Vector4 g = gradient(w);
-            const Real se = std::sqrt(g.dot(psi * g) / static_cast<Real>(T));
-            const Real resampled = sharpeGap(w);
-            result[0] = se > 0.0 ? std::abs(resampled - delta) / se : kNaN;
-        };
-        std::vector<Real> d = circular_block_bootstrap(T, block_size, 1, studentized, bootstrap, control);
-        if (std::none_of(d.begin(), d.end(), [](Real x)
-                         { return std::isnan(x); }) &&
-            hacError > 0.0)
-        {
-            std::sort(d.begin(), d.end());
-            const Real position = confidence * static_cast<Real>(d.size() - 1);
-            const Index below = static_cast<Index>(std::floor(position));
-            const Index above = std::min(below + 1, d.size() - 1);
-            const Real quantile = d[below] + (position - static_cast<Real>(below)) * (d[above] - d[below]);
-            Estimate estimate;
-            estimate.value = delta * annual;
-            estimate.standard_error = hacError * annual;
-            estimate.lower = (delta - quantile * hacError) * annual;
-            estimate.upper = (delta + quantile * hacError) * annual;
-            estimate.confidence = confidence;
-            std::ostringstream method;
-            method << "Ledoit and Wolf (2008), section 3.2.2: symmetric studentized interval of the circular block bootstrap (Politis and Romano "
-                      "1992), "
-                   << bootstrap.replications << " resamples in blocks of " << block_size << ", critical value " << quantile
-                   << " in place of the normal one";
-            estimate.method = method.str();
-            estimate.convention = lwConvention;
-            estimate.unit = "annualised Sharpe ratio";
-            out.studentized = estimate;
-            const Real observed = std::abs(delta) / hacError;
-            const auto beyond = std::count_if(d.begin(), d.end(), [&](Real x)
-                                              { return x >= observed; });
-            out.studentized_p_value = (static_cast<Real>(beyond) + 1.0) / (static_cast<Real>(d.size()) + 1.0);
         }
 
         const BootstrapStatistic statistic = [&](std::span<const Index> indices, std::span<Real> result)
