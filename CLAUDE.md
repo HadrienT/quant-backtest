@@ -89,7 +89,8 @@ their own (an ADR on state in the language); the replication against `UMD` belon
 `quant-modeling`.
 **B16 is under way** ([`blueprint/wp/B16-costs-capacity.md`](blueprint/wp/B16-costs-capacity.md)): the
 capacity curve, the break-even capital with its interval by test inversion and the cost sensitivity
-curve are delivered; the report wiring, `buy_hold_band` and borrow fees by asset remain.
+curve are delivered, and `strategy_report(capacity=..., cost_sensitivity=...)` lays them out in its
+costs section; `buy_hold_band` and borrow fees by asset remain.
 
 Available optimization constraints: per-asset bounds and budget, nothing else (ADR-010).
 

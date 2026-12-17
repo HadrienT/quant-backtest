@@ -2028,6 +2028,33 @@ namespace
     }
 
     // The parameters are in the order of the py::arg list at the bottom.
+    // The points of a curve of B16, back from the dicts of capacity_curve or
+    // cost_sensitivity: what the report draws.
+    std::vector<qb::CostPoint> toCostPoints(const py::object &given, const char *at)
+    {
+        std::vector<qb::CostPoint> out;
+        for (const py::handle &item : py::cast<py::list>(given))
+        {
+            const py::dict d = py::cast<py::dict>(item);
+            qb::CostPoint p;
+            p.at = py::cast<double>(d[at]);
+            p.sharpe = toEstimate(py::cast<py::dict>(d["sharpe"]));
+            p.excess_return = toEstimate(py::cast<py::dict>(d["excess_return"]));
+            p.annual_cost_bps = py::cast<double>(d["annual_cost_bps"]);
+            p.annual_impact_bps = py::cast<double>(d["annual_impact_bps"]);
+            p.annualized_turnover = py::cast<double>(d["annualized_turnover"]);
+            if (!d["participation"].is_none())
+            {
+                const py::dict share = py::cast<py::dict>(d["participation"]);
+                p.participation = qb::Participation{py::cast<std::size_t>(share["executions"]), py::cast<double>(share["maximum"]),
+                                                    py::cast<double>(share["median"])};
+            }
+            p.final_value = py::cast<double>(d["final_value"]);
+            out.push_back(std::move(p));
+        }
+        return out;
+    }
+
     py::dict strategyReport(const py::dict &run, const std::optional<Array> &cashRate, const std::optional<Array> &benchmark, const py::object &dates,
                             const std::optional<Array> &factors, const py::object &factorNames, const py::object &marketFactor,
                             const std::optional<Array> &trials, const py::object &chosenTrial, const py::object &crises, const py::object &assets,
@@ -2035,6 +2062,7 @@ namespace
                             double periodsPerYear, double confidence, double tail, std::size_t rollingWindow, std::size_t autocorrelationLags,
                             double mppmRiskAversion, double pointsPerYear, std::size_t drawdownPaths, std::size_t weightsShown,
                             const py::object &neweyWestLags, const py::object &validation, const py::object &script, const py::object &dataFingerprint,
+                            const py::object &capacity, const py::object &costSensitivity,
                             std::size_t threads, const Callback &progress, const Callback &cancel)
     {
         // The result of run_allocation, or one backtest result alone.
@@ -2154,6 +2182,38 @@ namespace
                 summary.break_even_cost = toEstimate(py::cast<py::dict>(c["break_even_cost"]));
             }
             in.cost_summary = summary;
+        }
+
+        // The curves of B16, as capacity_curve and cost_sensitivity return
+        // them.
+        std::optional<qb::CapacityCurve> capacityCurve;
+        if (!capacity.is_none())
+        {
+            const py::dict c = keysOf(capacity, "capacity",
+                                      {"points", "break_even_capital", "break_even_omitted", "bisection_runs", "description", "convention", "costs", "fingerprint"},
+                                      {"points", "break_even_capital", "break_even_omitted", "convention"});
+            capacityCurve.emplace();
+            capacityCurve->points = toCostPoints(c["points"], "capital");
+            if (!c["break_even_capital"].is_none())
+            {
+                capacityCurve->break_even_capital = toEstimate(py::cast<py::dict>(c["break_even_capital"]));
+            }
+            else
+            {
+                capacityCurve->break_even_omitted = py::cast<std::string>(c["break_even_omitted"]);
+            }
+            capacityCurve->convention = py::cast<std::string>(c["convention"]);
+            in.capacity = &*capacityCurve;
+        }
+        std::optional<qb::CostSensitivity> sensitivity;
+        if (!costSensitivity.is_none())
+        {
+            const py::dict c = keysOf(costSensitivity, "cost_sensitivity", {"points", "description", "convention", "other_costs", "fingerprint"},
+                                      {"points", "convention"});
+            sensitivity.emplace();
+            sensitivity->points = toCostPoints(c["points"], "proportional_cost");
+            sensitivity->convention = py::cast<std::string>(c["convention"]);
+            in.cost_sensitivity = &*sensitivity;
         }
 
         qb::ReportConfig config;
@@ -3064,6 +3124,7 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("points_per_year") = 52.0, py::arg("drawdown_paths") = 5000, py::arg("weights_shown") = 10,
           py::arg("newey_west_lags") = py::none(), py::arg("validation") = py::none(),
           py::arg("script") = py::none(), py::arg("data_fingerprint") = py::none(),
+          py::arg("capacity") = py::none(), py::arg("cost_sensitivity") = py::none(),
           py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
           "The report of a strategy run (work package B14, ADR-016): every figure with its\n"
           "interval and convention, every chart as a series of numbers.\n\n"
@@ -3093,6 +3154,10 @@ PYBIND11_MODULE(quantbacktest, m)
           "    (walk-forward; default one year and a quarter), groups, test_groups, purge,\n"
           "    embargo (CPCV; 6, 2, 0, 0: purge at least the lookback of the strategies),\n"
           "    blocks (PBO; 16), max_clusters (effective number of trials; 0 is N - 1).\n"
+          "capacity, cost_sensitivity: the results of capacity_curve and cost_sensitivity (or\n"
+          "    their script versions) on this strategy, at the report's confidence: the costs\n"
+          "    section then shows break_even_capital, the charts capacity,\n"
+          "    capacity_excess_return and cost_sensitivity, and the tables of the points.\n"
           "script, data_fingerprint: copied into the identity section.\n\n"
           "Returns a dict: 'sections' (the names in order), one entry per section with\n"
           "figures (name to estimate, with its unit), charts (name to x, y, lower, upper, x_unit, unit,\n"

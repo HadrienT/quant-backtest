@@ -1536,7 +1536,9 @@
    }
   },
   "omitted": {
-   "capacity": "the capacity curve and the break-even capital come with work package B16, not delivered"
+   "break_even_capital": "the capacity curve was not given: run capacity_curve on this strategy and pass its result as capacity",
+   "capacity": "the capacity curve was not given: run capacity_curve on this strategy and pass its result as capacity",
+   "cost_sensitivity": "the cost sensitivity was not given: run cost_sensitivity on this strategy and pass its result as cost_sensitivity"
   },
   "tables": {}
  },
@@ -5375,7 +5377,9 @@
   "tables": {}
  },
  "omitted": {
-  "costs.capacity": "the capacity curve and the break-even capital come with work package B16, not delivered",
+  "costs.break_even_capital": "the capacity curve was not given: run capacity_curve on this strategy and pass its result as capacity",
+  "costs.capacity": "the capacity curve was not given: run capacity_curve on this strategy and pass its result as capacity",
+  "costs.cost_sensitivity": "the cost sensitivity was not given: run cost_sensitivity on this strategy and pass its result as cost_sensitivity",
   "crises.late": "the window 2030-01-01 to 2030-02-01 is not covered by the run (2019-01-01 to 2021-09-06)",
   "exposure.weights_by_sector": "no sector map is an input of the report yet",
   "identity.data_fingerprint": "no fingerprint of the data was given (see fingerprint())",

@@ -1,6 +1,7 @@
 #ifndef QUANTBACKTEST_REPORT_STRATEGY_REPORT_HPP
 #define QUANTBACKTEST_REPORT_STRATEGY_REPORT_HPP
 
+#include "quantBacktest/construction/capacity.hpp"
 #include "quantBacktest/core/estimate.hpp"
 #include "quantBacktest/core/run_control.hpp"
 #include "quantBacktest/core/types.hpp"
@@ -106,6 +107,12 @@ namespace quantBacktest
         std::span<const Real> turnover;
         /// From `summarize_costs`, when the caller has it.
         std::optional<CostSummary> cost_summary;
+        /// The curves of work package B16, computed by the caller on this
+        /// strategy (`capacity_curve`, `cost_sensitivity`), or null. The
+        /// report lays them out; it does not run the strategy again. Their
+        /// intervals must be at the confidence level of the report.
+        const CapacityCurve *capacity = nullptr;
+        const CostSensitivity *cost_sensitivity = nullptr;
         /// Factor returns, one row per date and one column per factor
         /// (excess or long-short returns), with their names. `market_factor`
         /// is the column of the market excess return, for the timing
