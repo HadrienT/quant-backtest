@@ -91,6 +91,8 @@ namespace quantBacktest::testing
     {
         bool dividends = true;
         Real annualRate = 0.03;
+        /// Mean daily log return of every asset.
+        Real drift = 0.0003;
     };
 
     /// Business days from Monday 2000-01-03, lognormal daily bars, quarterly
@@ -118,7 +120,7 @@ namespace quantBacktest::testing
         for (Index i = 0; i < assets; ++i)
         {
             const Real volatility = 0.01 + 0.02 * uniform(rng);
-            const Real drift = 0.0003;
+            const Real drift = options.drift;
             Real price = 20.0 + 180.0 * uniform(rng);
             for (Index t = 0; t < days; ++t)
             {

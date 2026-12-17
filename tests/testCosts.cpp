@@ -421,4 +421,32 @@ namespace quantBacktest
         EXPECT_THROW(participation(small, MatrixView{}, m.dates), Error);
     }
 
+    // Section 4 of the B16 specification: Frazzini, Israel and Moskowitz
+    // ("Trading Costs", 2018, Table X, Panel A) report the market impact of
+    // orders by size, in percent of the daily dollar volume: the costs
+    // reported by three brokers (2008-2011) and their model (Table VII,
+    // column 5). Their model is close to 9.6 sqrt(x) basis points; ours is
+    // 1000 Y sigma sqrt(x), so Y sigma = 0.96 % reproduces it.
+    TEST(SquareRootImpactCost, CalibratedOnFrazziniIsraelMoskowitzReproducesTheirCosts)
+    {
+        const Index days = 3;
+        const Real sigma = 0.02;
+        const std::vector<Real> volatility(days, sigma);
+        const std::vector<Real> volume(days, 1e8);
+        const SquareRootImpactCost impact({volatility.data(), days, 1}, {volume.data(), days, 1}, 0.0096 / sigma);
+        struct Bucket
+        {
+            Real low, high, brokers, model;
+        };
+        const Bucket table[] = {{0.25, 0.5, 5.50, 5.85}, {0.5, 1.0, 10.67, 8.24}, {1.0, 1.5, 13.00, 10.75}, {1.5, 2.0, 13.00, 12.79}, {2.0, 5.0, 17.25, 17.97}, {5.0, 10.0, 22.00, 27.28}};
+        for (const Bucket &b : table)
+        {
+            const Real x = 0.5 * (b.low + b.high);
+            const Real amount = x / 100.0 * 1e8;
+            const Real bps = impact.of(1, 0, amount) / amount * 1e4;
+            EXPECT_NEAR(bps / b.model, 1.0, 0.05) << x << " % of the daily volume";
+            EXPECT_LT(std::abs(std::log(bps / b.brokers)), std::log(1.5)) << x << " % of the daily volume";
+        }
+    }
+
 } // namespace quantBacktest

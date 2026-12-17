@@ -31,6 +31,9 @@ Modules present: `core/`, `data/`, `quality/`, `costs/`, `engine/`, `metrics/`, 
   forecast returns (B15);
 - `run_allocation_grid()`, one backtest per configuration, which returns the table expected by
   validation;
+- `capacity_curve()`, `cost_sensitivity()` and their script versions `strategy_capacity_curve()`,
+  `strategy_cost_sensitivity()`: the net result against capital, with the break-even capital, and
+  against the assumed cost (B16);
 - `performance_report()`, `factor_regression()`, `sharpe_difference()`, and two default rules,
   `optimal_block_length()` and `newey_west_lag()`;
 - `walk_forward()`, `combinatorial_purged_cv()`, `deflated_sharpe()`, `backtest_overfitting()`, on a
@@ -84,6 +87,9 @@ volatility, on equities or futures products); the overlays `volatility_managed`,
 Titman holding periods). Pairs and residual statistical arbitrage are left for a work package of
 their own (an ADR on state in the language); the replication against `UMD` belongs to
 `quant-modeling`.
+**B16 is under way** ([`blueprint/wp/B16-costs-capacity.md`](blueprint/wp/B16-costs-capacity.md)): the
+capacity curve, the break-even capital with its interval by test inversion and the cost sensitivity
+curve are delivered; the report wiring, `buy_hold_band` and borrow fees by asset remain.
 
 Available optimization constraints: per-asset bounds and budget, nothing else (ADR-010).
 
