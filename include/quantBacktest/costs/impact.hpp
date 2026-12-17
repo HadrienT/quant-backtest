@@ -44,6 +44,9 @@ namespace quantBacktest
         Real cost(const MarketView &market, const Fill &fill) const override;
         void validate(const MarketData &market) const override;
         std::string describe() const override;
+        /// The cost of trading `amount` in currency of `asset` on the day of
+        /// index `day`: what `cost` charges a fill of that amount.
+        Real of(Index day, Index asset, Real amount) const noexcept;
 
       private:
         MatrixView volatility_;

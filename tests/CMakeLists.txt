@@ -9,6 +9,7 @@ add_executable(quantBacktest_tests
   testData.cpp
   testQuality.cpp
   testCosts.cpp
+  testCapacity.cpp
   testEngine.cpp
   testMetrics.cpp
   testInference.cpp

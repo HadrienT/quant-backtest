@@ -375,6 +375,19 @@ Ranaldo (2017). Notre base contient ces champs.
 > liquides ou à l'analyse de sensibilité du §5.2. Le test
 > `SpreadEstimators.OverstateANarrowSpread` garde ce chiffre sous les yeux.
 
+> **Calibrating Y on real executions (work package B16).** Frazzini, Israel &
+> Moskowitz (2018, Table X, Panel A) report the market impact of one large
+> manager's orders by size. Their model is close to $9.6\sqrt{x}$ basis points,
+> with $x$ the order in percent of the daily dollar volume; our law gives
+> $1000\, Y \sigma_d \sqrt{x}$. The two agree when $Y \sigma_d \approx 0.96\,\%$:
+> $Y \approx 0.5$ to $0.65$ for a large capitalisation with a daily volatility of
+> 1.5 % to 2 %, half the "order of 1" above. Their volume is a one-year average
+> where ours is the trailing `impact_window`, and in their model volatility adds
+> to the cost where ours multiplies it: the calibration holds for an asset of
+> the given volatility. The test
+> `SquareRootImpactCost.CalibratedOnFrazziniIsraelMoskowitzReproducesTheirCosts`
+> checks it against their table.
+
 ### 5.2 Ce qu'on rapporte
 
 - Performance **brute et nette**, côte à côte.
@@ -384,6 +397,8 @@ Ranaldo (2017). Notre base contient ces champs.
   la stratégie ne tient qu'à un fil.
 - Sensibilité : le Sharpe net en fonction du coût supposé (une courbe, pas un
   point).
+  `cost_sensitivity` draws it, and `capacity_curve` draws the net Sharpe ratio
+  against capital with the break-even capital (work package B16).
 - Part du volume quotidien traitée, en maximum et en médiane.
 
 ---

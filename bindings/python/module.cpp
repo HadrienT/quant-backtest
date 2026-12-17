@@ -5,6 +5,7 @@
 
 #include "quantBacktest/attribution/factor_regression.hpp"
 #include "quantBacktest/construction/allocation_strategy.hpp"
+#include "quantBacktest/construction/capacity.hpp"
 #include "quantBacktest/construction/grid.hpp"
 #include "quantBacktest/core/build_info.hpp"
 #include "quantBacktest/core/error.hpp"
@@ -2684,6 +2685,226 @@ namespace
         return out;
     }
 
+    // ---- Costs and capacity (B16) ----
+
+    py::dict toDict(const qb::CostPoint &p, const char *at)
+    {
+        py::dict out;
+        out[at] = p.at;
+        out["sharpe"] = toDict(p.sharpe);
+        out["excess_return"] = toDict(p.excess_return);
+        out["annual_cost_bps"] = p.annual_cost_bps;
+        out["annual_impact_bps"] = p.annual_impact_bps;
+        out["annualized_turnover"] = p.annualized_turnover;
+        if (p.participation)
+        {
+            py::dict participation;
+            participation["executions"] = p.participation->executions;
+            participation["maximum"] = p.participation->maximum;
+            participation["median"] = p.participation->median;
+            out["participation"] = participation;
+        }
+        else
+        {
+            out["participation"] = py::none();
+        }
+        py::dict notFilled;
+        for (const auto &[status, count] : p.not_filled)
+        {
+            notFilled[statusName(status)] = count;
+        }
+        out["not_filled"] = notFilled;
+        out["final_value"] = p.final_value;
+        return out;
+    }
+
+    std::vector<double> listOf(const py::object &given, const char *name)
+    {
+        if (given.is_none() || py::isinstance<py::str>(given))
+        {
+            throw qb::Error(std::string("'") + name + "' must be a list of numbers");
+        }
+        return py::cast<std::vector<double>>(given);
+    }
+
+    qb::CapacityInputs inputsOf(const Setup &setup)
+    {
+        qb::CapacityInputs inputs;
+        inputs.impact = setup.impact.get();
+        if (!setup.dollarVolume.empty())
+        {
+            inputs.dollar_volume = {setup.dollarVolume.data(), setup.days.size(), setup.market.assets};
+        }
+        return inputs;
+    }
+
+    py::dict capacityOutput(const Setup &setup, const qb::AllocationConfig &allocation, const std::vector<double> &capitals,
+                            const py::object &futuresRoots, const py::object &rollDays, double periodsPerYear, double confidence, std::size_t threads,
+                            const Callback &progress, const Callback &cancel)
+    {
+        if (!setup.impact)
+        {
+            throw qb::Error("the capacity curve needs a square-root impact: without one the strategy scales and the curve is flat");
+        }
+        qb::CapacityConfig config;
+        config.periods_per_year = periodsPerYear;
+        config.confidence = confidence;
+        const std::optional<qb::FuturesBook> book = toFuturesBook(futuresRoots, rollDays);
+        const Control control(progress, cancel);
+        qb::CapacityCurve curve;
+        {
+            const py::gil_scoped_release release;
+            curve = qb::capacity_curve(setup.market, allocation, setup.backtest, capitals, inputsOf(setup), config, threads, control.get(),
+                                       book ? &*book : nullptr);
+        }
+        py::list points;
+        for (const qb::CostPoint &p : curve.points)
+        {
+            points.append(toDict(p, "capital"));
+        }
+        py::dict out;
+        out["points"] = points;
+        out["break_even_capital"] = curve.break_even_capital ? py::object(toDict(*curve.break_even_capital)) : py::object(py::none());
+        out["break_even_omitted"] = curve.break_even_omitted.empty() ? py::object(py::none()) : py::object(py::str(curve.break_even_omitted));
+        out["bisection_runs"] = curve.bisection_runs;
+        out["description"] = curve.description;
+        out["convention"] = curve.convention;
+        out["costs"] = setup.backtest.costs != nullptr ? setup.backtest.costs->describe() : std::string("none");
+        return out;
+    }
+
+    py::dict sensitivityOutput(const Setup &setup, const qb::AllocationConfig &allocation, const std::vector<double> &costs,
+                               const py::object &futuresRoots, const py::object &rollDays, double periodsPerYear, double confidence, std::size_t threads,
+                               const Callback &progress, const Callback &cancel)
+    {
+        qb::CapacityConfig config;
+        config.periods_per_year = periodsPerYear;
+        config.confidence = confidence;
+        const std::optional<qb::FuturesBook> book = toFuturesBook(futuresRoots, rollDays);
+        const Control control(progress, cancel);
+        qb::CostSensitivity curve;
+        {
+            const py::gil_scoped_release release;
+            curve = qb::cost_sensitivity(setup.market, allocation, setup.backtest, costs, inputsOf(setup), config, threads, control.get(),
+                                         book ? &*book : nullptr);
+        }
+        py::list points;
+        for (const qb::CostPoint &p : curve.points)
+        {
+            points.append(toDict(p, "proportional_cost"));
+        }
+        py::dict out;
+        out["points"] = points;
+        out["description"] = curve.description;
+        out["convention"] = curve.convention;
+        out["other_costs"] = setup.backtest.costs != nullptr ? setup.backtest.costs->describe() : std::string("none");
+        return out;
+    }
+
+    // The parameters are in the order of the py::arg list at the bottom.
+    py::dict capacityCurve(const py::object &dates, const Array &close,
+                           const std::string &method, std::size_t lookback, const py::object &rebalance, const py::object &capitals, double proportionalCost,
+                           double impactCoefficient, const py::object &rebalanceAnchor, const py::object &triggers, double minTrade, std::size_t cooldown,
+                           const std::string &onUndefined, const std::optional<Array> &open, const std::optional<Array> &high, const std::optional<Array> &low,
+                           const std::optional<Array> &volume, const Members &universe, const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate,
+                           const py::object &dividends, const py::object &splits,
+                           const std::string &covariance, bool expanding, double minWeight, double maxWeight,
+                           const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares, const std::string &sizing,
+                           const py::object &spreadEstimator, std::size_t spreadWindow, std::size_t spreadMinPairs, std::size_t impactWindow,
+                           const py::object &instruments, const std::optional<Array> &initialMarginTable, const std::optional<Array> &maintenanceMarginTable,
+                           const py::object &costPerUnit, const py::object &futuresRoots, const py::object &rollDays,
+                           double periodsPerYear, double confidence, std::size_t threads, const Callback &progress, const Callback &cancel)
+    {
+        const std::vector<double> grid = listOf(capitals, "capitals");
+        const Setup setup(dates, close, open, high, low, volume, universe, cashRate, borrowRate, dividends, splits, grid.empty() ? 0.0 : grid.front(),
+                          proportionalCost, timing, extraLagDays, startIndex, allowBorrowing, allowShort, wholeShares, sizing, spreadEstimator, spreadWindow,
+                          spreadMinPairs, py::float_(impactCoefficient), impactWindow, instruments, initialMarginTable, maintenanceMarginTable, costPerUnit);
+        const qb::AllocationConfig allocation = toAllocation(method, lookback, toPolicy(rebalance, rebalanceAnchor, triggers, minTrade, cooldown), covariance,
+                                                             expanding, minWeight, maxWeight, periodsPerYear, onUndefined);
+        return capacityOutput(setup, allocation, grid, futuresRoots, rollDays, periodsPerYear, confidence, threads, progress, cancel);
+    }
+
+    // The parameters are in the order of the py::arg list at the bottom.
+    py::dict costSensitivity(const py::object &dates, const Array &close,
+                             const std::string &method, std::size_t lookback, const py::object &rebalance, double initialCapital, const py::object &proportionalCosts,
+                             const py::object &rebalanceAnchor, const py::object &triggers, double minTrade, std::size_t cooldown,
+                             const std::string &onUndefined, const std::optional<Array> &open, const std::optional<Array> &high, const std::optional<Array> &low,
+                             const std::optional<Array> &volume, const Members &universe, const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate,
+                             const py::object &dividends, const py::object &splits,
+                             const std::string &covariance, bool expanding, double minWeight, double maxWeight,
+                             const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares, const std::string &sizing,
+                             const py::object &spreadEstimator, std::size_t spreadWindow, std::size_t spreadMinPairs,
+                             const py::object &impactCoefficient, std::size_t impactWindow,
+                             const py::object &instruments, const std::optional<Array> &initialMarginTable, const std::optional<Array> &maintenanceMarginTable,
+                             const py::object &costPerUnit, const py::object &futuresRoots, const py::object &rollDays,
+                             double periodsPerYear, double confidence, std::size_t threads, const Callback &progress, const Callback &cancel)
+    {
+        const std::vector<double> costs = listOf(proportionalCosts, "proportional_costs");
+        const Setup setup(dates, close, open, high, low, volume, universe, cashRate, borrowRate, dividends, splits, initialCapital, 0.0,
+                          timing, extraLagDays, startIndex, allowBorrowing, allowShort, wholeShares, sizing, spreadEstimator, spreadWindow, spreadMinPairs,
+                          impactCoefficient, impactWindow, instruments, initialMarginTable, maintenanceMarginTable, costPerUnit);
+        const qb::AllocationConfig allocation = toAllocation(method, lookback, toPolicy(rebalance, rebalanceAnchor, triggers, minTrade, cooldown), covariance,
+                                                             expanding, minWeight, maxWeight, periodsPerYear, onUndefined);
+        return sensitivityOutput(setup, allocation, costs, futuresRoots, rollDays, periodsPerYear, confidence, threads, progress, cancel);
+    }
+
+    // The parameters are in the order of the py::arg list at the bottom.
+    py::dict strategyCapacityCurve(const std::string &script, const py::object &dates, const Array &close, const py::object &capitals,
+                                   const std::optional<Array> &open, const std::optional<Array> &high, const std::optional<Array> &low, const std::optional<Array> &volume,
+                                   const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate, const py::object &dividends, const py::object &splits,
+                                   const py::object &universes, const py::object &factors, const py::object &groups, const py::object &fundamentals,
+                                   std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares, const std::string &sizing,
+                                   const py::object &instruments, const std::optional<Array> &initialMarginTable, const std::optional<Array> &maintenanceMarginTable,
+                                   const py::object &costPerUnit, const py::object &futuresRoots, const py::object &rollDays,
+                                   double periodsPerYear, double confidence, std::size_t threads, const Callback &progress, const Callback &cancel)
+    {
+        const qs::Validation v = checked(script, allowShort, allowBorrowing);
+        const std::vector<qb::Date> days = toDates(dates, "dates");
+        const std::size_t assets = close.ndim() == 2 ? static_cast<std::size_t>(close.shape(1)) : 0;
+        const ScriptTables tables(universes, factors, groups, fundamentals, days.size(), days.size(), assets);
+        const qs::ScriptPlan plan = qs::plan(*v.program, tables.data, assets, days, periodsPerYear);
+        if (!plan.impact_coefficient)
+        {
+            throw qb::Error("the capacity curve needs a square-root impact: declare it in the costs of the script");
+        }
+        const std::vector<double> grid = listOf(capitals, "capitals");
+        const Setup setup(dates, close, open, high, low, volume, tables.universe(plan.universe, days.size(), assets), cashRate, borrowRate, dividends, splits,
+                          grid.empty() ? 0.0 : grid.front(), plan.proportional_cost, timingName(plan.timing), plan.extra_lag_days, startIndex, allowBorrowing,
+                          allowShort, wholeShares, sizing, spreadName(plan.spread), plan.spread_window, plan.spread_min_pairs, impactOf(plan), plan.impact_window,
+                          instruments, initialMarginTable, maintenanceMarginTable, costPerUnit);
+        py::dict out = capacityOutput(setup, plan.allocation, grid, futuresRoots, rollDays, periodsPerYear, confidence, threads, progress, cancel);
+        out["fingerprint"] = v.fingerprint;
+        return out;
+    }
+
+    // The parameters are in the order of the py::arg list at the bottom.
+    py::dict strategyCostSensitivity(const std::string &script, const py::object &dates, const Array &close, double initialCapital,
+                                     const py::object &proportionalCosts,
+                                     const std::optional<Array> &open, const std::optional<Array> &high, const std::optional<Array> &low, const std::optional<Array> &volume,
+                                     const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate, const py::object &dividends, const py::object &splits,
+                                     const py::object &universes, const py::object &factors, const py::object &groups, const py::object &fundamentals,
+                                     std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares, const std::string &sizing,
+                                     const py::object &instruments, const std::optional<Array> &initialMarginTable, const std::optional<Array> &maintenanceMarginTable,
+                                     const py::object &costPerUnit, const py::object &futuresRoots, const py::object &rollDays,
+                                     double periodsPerYear, double confidence, std::size_t threads, const Callback &progress, const Callback &cancel)
+    {
+        const qs::Validation v = checked(script, allowShort, allowBorrowing);
+        const std::vector<qb::Date> days = toDates(dates, "dates");
+        const std::size_t assets = close.ndim() == 2 ? static_cast<std::size_t>(close.shape(1)) : 0;
+        const ScriptTables tables(universes, factors, groups, fundamentals, days.size(), days.size(), assets);
+        const qs::ScriptPlan plan = qs::plan(*v.program, tables.data, assets, days, periodsPerYear);
+        const std::vector<double> costs = listOf(proportionalCosts, "proportional_costs");
+        // The proportional costs of the curve take the place of the one the
+        // script declares; its other costs stay.
+        const Setup setup(dates, close, open, high, low, volume, tables.universe(plan.universe, days.size(), assets), cashRate, borrowRate, dividends, splits,
+                          initialCapital, 0.0, timingName(plan.timing), plan.extra_lag_days, startIndex, allowBorrowing, allowShort, wholeShares, sizing,
+                          spreadName(plan.spread), plan.spread_window, plan.spread_min_pairs, impactOf(plan), plan.impact_window, instruments, initialMarginTable,
+                          maintenanceMarginTable, costPerUnit);
+        py::dict out = sensitivityOutput(setup, plan.allocation, costs, futuresRoots, rollDays, periodsPerYear, confidence, threads, progress, cancel);
+        out["fingerprint"] = v.fingerprint;
+        return out;
+    }
+
 } // namespace
 
 PYBIND11_MODULE(quantbacktest, m)
@@ -2971,7 +3192,8 @@ PYBIND11_MODULE(quantbacktest, m)
           "proportional_cost: fraction of the amount traded (0.0005 = 5 basis points).\n"
           "timing: next_close, next_open or same_close.\n"
           "spread_estimator: None, corwin_schultz or abdi_ranaldo (needs high and low).\n"
-          "impact_coefficient: None, or Y of the square-root impact (needs volume).\n"
+          "impact_coefficient: None, or Y of the square-root impact (needs volume). The costs\n"
+          "    of Frazzini, Israel and Moskowitz (2018) give Y x daily volatility = 0.96 %.\n"
           "allow_short: negative weights (min_weight < 0), with borrow_rate, the fee of each\n"
           "    period on the shares borrowed. whole_shares: orders rounded towards zero.\n"
           "sizing: 'execution' (weights sized at the execution price, the default) or\n"
@@ -3214,6 +3436,91 @@ PYBIND11_MODULE(quantbacktest, m)
           "(1, last known loss differential) when conditional, 1 otherwise; chi-square.\n\n"
           "Returns a dict: statistic, p_value, observations, lags, mean_differential,\n"
           "degrees_of_freedom, second_preferred_share (their decision rule).");
+
+    m.def("capacity_curve", &capacityCurve,
+          py::arg("dates"), py::arg("close"),
+          py::kw_only(),
+          py::arg("method"), py::arg("lookback"), py::arg("rebalance"), py::arg("capitals"), py::arg("proportional_cost"), py::arg("impact_coefficient"),
+          py::arg("rebalance_anchor") = py::none(), py::arg("triggers") = py::none(), py::arg("min_trade") = 0.0, py::arg("cooldown") = 0,
+          py::arg("on_undefined") = "fail",
+          py::arg("open") = py::none(), py::arg("high") = py::none(), py::arg("low") = py::none(), py::arg("volume") = py::none(),
+          py::arg("universe") = py::none(), py::arg("cash_rate") = py::none(), py::arg("borrow_rate") = py::none(),
+          py::arg("dividends") = py::none(), py::arg("splits") = py::none(),
+          py::arg("covariance") = "ledoit_wolf", py::arg("expanding") = false, py::arg("min_weight") = 0.0, py::arg("max_weight") = 1.0,
+          py::arg("timing") = "next_close", py::arg("extra_lag_days") = 0, py::arg("start_index") = 0, py::arg("allow_borrowing") = false,
+          py::arg("allow_short") = false, py::arg("whole_shares") = false, py::arg("sizing") = "execution",
+          py::arg("spread_estimator") = py::none(), py::arg("spread_window") = 21, py::arg("spread_min_pairs") = 10,
+          py::arg("impact_window") = 21,
+          py::arg("instruments") = py::none(), py::arg("initial_margin_table") = py::none(), py::arg("maintenance_margin_table") = py::none(),
+          py::arg("cost_per_unit") = py::none(), py::arg("futures_roots") = py::none(), py::arg("roll_days_before_expiry") = py::none(),
+          py::arg("periods_per_year") = 252.0, py::arg("confidence") = 0.95, py::arg("threads") = 1,
+          py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
+          "The capacity curve of an allocation (B16): one run per capital, with the same data,\n"
+          "costs and rules, and the square-root impact of impact_coefficient (Y; needs volume).\n"
+          "The other arguments are those of run_allocation; initial_capital is each capital.\n\n"
+          "capitals: positive, strictly increasing, at least two.\n\n"
+          "Returns a dict: points (one per capital: capital, sharpe and excess_return with their\n"
+          "intervals, annual_cost_bps, annual_impact_bps, annualized_turnover, participation,\n"
+          "not_filled {status: count}, final_value), break_even_capital (the capital at which\n"
+          "the net excess return is zero, its interval by test inversion; None when the grid\n"
+          "does not bracket it, and break_even_omitted says why), bisection_runs, description,\n"
+          "convention, costs.");
+
+    m.def("cost_sensitivity", &costSensitivity,
+          py::arg("dates"), py::arg("close"),
+          py::kw_only(),
+          py::arg("method"), py::arg("lookback"), py::arg("rebalance"), py::arg("initial_capital"), py::arg("proportional_costs"),
+          py::arg("rebalance_anchor") = py::none(), py::arg("triggers") = py::none(), py::arg("min_trade") = 0.0, py::arg("cooldown") = 0,
+          py::arg("on_undefined") = "fail",
+          py::arg("open") = py::none(), py::arg("high") = py::none(), py::arg("low") = py::none(), py::arg("volume") = py::none(),
+          py::arg("universe") = py::none(), py::arg("cash_rate") = py::none(), py::arg("borrow_rate") = py::none(),
+          py::arg("dividends") = py::none(), py::arg("splits") = py::none(),
+          py::arg("covariance") = "ledoit_wolf", py::arg("expanding") = false, py::arg("min_weight") = 0.0, py::arg("max_weight") = 1.0,
+          py::arg("timing") = "next_close", py::arg("extra_lag_days") = 0, py::arg("start_index") = 0, py::arg("allow_borrowing") = false,
+          py::arg("allow_short") = false, py::arg("whole_shares") = false, py::arg("sizing") = "execution",
+          py::arg("spread_estimator") = py::none(), py::arg("spread_window") = 21, py::arg("spread_min_pairs") = 10,
+          py::arg("impact_coefficient") = py::none(), py::arg("impact_window") = 21,
+          py::arg("instruments") = py::none(), py::arg("initial_margin_table") = py::none(), py::arg("maintenance_margin_table") = py::none(),
+          py::arg("cost_per_unit") = py::none(), py::arg("futures_roots") = py::none(), py::arg("roll_days_before_expiry") = py::none(),
+          py::arg("periods_per_year") = 252.0, py::arg("confidence") = 0.95, py::arg("threads") = 1,
+          py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
+          "The net result of an allocation against the assumed proportional cost (section 5.2 of\n"
+          "the companion): one run per cost, a fraction of the amount traded, on top of the\n"
+          "other costs given (spread, impact, cost per unit). The other arguments are those of\n"
+          "run_allocation.\n\n"
+          "Returns a dict: points (one per cost: proportional_cost and the fields of the points\n"
+          "of capacity_curve), description, convention, other_costs.");
+
+    m.def("strategy_capacity_curve", &strategyCapacityCurve,
+          py::arg("script"), py::arg("dates"), py::arg("close"),
+          py::kw_only(),
+          py::arg("capitals"),
+          py::arg("open") = py::none(), py::arg("high") = py::none(), py::arg("low") = py::none(), py::arg("volume") = py::none(),
+          py::arg("cash_rate") = py::none(), py::arg("borrow_rate") = py::none(), py::arg("dividends") = py::none(), py::arg("splits") = py::none(),
+          py::arg("universes") = py::none(), py::arg("factors") = py::none(), py::arg("groups") = py::none(), py::arg("fundamentals") = py::none(),
+          py::arg("start_index") = 0, py::arg("allow_borrowing") = false, py::arg("allow_short") = false, py::arg("whole_shares") = false, py::arg("sizing") = "execution",
+          py::arg("instruments") = py::none(), py::arg("initial_margin_table") = py::none(), py::arg("maintenance_margin_table") = py::none(),
+          py::arg("cost_per_unit") = py::none(), py::arg("futures_roots") = py::none(), py::arg("roll_days_before_expiry") = py::none(),
+          py::arg("periods_per_year") = 252.0, py::arg("confidence") = 0.95, py::arg("threads") = 1,
+          py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
+          "capacity_curve for a strategy script, whose costs must declare an impact; the other\n"
+          "arguments are those of run_strategy. The result also carries the fingerprint.");
+
+    m.def("strategy_cost_sensitivity", &strategyCostSensitivity,
+          py::arg("script"), py::arg("dates"), py::arg("close"),
+          py::kw_only(),
+          py::arg("initial_capital"), py::arg("proportional_costs"),
+          py::arg("open") = py::none(), py::arg("high") = py::none(), py::arg("low") = py::none(), py::arg("volume") = py::none(),
+          py::arg("cash_rate") = py::none(), py::arg("borrow_rate") = py::none(), py::arg("dividends") = py::none(), py::arg("splits") = py::none(),
+          py::arg("universes") = py::none(), py::arg("factors") = py::none(), py::arg("groups") = py::none(), py::arg("fundamentals") = py::none(),
+          py::arg("start_index") = 0, py::arg("allow_borrowing") = false, py::arg("allow_short") = false, py::arg("whole_shares") = false, py::arg("sizing") = "execution",
+          py::arg("instruments") = py::none(), py::arg("initial_margin_table") = py::none(), py::arg("maintenance_margin_table") = py::none(),
+          py::arg("cost_per_unit") = py::none(), py::arg("futures_roots") = py::none(), py::arg("roll_days_before_expiry") = py::none(),
+          py::arg("periods_per_year") = 252.0, py::arg("confidence") = 0.95, py::arg("threads") = 1,
+          py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
+          "cost_sensitivity for a strategy script: the proportional costs of the curve take the\n"
+          "place of the one the script declares, its other costs stay. The other arguments are\n"
+          "those of run_strategy. The result also carries the fingerprint.");
 
     m.def("run_allocation_grid", &runAllocationGrid,
           py::arg("dates"), py::arg("close"),

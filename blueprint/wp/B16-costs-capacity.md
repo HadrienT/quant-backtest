@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Specified (issue #38; four pull requests after this one, section 8) |
+| **Status** | In progress (issue #38): PR 1 delivered, section 8 |
 | **Depends on** | B2 (the square-root impact of `costs/`), B11 (the language reserves `buy_hold_band`), B14 (the report omits `costs.capacity` until this package) |
 | **Blocks** | Nothing; the borrow fees on real data wait for HadrienT/data-ingest#91 (section 5) |
 | **Decision** | No ADR: the three choices of section 7 add to the contract without changing what exists |
@@ -24,8 +24,11 @@ falls with capital, which a run at one capital cannot show.
 - Each capital is one run of `run_allocation` (or `run_strategy` for a script, section 1.3) with
   `initial_value` set to it and nothing else changed. The runs are independent, run in parallel,
   and the result does not depend on the number of threads (principle 8).
-- `impact_coefficient` is required. Without impact the curve is flat by construction (section 6),
-  and a call that asks for it anyway gets a flat curve, not an error: the flat curve is the check.
+- `impact_coefficient` is required (for a script, an `impact` in its costs). With $Y = 0$ the
+  curve is flat by construction (section 6), and a call that asks for it gets a flat curve, not an
+  error: the flat curve is the check.
+- A run that fails at one capital (the costs of the first portfolio exceed what the cash can pay)
+  fails the call, with the capital in the message.
 
 For each capital the result gives:
 
@@ -35,10 +38,11 @@ For each capital the result gives:
 | `sharpe` | Annualised Sharpe ratio of the net excess returns over cash | the interval of `sharpe_estimate` (Lo 2002, Mertens 2002) |
 | `excess_return` | Mean daily net excess return over cash, times 252 | Newey-West interval, lag of `newey_west_lag` |
 | `annual_cost_bps` | Costs paid over the value, per year | exact (a sum over the run) |
-| `impact_share` | Share of those costs that is impact | exact |
-| `turnover` | Annualised one-sided turnover | exact |
+| `annual_impact_bps` | The part of those costs that is square-root impact, recomputed order by order from the journal | exact |
+| `annualized_turnover` | Annualised one-sided turnover | exact |
 | `participation` | Median and maximum share of the daily dollar volume of the executions (section 5.2 of the companion) | exact |
-| `rejected` | Orders rejected, by status | exact |
+| `not_filled` | Orders not executed as asked (rejected, scaled down, liquidated), by journal status | exact |
+| `final_value` | The value on the last day | exact |
 
 Every figure carries its unit and its convention, as in B14.
 
@@ -58,7 +62,9 @@ not have.
   midpoint of the last bracket.
 - **Interval.** The capitals at which each bound of the interval of the excess return crosses zero,
   found the same way: the lower bound gives the lower end, the upper bound gives the upper end.
-  This is the set of capitals at which a zero excess return is not rejected (test inversion).
+  This is the set of capitals at which a zero excess return is not rejected (test inversion). The
+  three bisections run in parallel. A test inversion gives bounds, not a standard error: the
+  `standard_error` of the figure is NaN.
 - **Omitted, with the reason**, never extrapolated (principle 3):
   - the net excess return does not change sign on the grid: "positive (or negative) at every
     capital of the grid, from C_min to C_max";
@@ -88,7 +94,8 @@ The four entry points mirror `run_allocation` and `run_strategy`:
 | `strategy_cost_sensitivity(script, ..., proportional_costs=...)` | a script |
 
 `sizing`, `whole_shares`, the futures and the margins pass through unchanged. With `whole_shares`,
-a small capital holds fewer assets than a large one; the result says so in its conventions.
+a small capital holds fewer assets than a large one. For a script, the proportional costs of the
+sensitivity curve take the place of the one the script declares; its other costs stay.
 
 ## 2. In the report
 
@@ -206,14 +213,16 @@ for a hard one, so one series hides exactly the stocks a short leg picks.
 
 - **Decreasing.** On a synthetic market where the strategy trades, the net excess return and the
   net Sharpe ratio decrease with capital, with $Y > 0$ (property test, several seeds).
-- **Flat.** With $Y = 0$ and no cost that depends on size, every capital gives the same returns,
-  bit for bit when the run holds no whole shares.
+- **Flat.** With $Y = 0$ and no cost that depends on size, every capital gives the same returns:
+  bit for bit for capitals that differ by a power of two (the scaling of every amount is then
+  exact) and without whole shares.
 - **Root.** The net excess return of a run at the break-even capital is zero within the tolerance of
   the bisection; the interval contains the point estimate; a strategy with a positive excess return
   at every capital has no break-even capital and says why.
 - **Threads.** The curve is the same with one thread and with eight.
-- **Cost sensitivity.** The excess return falls linearly with the proportional cost when the trades
-  do not change with it, and crosses zero at `break_even_cost` of the cost report.
+- **Cost sensitivity.** The excess return falls about linearly with the proportional cost, and
+  crosses zero near `break_even_cost` of the cost report (which ignores that costs paid shrink the
+  book they are paid from).
 - **Calibration.** The FIM test of section 4.
 - **Band.** `buy_hold_band(buy=b, hold=b)` gives the run of `long_short` without the overlay, bit
   for bit. With `hold > buy`, every asset bought ranks inside the buy fraction, every asset sold

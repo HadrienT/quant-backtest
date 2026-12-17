@@ -162,13 +162,17 @@ namespace quantBacktest
 
     Real SquareRootImpactCost::cost(const MarketView &, const Fill &fill) const
     {
-        const Real volatility = volatility_(fill.day, fill.asset);
-        const Real volume = dollar_volume_(fill.day, fill.asset);
+        return of(fill.day, fill.asset, fill.amount());
+    }
+
+    Real SquareRootImpactCost::of(Index day, Index asset, Real amount) const noexcept
+    {
+        const Real volatility = volatility_(day, asset);
+        const Real volume = dollar_volume_(day, asset);
         if (!(volatility > 0.0) || !(volume > 0.0))
         {
             return kNaN;
         }
-        const Real amount = fill.amount();
         return coefficient_ * volatility * std::sqrt(amount / volume) * amount;
     }
 
