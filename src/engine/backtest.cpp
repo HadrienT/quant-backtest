@@ -26,6 +26,10 @@ namespace quantBacktest
             Index due;
             DecisionKind kind;
             std::vector<Real> values;
+            // Sized at the decision close: `values` are target shares or
+            // contracts, `weights` the target weights they come from.
+            bool sized = false;
+            std::vector<Real> weights;
         };
 
         // An order sized and costed, before it reaches the book.
@@ -182,6 +186,14 @@ namespace quantBacktest
                 {
                     shares_[split.asset] *= split.ratio;
                     price_[split.asset] /= split.ratio;
+                    // A target sized before the split is in the old count.
+                    for (Pending &pending : pending_)
+                    {
+                        if (pending.sized)
+                        {
+                            pending.values[split.asset] *= split.ratio;
+                        }
+                    }
                 }
             }
 
@@ -425,7 +437,17 @@ namespace quantBacktest
                     return;
                 }
                 validate(view, t);
-                Pending pending{t, t + delay_, decision_.kind, decision_.values};
+                Pending pending{t, t + delay_, decision_.kind, decision_.values, false, {}};
+                if (config_.sizing == Sizing::AtDecisionClose && decision_.kind == DecisionKind::TargetWeights)
+                {
+                    pending.weights = decision_.values;
+                    pending.values = targetsAtClose(view, t, book.value);
+                    pending.sized = true;
+                    if (t + 1 == days_)
+                    {
+                        result_.decision_targets = pending.values;
+                    }
+                }
                 if (delay_ == 0)
                 {
                     execute(pending, t, market_.close);
@@ -434,6 +456,51 @@ namespace quantBacktest
                 {
                     pending_.push_back(std::move(pending));
                 }
+            }
+
+            // Target weights turned into shares or contracts at the close of
+            // the decision day (issue #45): with the value at that close net
+            // of the costs of reaching them, a fixed point as at execution,
+            // costed on that day's data. A cost the model cannot estimate
+            // counts as zero here; the execution prices it, or rejects it.
+            std::vector<Real> targetsAtClose(const MarketView &view, Index t, Real value) const
+            {
+                const std::vector<Real> &weights = decision_.values;
+                std::vector<Real> target(assets_, kNaN);
+                Real totalCost = 0.0;
+                for (int iteration = 0;; ++iteration)
+                {
+                    Real newCost = 0.0;
+                    for (Index i = 0; i < assets_; ++i)
+                    {
+                        const Real w = weights[i];
+                        if (is_missing(w) || (w != 0.0 && is_missing(price_[i])))
+                        {
+                            continue;
+                        }
+                        target[i] = w == 0.0 ? 0.0 : w * (value - totalCost) / (price_[i] * mult_[i]);
+                        const Real cost = w == 0.0 && shares_[i] == 0.0 ? 0.0 : costOf(view, t, i, target[i] - shares_[i], price_[i]);
+                        newCost += is_missing(cost) ? 0.0 : cost;
+                    }
+                    const bool converged = std::abs(newCost - totalCost) <= 1e-15 * std::abs(value);
+                    totalCost = newCost;
+                    if (converged)
+                    {
+                        break;
+                    }
+                    if (iteration >= kMaxCostIterations)
+                    {
+                        throw Error("the transaction costs are too large for the target weights to be reached on " + format_date(market_.dates[t]));
+                    }
+                }
+                for (Index i = 0; i < assets_; ++i)
+                {
+                    if (!is_missing(target[i]) && (future_[i] ? config_.whole_contracts : config_.whole_shares))
+                    {
+                        target[i] = std::trunc(target[i]);
+                    }
+                }
+                return target;
             }
 
             void validate(const MarketView &view, Index t) const
@@ -500,6 +567,12 @@ namespace quantBacktest
                     const Real x = order.values[i];
                     if (is_missing(x) || (order.kind == DecisionKind::Orders && x == 0.0))
                     {
+                        // A weight that could not be sized at the decision
+                        // close: the asset had never been quoted.
+                        if (order.sized && !is_missing(order.weights[i]))
+                        {
+                            journal(order, t, {i, order.weights[i], kNaN, 0.0, 0.0, OrderStatus::RejectedNoQuote}, kNaN);
+                        }
                         continue;
                     }
                     const bool open = tradable(i, t);
@@ -509,7 +582,11 @@ namespace quantBacktest
                         continue;
                     }
                     Real requested = x;
-                    if (order.kind == DecisionKind::TargetWeights)
+                    if (order.sized)
+                    {
+                        requested = x - shares_[i];
+                    }
+                    else if (order.kind == DecisionKind::TargetWeights)
                     {
                         requested = x == 0.0 ? -shares_[i] : x * value / (price_[i] * mult_[i]) - shares_[i];
                     }
@@ -519,7 +596,11 @@ namespace quantBacktest
                     }
                 }
 
-                if (order.kind == DecisionKind::TargetWeights)
+                if (order.sized)
+                {
+                    costTargets(order, view, t, prices);
+                }
+                else if (order.kind == DecisionKind::TargetWeights)
                 {
                     sizeTargetWeights(order, view, t, prices, value);
                 }
@@ -644,6 +725,18 @@ namespace quantBacktest
                         throw Error("the transaction costs are too large for the target weights to be reached on " + format_date(market_.dates[t]));
                     }
                 }
+            }
+
+            // Sized at the decision close: the order is the target minus what
+            // is held now. `weight` holds the target, zero closes exactly.
+            void costTargets(const Pending &order, const MarketView &view, Index t, std::span<const Real> prices)
+            {
+                for (Trade &trade : trades_)
+                {
+                    trade.quantity = trade.weight - shares_[trade.asset];
+                    trade.requested = trade.quantity;
+                }
+                costOrders(order, view, t, prices);
             }
 
             void costOrders(const Pending &order, const MarketView &view, Index t, std::span<const Real> prices)
@@ -793,7 +886,7 @@ namespace quantBacktest
                     }
                     trade.quantity = quantity;
                     trade.cost = costOf(view, t, i, quantity, prices[i]);
-                    trade.status = OrderStatus::PartiallyFilled;
+                    trade.status = OrderStatus::ReducedForMargin;
                 }
             }
 
@@ -874,7 +967,13 @@ namespace quantBacktest
             {
                 c.cash += "; short positions pay the borrow rate given for each period on the value of the shares borrowed, and the dividends detached";
             }
-            if (config.whole_shares)
+            if (config.sizing == Sizing::AtDecisionClose)
+            {
+                c.execution += "; target weights are sized at the close of the decision day: target = weight x (value at that close - estimated "
+                               "costs) / (that close x multiplier), and the order executed is the target minus the position then held";
+                c.execution += config.whole_shares ? ", targets rounded towards zero to whole shares" : "";
+            }
+            else if (config.whole_shares)
             {
                 c.execution += "; orders are rounded towards zero to whole shares";
             }
@@ -886,7 +985,10 @@ namespace quantBacktest
                 c.futures = "futures are marked to their daily settlement price (the 'close' column); the variation margin is paid in cash each day and "
                             "a futures position counts nothing else in the value; the cash posted as margin earns the cash rate; target weights of a "
                             "future are notionals over the value; positions are opened only if the cash left covers the initial margin";
-                c.futures += config.whole_contracts ? ", in whole contracts rounded to the nearest" : ", in fractions of a contract";
+                c.futures += !config.whole_contracts                    ? ", in fractions of a contract"
+                             : config.sizing == Sizing::AtDecisionClose ? ", in whole contracts, the target rounded towards zero at the decision close"
+                                                                        : ", in whole contracts rounded to the nearest";
+                c.futures += "; an order reduced so that the cash covers the initial margin is journalled as reduced_for_margin";
                 c.futures += "; below the maintenance margin at a close, every future that can trade is reduced at the next execution, by the same "
                              "fraction, back to the initial margin; a position open on its expiry is settled at the final settlement price";
             }

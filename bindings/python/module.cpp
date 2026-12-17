@@ -330,6 +330,8 @@ namespace
                 return "expired";
             case qb::OrderStatus::Liquidated:
                 return "liquidated";
+            case qb::OrderStatus::ReducedForMargin:
+                return "reduced_for_margin";
         }
         return "";
     }
@@ -611,7 +613,7 @@ namespace
               const Members &universe, const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate,
               const py::object &dividendEvents, const py::object &splitEvents,
               double initialCapital, double proportionalCost,
-              const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares,
+              const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares, const std::string &sizing,
               const py::object &spreadEstimator, std::size_t spreadWindow, std::size_t spreadMinPairs,
               const py::object &impactCoefficient, std::size_t impactWindow, const py::object &instruments,
               const std::optional<Array> &initialMargin, const std::optional<Array> &maintenanceMargin, const py::object &costPerUnit)
@@ -711,6 +713,7 @@ namespace
             backtest.allow_borrowing = allowBorrowing;
             backtest.allow_short = allowShort;
             backtest.whole_shares = wholeShares;
+            backtest.sizing = choose<qb::Sizing>(sizing, "sizing", {{"execution", qb::Sizing::AtExecution}, {"decision_close", qb::Sizing::AtDecisionClose}});
             // A zero rate and nothing else is "no cost": said as such in the
             // conventions, and refused by the engine at the signal's own close.
             backtest.costs = proportionalCost == 0.0 && !spread && !impact && !perUnit ? nullptr : stack.get();
@@ -966,7 +969,7 @@ namespace
                                const std::optional<Array> &open, const std::optional<Array> &high, const std::optional<Array> &low, const std::optional<Array> &volume,
                                const Members &universe, const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate,
                                const py::object &dividends, const py::object &splits,
-                               const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares,
+                               const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares, const std::string &sizing,
                                const py::object &spreadEstimator, std::size_t spreadWindow, std::size_t spreadMinPairs,
                                const py::object &impactCoefficient, std::size_t impactWindow,
                                const py::object &instruments, const std::optional<Array> &initialMarginTable, const std::optional<Array> &maintenanceMarginTable,
@@ -974,7 +977,7 @@ namespace
                                double periodsPerYear, std::size_t threads, const Callback &progress, const Callback &cancel)
     {
         const Setup setup(dates, close, open, high, low, volume, universe, cashRate, borrowRate, dividends, splits, initialCapital, proportionalCost,
-                          timing, extraLagDays, startIndex, allowBorrowing, allowShort, wholeShares, spreadEstimator, spreadWindow, spreadMinPairs,
+                          timing, extraLagDays, startIndex, allowBorrowing, allowShort, wholeShares, sizing, spreadEstimator, spreadWindow, spreadMinPairs,
                           impactCoefficient, impactWindow, instruments, initialMarginTable, maintenanceMarginTable, costPerUnit);
         std::vector<qb::AllocationConfig> configurations;
         for (const py::handle &entry : grid)
@@ -1083,7 +1086,7 @@ namespace
                            const Members &universe, const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate,
                            const py::object &dividends, const py::object &splits,
                            const std::string &covariance, bool expanding, double minWeight, double maxWeight,
-                           const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares,
+                           const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares, const std::string &sizing,
                            const py::object &spreadEstimator, std::size_t spreadWindow, std::size_t spreadMinPairs,
                            const py::object &impactCoefficient, std::size_t impactWindow,
                            const py::object &instruments, const std::optional<Array> &initialMarginTable, const std::optional<Array> &maintenanceMarginTable,
@@ -1091,7 +1094,7 @@ namespace
                            double periodsPerYear, const Callback &progress, const Callback &cancel)
     {
         const Setup setup(dates, close, open, high, low, volume, universe, cashRate, borrowRate, dividends, splits, initialCapital, proportionalCost,
-                          timing, extraLagDays, startIndex, allowBorrowing, allowShort, wholeShares, spreadEstimator, spreadWindow, spreadMinPairs,
+                          timing, extraLagDays, startIndex, allowBorrowing, allowShort, wholeShares, sizing, spreadEstimator, spreadWindow, spreadMinPairs,
                           impactCoefficient, impactWindow, instruments, initialMarginTable, maintenanceMarginTable, costPerUnit);
         const qb::AllocationConfig allocation = toAllocation(method, lookback, toPolicy(rebalance, rebalanceAnchor, triggers, minTrade, cooldown), covariance,
                                                              expanding, minWeight, maxWeight, periodsPerYear, onUndefined);
@@ -1186,6 +1189,32 @@ namespace
             }
             out["reasons"] = py::list();
         }
+        // Sized at the decision close (issue #45): the shares or contracts to
+        // hold once executed, one per column of 'close' (a contract, not a
+        // product), None where the asset is left untouched.
+        const std::vector<double> &targets = d.run.decision_targets;
+        if (!targets.empty())
+        {
+            out["target_quantities"] = toArray(targets);
+            if (assets.is_none())
+            {
+                out["target_quantities_by_asset"] = py::none();
+            }
+            else
+            {
+                py::dict byName;
+                for (std::size_t i = 0; i < targets.size(); ++i)
+                {
+                    byName[assets[py::int_(i)]] = std::isnan(targets[i]) ? py::object(py::none()) : py::object(py::float_(targets[i]));
+                }
+                out["target_quantities_by_asset"] = byName;
+            }
+        }
+        else
+        {
+            out["target_quantities"] = py::none();
+            out["target_quantities_by_asset"] = py::none();
+        }
         py::dict conventions = toConventions(d.run.conventions, d.description);
         conventions["decision"] = "taken after the close of " + qb::format_date(d.as_of) + " with the data up to that close, by replaying the strategy from " +
                                   qb::format_date(all.front()) + ": the state of its calendar and of its triggers is that of the backtest on that day";
@@ -1208,7 +1237,7 @@ namespace
                         const Members &universe, const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate,
                         const py::object &dividends, const py::object &splits,
                         const std::string &covariance, bool expanding, double minWeight, double maxWeight,
-                        const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares,
+                        const std::string &timing, std::size_t extraLagDays, std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares, const std::string &sizing,
                         const py::object &spreadEstimator, std::size_t spreadWindow, std::size_t spreadMinPairs,
                         const py::object &impactCoefficient, std::size_t impactWindow,
                         const py::object &instruments, const std::optional<Array> &initialMarginTable, const std::optional<Array> &maintenanceMarginTable,
@@ -1243,7 +1272,7 @@ namespace
         const std::optional<Array> cutCash = head(cashRate, rows), cutBorrow = head(borrowRate, rows);
 
         const Setup setup(cutDates, cutClose, cutOpen, cutHigh, cutLow, cutVolume, cutUniverse, cutCash, cutBorrow, dividends, splits, initialCapital,
-                          proportionalCost, timing, extraLagDays, startIndex, allowBorrowing, allowShort, wholeShares, spreadEstimator, spreadWindow,
+                          proportionalCost, timing, extraLagDays, startIndex, allowBorrowing, allowShort, wholeShares, sizing, spreadEstimator, spreadWindow,
                           spreadMinPairs, impactCoefficient, impactWindow, instruments, head(initialMarginTable, rows), head(maintenanceMarginTable, rows),
                           costPerUnit);
         const qb::AllocationConfig allocation = toAllocation(method, lookback, toPolicy(rebalance, rebalanceAnchor, triggers, minTrade, cooldown), covariance,
@@ -2569,7 +2598,7 @@ namespace
                          const std::optional<Array> &open, const std::optional<Array> &high, const std::optional<Array> &low, const std::optional<Array> &volume,
                          const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate, const py::object &dividends, const py::object &splits,
                          const py::object &universes, const py::object &factors, const py::object &groups, const py::object &fundamentals,
-                         std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares,
+                         std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares, const std::string &sizing,
                          const py::object &instruments, const std::optional<Array> &initialMarginTable, const std::optional<Array> &maintenanceMarginTable,
                          const py::object &costPerUnit, const py::object &futuresRoots, const py::object &rollDays,
                          double periodsPerYear, const Callback &progress, const Callback &cancel)
@@ -2580,7 +2609,7 @@ namespace
         const ScriptTables tables(universes, factors, groups, fundamentals, days.size(), days.size(), assets);
         const qs::ScriptPlan plan = qs::plan(*v.program, tables.data, assets, days, periodsPerYear);
         const Setup setup(dates, close, open, high, low, volume, tables.universe(plan.universe, days.size(), assets), cashRate, borrowRate, dividends, splits,
-                          initialCapital, plan.proportional_cost, timingName(plan.timing), plan.extra_lag_days, startIndex, allowBorrowing, allowShort, wholeShares,
+                          initialCapital, plan.proportional_cost, timingName(plan.timing), plan.extra_lag_days, startIndex, allowBorrowing, allowShort, wholeShares, sizing,
                           spreadName(plan.spread), plan.spread_window, plan.spread_min_pairs, impactOf(plan), plan.impact_window, instruments, initialMarginTable,
                           maintenanceMarginTable, costPerUnit);
         py::dict out = allocationRun(setup, plan.allocation, futuresRoots, rollDays, startIndex, periodsPerYear, progress, cancel);
@@ -2597,7 +2626,7 @@ namespace
                             const std::optional<Array> &volume, const std::optional<Array> &cashRate, const std::optional<Array> &borrowRate,
                             const py::object &dividends, const py::object &splits,
                             const py::object &universes, const py::object &factors, const py::object &groups, const py::object &fundamentals,
-                            std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares,
+                            std::size_t startIndex, bool allowBorrowing, bool allowShort, bool wholeShares, const std::string &sizing,
                             const py::object &instruments, const std::optional<Array> &initialMarginTable, const std::optional<Array> &maintenanceMarginTable,
                             const py::object &costPerUnit, const py::object &futuresRoots, const py::object &rollDays,
                             double periodsPerYear, const Callback &progress, const Callback &cancel)
@@ -2632,7 +2661,7 @@ namespace
         const Array cutClose = *head(std::optional<Array>(close), rows);
         const Setup setup(cutDates, cutClose, head(open, rows), head(high, rows), head(low, rows), head(volume, rows), tables.universe(plan.universe, rows, columns),
                           head(cashRate, rows), head(borrowRate, rows), dividends, splits, initialCapital, plan.proportional_cost, timingName(plan.timing),
-                          plan.extra_lag_days, startIndex, allowBorrowing, allowShort, wholeShares, spreadName(plan.spread), plan.spread_window,
+                          plan.extra_lag_days, startIndex, allowBorrowing, allowShort, wholeShares, sizing, spreadName(plan.spread), plan.spread_window,
                           plan.spread_min_pairs, impactOf(plan), plan.impact_window, instruments, head(initialMarginTable, rows),
                           head(maintenanceMarginTable, rows), costPerUnit);
         const std::optional<qb::FuturesBook> book = toFuturesBook(futuresRoots, rollDays);
@@ -2704,7 +2733,7 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("open") = py::none(), py::arg("high") = py::none(), py::arg("low") = py::none(), py::arg("volume") = py::none(),
           py::arg("cash_rate") = py::none(), py::arg("borrow_rate") = py::none(), py::arg("dividends") = py::none(), py::arg("splits") = py::none(),
           py::arg("universes") = py::none(), py::arg("factors") = py::none(), py::arg("groups") = py::none(), py::arg("fundamentals") = py::none(),
-          py::arg("start_index") = 0, py::arg("allow_borrowing") = false, py::arg("allow_short") = false, py::arg("whole_shares") = false,
+          py::arg("start_index") = 0, py::arg("allow_borrowing") = false, py::arg("allow_short") = false, py::arg("whole_shares") = false, py::arg("sizing") = "execution",
           py::arg("instruments") = py::none(), py::arg("initial_margin_table") = py::none(), py::arg("maintenance_margin_table") = py::none(),
           py::arg("cost_per_unit") = py::none(), py::arg("futures_roots") = py::none(), py::arg("roll_days_before_expiry") = py::none(),
           py::arg("periods_per_year") = 252.0, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
@@ -2724,7 +2753,7 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("open") = py::none(), py::arg("high") = py::none(), py::arg("low") = py::none(), py::arg("volume") = py::none(),
           py::arg("cash_rate") = py::none(), py::arg("borrow_rate") = py::none(), py::arg("dividends") = py::none(), py::arg("splits") = py::none(),
           py::arg("universes") = py::none(), py::arg("factors") = py::none(), py::arg("groups") = py::none(), py::arg("fundamentals") = py::none(),
-          py::arg("start_index") = 0, py::arg("allow_borrowing") = false, py::arg("allow_short") = false, py::arg("whole_shares") = false,
+          py::arg("start_index") = 0, py::arg("allow_borrowing") = false, py::arg("allow_short") = false, py::arg("whole_shares") = false, py::arg("sizing") = "execution",
           py::arg("instruments") = py::none(), py::arg("initial_margin_table") = py::none(), py::arg("maintenance_margin_table") = py::none(),
           py::arg("cost_per_unit") = py::none(), py::arg("futures_roots") = py::none(), py::arg("roll_days_before_expiry") = py::none(),
           py::arg("periods_per_year") = 252.0, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
@@ -2898,7 +2927,7 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("dividends") = py::none(), py::arg("splits") = py::none(),
           py::arg("covariance") = "ledoit_wolf", py::arg("expanding") = false, py::arg("min_weight") = 0.0, py::arg("max_weight") = 1.0,
           py::arg("timing") = "next_close", py::arg("extra_lag_days") = 0, py::arg("start_index") = 0, py::arg("allow_borrowing") = false,
-          py::arg("allow_short") = false, py::arg("whole_shares") = false,
+          py::arg("allow_short") = false, py::arg("whole_shares") = false, py::arg("sizing") = "execution",
           py::arg("spread_estimator") = py::none(), py::arg("spread_window") = 21, py::arg("spread_min_pairs") = 10,
           py::arg("impact_coefficient") = py::none(), py::arg("impact_window") = 21,
           py::arg("instruments") = py::none(), py::arg("initial_margin_table") = py::none(), py::arg("maintenance_margin_table") = py::none(),
@@ -2931,6 +2960,10 @@ PYBIND11_MODULE(quantbacktest, m)
           "impact_coefficient: None, or Y of the square-root impact (needs volume).\n"
           "allow_short: negative weights (min_weight < 0), with borrow_rate, the fee of each\n"
           "    period on the shares borrowed. whole_shares: orders rounded towards zero.\n"
+          "sizing: 'execution' (weights sized at the execution price, the default) or\n"
+          "    'decision_close': target = weight x (value - estimated costs) / (close x\n"
+          "    multiplier) at the close of the decision day, towards zero for whole shares\n"
+          "    and contracts; the order is the target minus the position then held.\n"
           "instruments: dict of lists, one entry per column (ADR-019): kind ('equity' or\n"
           "    'future'), multiplier, expiry (NaT for an equity), final_settlement,\n"
           "    initial_margin and maintenance_margin (fractions of the notional). For a future\n"
@@ -2961,7 +2994,7 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("dividends") = py::none(), py::arg("splits") = py::none(),
           py::arg("covariance") = "ledoit_wolf", py::arg("expanding") = false, py::arg("min_weight") = 0.0, py::arg("max_weight") = 1.0,
           py::arg("timing") = "next_close", py::arg("extra_lag_days") = 0, py::arg("start_index") = 0, py::arg("allow_borrowing") = false,
-          py::arg("allow_short") = false, py::arg("whole_shares") = false,
+          py::arg("allow_short") = false, py::arg("whole_shares") = false, py::arg("sizing") = "execution",
           py::arg("spread_estimator") = py::none(), py::arg("spread_window") = 21, py::arg("spread_min_pairs") = 10,
           py::arg("impact_coefficient") = py::none(), py::arg("impact_window") = 21,
           py::arg("instruments") = py::none(), py::arg("initial_margin_table") = py::none(), py::arg("maintenance_margin_table") = py::none(),
@@ -2978,6 +3011,10 @@ PYBIND11_MODULE(quantbacktest, m)
           "weights_by_asset and held_by_asset (with assets), untouched, reasons (cause, asset,\n"
           "observed, limit), held (weights held in the replay after that close), eligible,\n"
           "in_sample_sharpe, shrinkage, conventions (with decision), quality, build_info.\n"
+          "With sizing='decision_close', target_quantities (shares or contracts per column of\n"
+          "close, NaN = untouched) and target_quantities_by_asset (with assets, None =\n"
+          "untouched): the row of run_allocation's strategy shares after the execution, unless\n"
+          "its journal says why not; None otherwise.\n"
           "The positions in shares are those of run_allocation: result['strategy']['shares'].");
 
 #ifdef QB_HAS_HEDGING
@@ -3172,7 +3209,7 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("universe") = py::none(), py::arg("cash_rate") = py::none(), py::arg("borrow_rate") = py::none(),
           py::arg("dividends") = py::none(), py::arg("splits") = py::none(),
           py::arg("timing") = "next_close", py::arg("extra_lag_days") = 0, py::arg("start_index") = 0, py::arg("allow_borrowing") = false,
-          py::arg("allow_short") = false, py::arg("whole_shares") = false,
+          py::arg("allow_short") = false, py::arg("whole_shares") = false, py::arg("sizing") = "execution",
           py::arg("spread_estimator") = py::none(), py::arg("spread_window") = 21, py::arg("spread_min_pairs") = 10,
           py::arg("impact_coefficient") = py::none(), py::arg("impact_window") = 21,
           py::arg("instruments") = py::none(), py::arg("initial_margin_table") = py::none(), py::arg("maintenance_margin_table") = py::none(),
