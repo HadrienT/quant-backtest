@@ -296,7 +296,7 @@ namespace quantBacktest
         return probabilistic_sharpe_ratio(sharpe, expected_maximum_sharpe(trials, sharpe_deviation), skewness, kurtosis, observations);
     }
 
-    DeflatedSharpe deflated_sharpe_of_best(MatrixView returns)
+    DeflatedSharpe deflated_sharpe_of_best(MatrixView returns, Index other_trials)
     {
         requireTable(returns, 4);
         const Index columns = returns.cols();
@@ -317,9 +317,13 @@ namespace quantBacktest
         DeflatedSharpe out;
         out.best = best(sharpes);
         out.sharpe = sharpes[out.best];
-        out.trials = columns;
+        // N counts the trials without a column; V[{SR_n}] is that of the
+        // columns (eq. 2 of Bailey and Lopez de Prado 2014, issue #739).
+        out.columns = columns;
+        out.other_trials = other_trials;
+        out.trials = columns + other_trials;
         out.sharpe_deviation = defined.size() > 1 ? standard_deviation(defined) : 0.0;
-        out.expected_maximum = expected_maximum_sharpe(columns, out.sharpe_deviation);
+        out.expected_maximum = expected_maximum_sharpe(out.trials, out.sharpe_deviation);
         std::vector<Real> column(returns.rows());
         for (Index t = 0; t < returns.rows(); ++t)
         {

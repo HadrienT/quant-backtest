@@ -35,9 +35,12 @@ namespace quantBacktest
         Index best = 0;
         Real sharpe = 0.0;
         Real expected_maximum = 0.0;
-        /// Number of trials (the columns), and standard deviation of their
-        /// Sharpe ratios.
+        /// N, the number of trials: the columns plus the trials without a
+        /// column (`other_trials`). The standard deviation of the Sharpe
+        /// ratios, sqrt(V[{SR_n}]), is estimated on the columns only.
         Index trials = 0;
+        Index columns = 0;
+        Index other_trials = 0;
         Real sharpe_deviation = 0.0;
         /// The probability itself.
         Real deflated_sharpe_ratio = 0.0;
@@ -47,7 +50,19 @@ namespace quantBacktest
     /// (one row per period, one column per configuration tried), every column
     /// counting as one trial. Correlated configurations are fewer independent
     /// trials than their number: the result is then conservative.
-    DeflatedSharpe deflated_sharpe_of_best(MatrixView returns);
+    ///
+    /// `other_trials` are trials of the same selection whose returns are not
+    /// rows of the table (run on another window, issue #739 of
+    /// quant-modeling). They raise N in eq. 2 of Bailey and Lopez de Prado
+    /// (2014),
+    ///
+    ///     SR_0 = sqrt(V[{SR_n}]) [(1 - g) Z^-1(1 - 1/N) + g Z^-1(1 - 1/(N e))],
+    ///
+    /// with N = columns + other_trials, but do not enter V[{SR_n}]: the
+    /// variance of the Sharpe ratios is estimated on one sample, the table's
+    /// periods, so that it does not mix the sampling noise of windows of
+    /// other lengths.
+    DeflatedSharpe deflated_sharpe_of_best(MatrixView returns, Index other_trials = 0);
 
     struct BacktestOverfitting
     {
