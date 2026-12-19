@@ -220,9 +220,20 @@ namespace quantBacktest
     /// paper's recursion, which starts from p_(M) itself.
     HaircutSharpe haircut_sharpe_ratio(Real annual_sharpe, const HaircutConfig &config, const RunControl &control = {});
 
-    /// The same with the p-values of the other tests given, when every trial
-    /// is known (ADR-014): no simulation, `tests` is one plus their number.
-    HaircutSharpe haircut_sharpe_ratio(Real annual_sharpe, const HaircutConfig &config, std::span<const Real> other_p_values);
+    /// The same with the p-values of the other tests given, when the trials
+    /// are known (ADR-014), and `unobserved` more tests that were made but
+    /// have no p-value here (a trial of the family run on another window).
+    ///
+    /// The number of tests of the paper is every strategy tried: "assuming
+    /// that N other strategies have been tried", the N + 1 p-values are
+    /// adjusted together (Harvey and Liu 2015, "Sharpe Ratio Adjustment for a
+    /// New Strategy", p. 8). Hence M = 1 + given + unobserved for the three
+    /// adjustments, and `config.tests` is not read. The p-values not observed
+    /// are drawn from the model above, as the paper draws those it does not
+    /// see, and the median over the simulations is taken; with none, nothing
+    /// is simulated.
+    HaircutSharpe haircut_sharpe_ratio(Real annual_sharpe, const HaircutConfig &config, std::span<const Real> other_p_values, Index unobserved = 0,
+                                       const RunControl &control = {});
 
     // ---- Minimum backtest length ----
 

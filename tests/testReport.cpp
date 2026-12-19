@@ -2,6 +2,7 @@
 #include "quantBacktest/costs/cost_model.hpp"
 #include "quantBacktest/metrics/performance.hpp"
 #include "quantBacktest/report/strategy_report.hpp"
+#include "quantBacktest/validation/multiple_testing.hpp"
 #include "quantBacktest/validation/overfitting.hpp"
 
 #include "support/synthetic_market.hpp"
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <limits>
 #include <random>
+#include <regex>
 
 namespace quantBacktest
 {
@@ -443,8 +445,72 @@ namespace quantBacktest
         ASSERT_NE(w->figure("minimum_backtest_length"), nullptr);
         EXPECT_GT(w->figure("minimum_backtest_length")->value, a->figure("minimum_backtest_length")->value);
         EXPECT_NE(w->figure("minimum_backtest_length")->method.find("for 10 trials"), std::string::npos);
+        // So does the haircut Sharpe ratio (quant-modeling #767), on the same
+        // N: Bonferroni multiplies the p-value of the run by it. The expected
+        // value is recomputed from the run.
+        std::vector<Real> excess(run);
+        for (Index t = 0; t < rows; ++t)
+        {
+            excess[t] -= p.cash[t + 1];
+        }
+        HaircutConfig haircut;
+        haircut.observations = rows;
+        haircut.periods_per_year = 252.0;
+        haircut.tests = 10;
+        const HaircutSharpe ten = haircut_sharpe_ratio(sharpe_ratio(excess) * std::sqrt(252.0), haircut);
+        EXPECT_DOUBLE_EQ(w->figure("haircut_sharpe_ratio_bonferroni")->value, ten.bonferroni.sharpe);
+        EXPECT_LT(w->figure("haircut_sharpe_ratio_bonferroni")->value, a->figure("haircut_sharpe_ratio_bonferroni")->value);
+        EXPECT_NE(w->figure("haircut_sharpe_ratio_bhy")->method.find(", 10 tests"), std::string::npos);
+        EXPECT_NE(a->figure("haircut_sharpe_ratio_bhy")->method.find(", 4 tests"), std::string::npos);
+        // The clustering stays on the columns, and says it.
+        EXPECT_EQ(w->figure("effective_trials")->value, a->figure("effective_trials")->value);
+        EXPECT_NE(w->figure("effective_trials")->method.find("without the 6 trials on other windows"), std::string::npos);
+        EXPECT_EQ(a->figure("effective_trials")->method.find("other windows"), std::string::npos);
         // The walk-forward and the rest read the columns only.
         EXPECT_EQ(w->figure("probability_of_backtest_overfitting")->value, a->figure("probability_of_backtest_overfitting")->value);
+    }
+
+    // Issue #76: every count of the validation section agrees with its noun.
+    TEST(StrategyReport, CountsAgreeWithTheirNouns)
+    {
+        const Path p = path(600, 0.0004, 0.01, 21);
+        const std::vector<Real> run = simple_returns(p.value);
+        const Index rows = run.size();
+        std::mt19937_64 random(23);
+        std::normal_distribution<Real> z(0.0, 0.01);
+        std::vector<Real> trials;
+        for (const Real r : run)
+        {
+            trials.push_back(r);
+            trials.push_back(z(random));
+        }
+        ReportInputs in;
+        in.dates = p.dates;
+        in.value = p.value;
+        in.cash_rate = p.cash;
+        in.trials = MatrixView(trials.data(), rows, 2);
+        in.chosen_trial = 0;
+        const std::regex plural("(^|[^0-9.])1 (other )?(trials|columns|tests|periods|steps|paths|groups|splits|blocks|assets|factors)\\b");
+        for (const Index others : {Index{0}, Index{1}, Index{2}})
+        {
+            in.other_trials = others;
+            const StrategyReport report = strategy_report(in, config(50));
+            const ReportSection *s = report.section("validation");
+            for (const NamedEstimate &f : s->figures)
+            {
+                EXPECT_FALSE(std::regex_search(f.estimate.method + " | " + f.estimate.convention, plural))
+                    << f.name << ": " << f.estimate.method << " | " << f.estimate.convention;
+            }
+            for (const OmittedMetric &o : s->omitted)
+            {
+                EXPECT_FALSE(std::regex_search(o.reason, plural)) << o.name << ": " << o.reason;
+            }
+            if (others > 0)
+            {
+                const std::string &text = s->figure("trials")->convention;
+                EXPECT_NE(text.find(others == 1 ? "1 trial on other windows" : "2 trials on other windows"), std::string::npos) << text;
+            }
+        }
     }
 
     // Issue #63: each omission says why that figure is missing, not why

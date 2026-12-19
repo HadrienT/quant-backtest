@@ -1532,7 +1532,7 @@ namespace
     }
 
     py::dict haircutSharpe(double sharpe, std::size_t observations, double periodsPerYear, double autocorrelation, const py::object &tests,
-                           double correlation, std::size_t simulations, std::uint64_t seed, const std::optional<Array> &otherPValues, std::size_t threads)
+                           double correlation, std::size_t simulations, std::uint64_t seed, const std::optional<Array> &otherPValues, long long otherTrials, std::size_t threads)
     {
         qb::HaircutConfig config;
         config.observations = observations;
@@ -1543,19 +1543,29 @@ namespace
         config.seed = seed;
         config.threads = threads;
         qb::HaircutSharpe h;
+        if (otherTrials < 0)
+        {
+            throw qb::Error("'other_trials' must be a non-negative count");
+        }
         if (otherPValues)
         {
             if (!tests.is_none())
             {
                 throw qb::Error("give 'tests' or 'other_p_values', not both: with the p-values, the number of tests is one plus their number");
             }
-            h = qb::haircut_sharpe_ratio(sharpe, config, vector(*otherPValues, "other_p_values"));
+            const std::span<const double> given = vector(*otherPValues, "other_p_values");
+            const py::gil_scoped_release release;
+            h = qb::haircut_sharpe_ratio(sharpe, config, given, static_cast<std::size_t>(otherTrials));
         }
         else
         {
             if (tests.is_none())
             {
                 throw qb::Error("the haircut needs 'tests' (the number of tests, this one included) or 'other_p_values'");
+            }
+            if (otherTrials > 0)
+            {
+                throw qb::Error("'other_trials' goes with 'other_p_values': 'tests' already counts every test");
             }
             config.tests = py::cast<std::size_t>(tests);
             const py::gil_scoped_release release;
@@ -2525,8 +2535,12 @@ namespace
         std::vector<std::vector<std::uint8_t>> members;
         std::vector<std::string> factorNames;
         std::vector<std::vector<double>> factors;
+        // Empty for a factor given as one value per date.
+        std::vector<std::vector<qb::Date>> factorDates;
+        std::vector<std::vector<qb::Date>> factorAvailable;
         std::vector<std::string> groupNames;
         std::vector<std::vector<std::int64_t>> groups;
+        std::vector<bool> groupsByDate;
         std::vector<std::string> fundamentalNames;
         std::vector<std::vector<std::size_t>> fundamentalAssets;
         std::vector<std::vector<qb::Date>> fundamentalFiled;
@@ -2548,23 +2562,51 @@ namespace
             }
             for (const auto &[name, table] : dictOf(factorTables, "factors"))
             {
+                if (py::isinstance<py::tuple>(table) && py::len(table) == 3)
+                {
+                    const py::tuple parts = py::cast<py::tuple>(table);
+                    const std::string what = "factor \"" + name + "\"";
+                    std::vector<qb::Date> when = toDates(parts[0], what.c_str());
+                    const Array given = py::cast<Array>(parts[1]);
+                    const std::span<const double> values = vector(given, what.c_str());
+                    std::vector<qb::Date> available = toDates(parts[2], what.c_str());
+                    if (when.empty() || when.size() != values.size() || when.size() != available.size())
+                    {
+                        throw qb::Error("the factor \"" + name +
+                                        "\" given with its availability needs three arrays of the same length, not empty: dates, values, available_from");
+                    }
+                    factorNames.push_back(name);
+                    factors.emplace_back(values.begin(), values.end());
+                    factorDates.push_back(std::move(when));
+                    factorAvailable.push_back(std::move(available));
+                    continue;
+                }
                 const Array array = py::cast<Array>(table);
                 if (array.ndim() != 1 || static_cast<std::size_t>(array.shape(0)) != days)
                 {
-                    throw qb::Error("the factor \"" + name + "\" must be a one-dimensional array, one value per date");
+                    throw qb::Error("the factor \"" + name +
+                                    "\" must be a one-dimensional array, one value per date, or a tuple (dates, values, available_from)");
                 }
+                factorDates.emplace_back();
+                factorAvailable.emplace_back();
                 factorNames.push_back(name);
                 factors.emplace_back(array.data(), array.data() + rows);
             }
             for (const auto &[name, table] : dictOf(groupTables, "groups"))
             {
                 const auto array = py::cast<py::array_t<std::int64_t, py::array::c_style | py::array::forcecast>>(table);
-                if (array.ndim() != 1 || static_cast<std::size_t>(array.shape(0)) != assets)
+                const bool perAsset = array.ndim() == 1 && static_cast<std::size_t>(array.shape(0)) == assets;
+                const bool perDate =
+                    array.ndim() == 2 && static_cast<std::size_t>(array.shape(0)) == days && static_cast<std::size_t>(array.shape(1)) == assets;
+                if (!perAsset && !perDate)
                 {
-                    throw qb::Error("the groups \"" + name + "\" must be a one-dimensional array of integers, one per asset");
+                    throw qb::Error("the groups \"" + name +
+                                    "\" must be integers, a one-dimensional array (one per asset) or a two-dimensional one (one row per date and one "
+                                    "column per asset)");
                 }
                 groupNames.push_back(name);
-                groups.emplace_back(array.data(), array.data() + assets);
+                groupsByDate.push_back(perDate);
+                groups.emplace_back(array.data(), array.data() + (perDate ? rows * assets : assets));
             }
             for (const auto &[name, table] : dictOf(fundamentals, "fundamentals"))
             {
@@ -2584,11 +2626,11 @@ namespace
             }
             for (std::size_t k = 0; k < factorNames.size(); ++k)
             {
-                data.factors.push_back({factorNames[k], factors[k]});
+                data.factors.push_back({factorNames[k], factors[k], factorDates[k], factorAvailable[k]});
             }
             for (std::size_t k = 0; k < groupNames.size(); ++k)
             {
-                data.groups.push_back({groupNames[k], groups[k]});
+                data.groups.push_back({groupNames[k], groups[k], groupsByDate[k]});
             }
             for (std::size_t k = 0; k < fundamentalNames.size(); ++k)
             {
@@ -2665,9 +2707,15 @@ namespace
         return plan.impact_coefficient ? py::object(py::float_(*plan.impact_coefficient)) : py::object(py::none());
     }
 
-    // What every result of a script carries: its identity and its words.
-    void stamp(py::dict &out, const qs::Validation &v)
+    // What every result of a script carries: its identity and its words, and
+    // how it reads the factors given with their availability dates.
+    void stamp(py::dict &out, const qs::Validation &v, const qs::ScriptPlan &plan)
     {
+        if (!plan.factor_convention.empty())
+        {
+            py::dict conventions = out["conventions"];
+            conventions["factors"] = plan.factor_convention;
+        }
         out["fingerprint"] = v.fingerprint;
         out["canonical"] = v.canonical;
         out["read_back"] = v.read_back;
@@ -2707,7 +2755,7 @@ namespace
                           spreadName(plan.spread), plan.spread_window, plan.spread_min_pairs, impactOf(plan), plan.impact_window, instruments, initialMarginTable,
                           maintenanceMarginTable, costPerUnit);
         py::dict out = allocationRun(setup, plan.allocation, futuresRoots, rollDays, startIndex, periodsPerYear, progress, cancel);
-        stamp(out, v);
+        stamp(out, v, plan);
         const py::dict allocations = out["allocations"];
         const py::object first = allocations["dates"];
         out["first_decision"] = py::len(first) > 0 ? py::object(first[py::int_(0)]) : py::object(py::none());
@@ -2766,7 +2814,7 @@ namespace
             d = qb::decide_at(setup.market, plan.allocation, setup.backtest, control.get(), book ? &*book : nullptr);
         }
         py::dict out = decisionOutput(d, all, assets, plan.allocation.on_undefined);
-        stamp(out, v);
+        stamp(out, v, plan);
         return out;
     }
 
@@ -2959,6 +3007,10 @@ namespace
                           instruments, initialMarginTable, maintenanceMarginTable, costPerUnit);
         py::dict out = capacityOutput(setup, plan.allocation, grid, futuresRoots, rollDays, periodsPerYear, confidence, threads, progress, cancel);
         out["fingerprint"] = v.fingerprint;
+        if (!plan.factor_convention.empty())
+        {
+            out["convention"] = py::cast<std::string>(out["convention"]) + "; " + plan.factor_convention;
+        }
         return out;
     }
 
@@ -2987,6 +3039,10 @@ namespace
                           maintenanceMarginTable, costPerUnit);
         py::dict out = sensitivityOutput(setup, plan.allocation, costs, futuresRoots, rollDays, periodsPerYear, confidence, threads, progress, cancel);
         out["fingerprint"] = v.fingerprint;
+        if (!plan.factor_convention.empty())
+        {
+            out["convention"] = py::cast<std::string>(out["convention"]) + "; " + plan.factor_convention;
+        }
         return out;
     }
 
@@ -3056,8 +3112,12 @@ PYBIND11_MODULE(quantbacktest, m)
           "the calendar, the triggers, the execution and the costs; the call gives the data and\n"
           "what the account allows. An invalid script raises Error with every located error.\n\n"
           "universes: {name: bool array (dates, assets)}; the script's universe is one of them,\n"
-          "or 'all'. factors: {name: daily returns (dates,)}. groups: {name: int array (assets,),\n"
-          "negative for no group}. fundamentals: {name: (assets, filed dates, values)}, a value\n"
+          "or 'all'. factors: {name: daily returns (dates,)}, each read on its own day, or\n"
+          "{name: (dates, values, available_from)}, a value being read only from the date it\n"
+          "became available: a regression uses the last days of its window length available\n"
+          "on the decision day, and conventions['factors'] says from when it is stale. groups: {name: int array (assets,)\n"
+          "or (dates, assets), negative for no group}, the row of a day being the\n"
+          "classification in force at its close. fundamentals: {name: (assets, filed dates, values)}, a value\n"
           "being read only from its filing date on.");
 
     m.def("decide_strategy", &decideStrategy,
@@ -3167,8 +3227,10 @@ PYBIND11_MODULE(quantbacktest, m)
           "    (the haircut Sharpe ratio then counts the run as one more test).\n"
           "other_trials: trials of the family without a column of trials (run on a window\n"
           "    that does not cover the run's periods): they add to N in the expected maximum\n"
-          "    Sharpe ratio, the deflated Sharpe ratios and the minimum backtest length, not\n"
-          "    to the dispersion of the Sharpe ratios (Bailey and Lopez de Prado 2014, eq. 2).\n"
+          "    Sharpe ratio, the deflated Sharpe ratios and the minimum backtest length, and to\n"
+          "    the tests of the haircut Sharpe ratio (their p-values drawn from the model of\n"
+          "    Harvey, Liu and Zhu 2016); not to the dispersion of the Sharpe ratios (Bailey\n"
+          "    and Lopez de Prado 2014, eq. 2), nor to the clusters of effective_trials.\n"
           "crises: list of {name, start, end} (or tuples); None uses reference_crises(),\n"
           "    [] none. assets: the names of the columns of the exposure.\n"
           "bootstrap_replications, mean_block_length, seed: the stationary bootstrap of every\n"
@@ -3470,14 +3532,16 @@ PYBIND11_MODULE(quantbacktest, m)
           py::kw_only(),
           py::arg("observations"), py::arg("periods_per_year") = 12.0, py::arg("autocorrelation") = 0.0,
           py::arg("tests") = py::none(), py::arg("correlation") = 0.2, py::arg("simulations") = 5000, py::arg("seed") = 0,
-          py::arg("other_p_values") = py::none(), py::arg("threads") = 1,
+          py::arg("other_p_values") = py::none(), py::arg("other_trials") = 0, py::arg("threads") = 1,
           "Haircut Sharpe ratio of Harvey and Liu (2015): the annualised Sharpe ratio once its\n"
           "p-value is adjusted for the number of tests.\n\n"
           "sharpe: annualised; observations at periods_per_year; autocorrelation: first-order,\n"
           "to correct the annualisation (Lo 2002). Either tests (the total number, this one\n"
           "included; the others simulated from the model of Harvey, Liu and Zhu 2016 at the\n"
           "average correlation given) or other_p_values (the real p-values of the other\n"
-          "trials, no simulation).\n\n"
+          "trials, no simulation). other_trials, with other_p_values: trials made whose\n"
+          "p-values are not known (run on another window); they count as tests and their\n"
+          "p-values are simulated from the same model.\n\n"
           "Returns a dict: sharpe, corrected_sharpe, t_statistic, p_value, tests, and for\n"
           "bonferroni, holm, bhy and average: p_value, sharpe (the haircut Sharpe ratio),\n"
           "haircut (the share taken off).");

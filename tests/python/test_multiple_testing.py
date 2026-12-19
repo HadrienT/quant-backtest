@@ -48,6 +48,13 @@ def test_haircut_sharpe_reproduces_exhibit_5():
     assert h["holm"]["p_value"] == pytest.approx(0.409, abs=0.015)
     assert h["bhy"]["p_value"] == pytest.approx(0.169, abs=0.015)
     given = qb.haircut_sharpe(1.0, observations=120, other_p_values=np.full(99, 0.5))
+    wider = qb.haircut_sharpe(
+        1.0, observations=120, other_p_values=np.full(99, 0.5), other_trials=20
+    )
+    assert (given["tests"], wider["tests"]) == (100, 120)
+    assert wider["bonferroni"]["sharpe"] <= given["bonferroni"]["sharpe"]
+    with pytest.raises(qb.Error, match="already counts every test"):
+        qb.haircut_sharpe(1.0, observations=120, tests=100, other_trials=20)
     assert given["tests"] == 100
     with pytest.raises(qb.Error):
         qb.haircut_sharpe(1.0, observations=120)

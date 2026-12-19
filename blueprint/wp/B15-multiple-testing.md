@@ -71,7 +71,13 @@ Choices the papers leave open, and what was done:
 - **The haircut Sharpe ratio** simulates the other tests over 240 months, HLZ's sample. The paper
   does not give a length; 240 reproduces exhibit 5, while 120 (the strategy's length) gives a BHY
   p-value of 0.27 instead of 0.169. When the table of trials is known, the real p-values replace
-  the simulation (the report does this).
+  the simulation (the report does this). The number of tests is every strategy tried (Harvey & Liu
+  2015, p. 8: "assuming that N other strategies have been tried", the N + 1 p-values are adjusted
+  together). A trial of the family run on another window is one of them, so the report's haircut
+  counts the same N as the deflated Sharpe ratio (decision of HadrienT/quant-modeling#767); its
+  p-value is not known on the run's periods and is drawn from the model, as the paper does for the
+  tests it does not observe. The effective number of trials clusters returns on one window: it stays
+  on the aligned columns, and its figure says how many trials are left out.
 - **Effective number of trials**: the snippet of the paper's appendix is followed wherever it
   differs from the prose: the acceptance rule of the recursion, at most two clusters redone, and
   inverse-variance weights within a cluster. A cluster without dispersion of its silhouettes is

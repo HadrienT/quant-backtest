@@ -751,20 +751,35 @@ namespace quantBacktest
 
     HaircutSharpe haircut_sharpe_ratio(Real annualSharpe, const HaircutConfig &config, const RunControl &control)
     {
-        HaircutSharpe out = haircutBase(annualSharpe, config);
         if (config.tests == 0)
         {
             throw Error("the haircut needs at least one test");
         }
+        return haircut_sharpe_ratio(annualSharpe, config, {}, config.tests - 1, control);
+    }
+
+    HaircutSharpe haircut_sharpe_ratio(Real annualSharpe, const HaircutConfig &config, std::span<const Real> otherPValues, Index unobserved,
+                                       const RunControl &control)
+    {
+        HaircutSharpe out = haircutBase(annualSharpe, config);
+        std::vector<Real> known{out.p_value};
+        for (const Real v : otherPValues)
+        {
+            if (!(v >= 0.0 && v <= 1.0))
+            {
+                throw Error("a p-value must lie between 0 and 1");
+            }
+            known.push_back(v);
+        }
+        out.tests = known.size() + unobserved;
+        if (unobserved == 0)
+        {
+            finishHaircut(out, config, holmOf(known, 0), harveyLiuBhy(known, 0));
+            return out;
+        }
         if (!(config.correlation >= 0.0 && config.correlation < 1.0))
         {
             throw Error("the average correlation of the tests must lie in [0, 1)");
-        }
-        out.tests = config.tests;
-        if (config.tests == 1)
-        {
-            finishHaircut(out, config, out.p_value, out.p_value);
-            return out;
         }
         if (config.simulations == 0)
         {
@@ -781,17 +796,16 @@ namespace quantBacktest
         const Real degrees = months - 1.0;
         const Real shared = std::sqrt(config.correlation);
         const Real own = std::sqrt(1.0 - config.correlation);
-        const Index others = config.tests - 1;
         std::vector<Real> holm(config.simulations);
         std::vector<Real> bhy(config.simulations);
         parallel_for(config.simulations, std::max<Index>(config.threads, 1), control,
                      [&](Index s)
                      {
                          Random random(config.seed, s);
-                         std::vector<Real> p(config.tests);
-                         p[0] = out.p_value;
+                         std::vector<Real> p(out.tests);
+                         std::copy(known.begin(), known.end(), p.begin());
                          const Real common = random.normal();
-                         for (Index i = 1; i <= others; ++i)
+                         for (Index i = known.size(); i < p.size(); ++i)
                          {
                              const Real effect = random.uniform() < population.p0 ? 0.0 : -lambda * std::log1p(-random.uniform());
                              const Real t = effect / monthlyVolatility * std::sqrt(months) + shared * common + own * random.normal();
@@ -807,23 +821,6 @@ namespace quantBacktest
             return v.size() % 2 == 1 ? v[h] : 0.5 * (v[h - 1] + v[h]);
         };
         finishHaircut(out, config, median(holm), median(bhy));
-        return out;
-    }
-
-    HaircutSharpe haircut_sharpe_ratio(Real annualSharpe, const HaircutConfig &config, std::span<const Real> otherPValues)
-    {
-        HaircutSharpe out = haircutBase(annualSharpe, config);
-        std::vector<Real> p{out.p_value};
-        for (const Real v : otherPValues)
-        {
-            if (!(v >= 0.0 && v <= 1.0))
-            {
-                throw Error("a p-value must lie between 0 and 1");
-            }
-            p.push_back(v);
-        }
-        out.tests = p.size();
-        finishHaircut(out, config, holmOf(p, 0), harveyLiuBhy(p, 0));
         return out;
     }
 

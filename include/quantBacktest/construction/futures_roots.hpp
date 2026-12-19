@@ -65,7 +65,9 @@ namespace quantBacktest
     /// only reads rows up to its own day. The view holds the closes, the
     /// universe (a product is in it when its active contract is), the cash
     /// rate, the corporate actions of the equities, and the curve of each
-    /// product: its active contract and the next one, as closed that day.
+    /// product: its active contract and the next one, as closed that day. It
+    /// also says which column of the market is behind each of its columns on
+    /// each day (`MarketData::source`), for the tables given by column.
     class RootMarket
     {
       public:
@@ -93,6 +95,7 @@ namespace quantBacktest
         std::vector<Real> close_;
         std::vector<std::uint8_t> universe_;
         std::vector<CurvePoint> curve_;
+        std::vector<Index> source_;
         std::vector<Dividend> dividends_;
         std::vector<Split> splits_;
         MarketData data_;

@@ -225,6 +225,40 @@ namespace quantBacktest
         EXPECT_GT(among.bonferroni.haircut, 0.0);
     }
 
+    // Trials made but not observed on this sample (quant-modeling #767) are
+    // tests: M = 1 + the p-values given + them, and the p-values not given
+    // are drawn from the model of the paper.
+    TEST(HaircutSharpe, TrialsWithoutAPValueCountAsTests)
+    {
+        HaircutConfig config;
+        config.observations = 120;
+        config.periods_per_year = 12.0;
+        config.simulations = 2000;
+        config.seed = 3;
+        const std::vector<Real> given(4, 0.5);
+        const HaircutSharpe aligned = haircut_sharpe_ratio(1.0, config, given);
+        const HaircutSharpe none = haircut_sharpe_ratio(1.0, config, given, 0);
+        EXPECT_EQ(none.bhy.p_value, aligned.bhy.p_value);
+        const HaircutSharpe wider = haircut_sharpe_ratio(1.0, config, given, 15);
+        EXPECT_EQ(wider.tests, 20);
+        EXPECT_DOUBLE_EQ(wider.bonferroni.p_value, 20.0 * wider.p_value);
+        EXPECT_GT(wider.holm.p_value, aligned.holm.p_value);
+        EXPECT_LE(wider.holm.p_value, wider.bonferroni.p_value);
+        EXPECT_LT(wider.bonferroni.sharpe, aligned.bonferroni.sharpe);
+
+        // With no p-value given, it is the simulation of the paper, to the bit.
+        config.tests = 16;
+        const HaircutSharpe simulated = haircut_sharpe_ratio(1.0, config);
+        const HaircutSharpe unobserved = haircut_sharpe_ratio(1.0, config, {}, 15);
+        EXPECT_EQ(unobserved.tests, simulated.tests);
+        EXPECT_EQ(unobserved.holm.p_value, simulated.holm.p_value);
+        EXPECT_EQ(unobserved.bhy.p_value, simulated.bhy.p_value);
+
+        // Whatever the number of threads.
+        config.threads = 4;
+        EXPECT_EQ(haircut_sharpe_ratio(1.0, config, given, 15).bhy.p_value, wider.bhy.p_value);
+    }
+
     TEST(MinimumBacktestLength, ReproducesBaileyEtAl)
     {
         // Notices of the AMS 61(5), 2014, pp. 5-6: an in-sample Sharpe ratio

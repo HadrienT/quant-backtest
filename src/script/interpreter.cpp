@@ -13,6 +13,7 @@
 #include <memory>
 #include <numeric>
 #include <set>
+#include <tuple>
 
 namespace quantBacktest::script
 {
@@ -37,13 +38,101 @@ namespace quantBacktest::script
             std::vector<std::vector<Real>> value;
         };
 
+        // The groups of one name: one per asset, or a row of them per date.
+        struct Groups
+        {
+            std::span<const std::int64_t> group;
+            bool by_date = false;
+        };
+
+        // The returns of one factor: one per day of the market or, `dated`,
+        // the values published for each day with the date of publication.
+        struct Factor
+        {
+            struct Published
+            {
+                Index day = 0;
+                Date available = 0;
+                Real value = kNaN;
+            };
+
+            std::span<const Real> values;
+            bool dated = false;
+            // Sorted by day, then by date of publication; those of day k are
+            // at offsets[k] to offsets[k + 1].
+            std::vector<Published> published;
+            std::vector<Index> offsets;
+
+            // The return of day k as known on the date `known`.
+            Real at(Index k, Date known) const
+            {
+                if (!dated)
+                {
+                    return values[k];
+                }
+                for (Index j = offsets[k + 1]; j-- > offsets[k];)
+                {
+                    if (published[j].available <= known)
+                    {
+                        return published[j].value;
+                    }
+                }
+                return kNaN;
+            }
+        };
+
+        Factor published(const FactorSeries &f, std::span<const Date> dates)
+        {
+            if (f.dates.size() != f.values.size() || f.available.size() != f.values.size())
+            {
+                throw Error("the factor \"" + f.name + "\" needs as many dates, values and availability dates");
+            }
+            Factor out;
+            out.dated = true;
+            for (Index j = 0; j < f.values.size(); ++j)
+            {
+                if (f.available[j] < f.dates[j])
+                {
+                    throw Error("the factor \"" + f.name + "\" has a value of " + format_date(f.dates[j]) + " available from " + format_date(f.available[j]) +
+                                ", before its own day");
+                }
+                if (dates.empty() || f.dates[j] < dates.front() || f.dates[j] > dates.back() || f.available[j] > dates.back())
+                {
+                    continue; // never read on these dates
+                }
+                const auto day = std::lower_bound(dates.begin(), dates.end(), f.dates[j]);
+                if (*day != f.dates[j])
+                {
+                    throw Error("the factor \"" + f.name + "\" has a value of " + format_date(f.dates[j]) +
+                                ", which is not a date of the market: no return of an asset is aligned on it");
+                }
+                out.published.push_back({static_cast<Index>(day - dates.begin()), f.available[j], f.values[j]});
+            }
+            std::stable_sort(out.published.begin(), out.published.end(), [](const Factor::Published &a, const Factor::Published &b)
+                             { return a.day != b.day ? a.day < b.day : a.available < b.available; });
+            out.offsets.assign(dates.size() + 1, 0);
+            for (Index j = 0; j < out.published.size(); ++j)
+            {
+                const Factor::Published &p = out.published[j];
+                if (j > 0 && out.published[j - 1].day == p.day && out.published[j - 1].available == p.available)
+                {
+                    throw Error("the factor \"" + f.name + "\" holds two values of " + format_date(dates[p.day]) + " available from " + format_date(p.available));
+                }
+                ++out.offsets[p.day + 1];
+            }
+            std::partial_sum(out.offsets.begin(), out.offsets.end(), out.offsets.begin());
+            return out;
+        }
+
         // The tables of `ScriptData`, checked and indexed once.
+        // Their columns are those of the data, read through
+        // `MarketView::table_column`, never by an index of the view.
         struct Prepared
         {
             Index assets = 0;
             std::map<std::string, Filings> fundamentals;
-            std::map<std::string, std::span<const Real>> factors;
-            std::map<std::string, std::span<const std::int64_t>> groups;
+            std::map<std::string, Factor> factors;
+            std::map<std::string, Groups> groups;
             std::map<std::string, std::span<const std::uint8_t>> universes;
         };
 
@@ -58,10 +147,11 @@ namespace quantBacktest::script
             return out.empty() ? "none" : out;
         }
 
-        // `days` is the length of the data, which the tables must have; absent,
-        // their length is not checked (an evaluation on one view).
-        Prepared prepare(const ScriptData &data, Index assets, std::optional<Index> days)
+        // `dates` are those of the market. The tables must have their length
+        // if `whole`; otherwise it is not checked (an evaluation on one view).
+        Prepared prepare(const ScriptData &data, Index assets, std::span<const Date> dates, bool whole)
         {
+            const std::optional<Index> days = whole ? std::optional<Index>(dates.size()) : std::nullopt;
             Prepared p;
             p.assets = assets;
             for (const FundamentalTable &t : data.fundamentals)
@@ -102,22 +192,32 @@ namespace quantBacktest::script
             }
             for (const FactorSeries &f : data.factors)
             {
-                if (days && f.values.size() != *days)
+                const bool dated = !f.dates.empty() || !f.available.empty();
+                if (!dated && days && f.values.size() != *days)
                 {
                     throw Error("the factor \"" + f.name + "\" holds " + std::to_string(f.values.size()) + " values for " + std::to_string(*days) + " dates");
                 }
-                if (!p.factors.emplace(f.name, f.values).second)
+                Factor factor;
+                factor.values = f.values;
+                if (!p.factors.emplace(f.name, dated ? published(f, dates) : std::move(factor)).second)
                 {
                     throw Error("the factor \"" + f.name + "\" is given twice");
                 }
             }
             for (const GroupTable &g : data.groups)
             {
-                if (g.group.size() != assets)
+                if (g.by_date)
+                {
+                    if (days && g.group.size() != *days * assets)
+                    {
+                        throw Error("the groups \"" + g.name + "\" must hold one group per date and asset");
+                    }
+                }
+                else if (g.group.size() != assets)
                 {
                     throw Error("the groups \"" + g.name + "\" hold " + std::to_string(g.group.size()) + " values for " + std::to_string(assets) + " assets");
                 }
-                if (g.name == "universe" || !p.groups.emplace(g.name, g.group).second)
+                if (g.name == "universe" || !p.groups.emplace(g.name, Groups{g.group, g.by_date}).second)
                 {
                     throw Error("the groups \"" + g.name + "\" are given twice, or take the name universe");
                 }
@@ -170,6 +270,70 @@ namespace quantBacktest::script
             }
         }
 
+        const Node &declaredIn(const Program &program, std::string_view name)
+        {
+            for (const std::vector<Declared> *table : {&program.signals, &program.scores})
+            {
+                for (const Declared &d : *table)
+                {
+                    if (d.name == name)
+                    {
+                        return d.expression;
+                    }
+                }
+            }
+            throw Error("the script declares no signal or score '" + std::string(name) + "'");
+        }
+
+        bool isRegression(const Node &n)
+        {
+            return n.kind == Node::Kind::Call && (n.text == "beta" || n.text == "shrunk_beta" || n.text == "residual_volatility");
+        }
+
+        // The names of the factors a node reads, through the signals it names.
+        void factorsRead(const Node &node, const Program &program, const std::string &op, std::set<std::string> &names)
+        {
+            if (node.kind == Node::Kind::String && (op == "factor" || op == "residual_volatility"))
+            {
+                names.insert(node.text);
+            }
+            if (node.kind == Node::Kind::Reference)
+            {
+                factorsRead(declaredIn(program, node.text), program, "", names);
+            }
+            if (node.expansion)
+            {
+                factorsRead(*node.expansion, program, "", names);
+                return;
+            }
+            for (const auto &[name, value] : node.arguments)
+            {
+                factorsRead(value, program, node.kind == Node::Kind::Call ? node.text : op, names);
+            }
+            for (const Node &item : node.items)
+            {
+                factorsRead(item, program, op, names);
+            }
+        }
+
+        bool anyDated(const std::set<std::string> &names, const Prepared &data)
+        {
+            return std::any_of(names.begin(), names.end(), [&](const std::string &name)
+                               { return data.factors.at(name).dated; });
+        }
+
+        // The daily returns the regression `n` needs.
+        Index regressionDays(const Node &n)
+        {
+            if (n.text == "shrunk_beta")
+            {
+                // Those of the volatilities, and the three-day returns of the
+                // correlation, which start two days before its window.
+                return std::max(static_cast<Index>(n.argument("volatility").number), static_cast<Index>(n.argument("correlation").number) + 2);
+            }
+            return static_cast<Index>(n.argument("window").number);
+        }
+
         // A value of the evaluator: a number for a series, one per asset for
         // a cross-section or a mask (1 or 0).
         struct Value
@@ -185,38 +349,48 @@ namespace quantBacktest::script
         {
           public:
             Evaluator(const Program &program, const Prepared &data, const MarketView &market, Real periodsPerYear)
-                : program_(program), data_(data), market_(market), ppy_(periodsPerYear), assets_(market.assets()) {}
+                : program_(program), data_(data), market_(market), ppy_(periodsPerYear), assets_(market.assets())
+            {
+                if (data.assets != market.table_assets())
+                {
+                    throw Error("the tables of the script describe " + std::to_string(data.assets) + " assets, and the market holds " +
+                                std::to_string(market.table_assets()));
+                }
+                dated_ = std::any_of(data.factors.begin(), data.factors.end(), [](const auto &f)
+                                     { return f.second.dated; });
+            }
 
             const Node &declared(std::string_view name) const
             {
-                for (const std::vector<Declared> *table : {&program_.signals, &program_.scores})
-                {
-                    for (const Declared &d : *table)
-                    {
-                        if (d.name == name)
-                        {
-                            return d.expression;
-                        }
-                    }
-                }
-                throw Error("the script declares no signal or score '" + std::string(name) + "'");
+                return declaredIn(program_, name);
             }
 
-            Value eval(const Node &node, Index s)
+            Value eval(const Node &node, Index s) { return eval(node, s, s); }
+
+            // The value of day s as known on day `known`, not before s. They
+            // differ only for a series that reads a factor published with a
+            // lag: a regression on day `known` reads its past values with what
+            // has been published since. A cross-section is always the one a
+            // desk would have computed on its own day.
+            Value eval(const Node &node, Index s, Index known)
             {
+                if (!dated_)
+                {
+                    known = s;
+                }
                 if (node.expansion)
                 {
-                    return eval(*node.expansion, s);
+                    return eval(*node.expansion, s, known);
                 }
                 if (node.kind == Node::Kind::Reference)
                 {
-                    const auto key = std::make_pair(node.text, s);
+                    const auto key = std::make_tuple(node.text, s, known);
                     const auto found = memo_.find(key);
                     if (found != memo_.end())
                     {
                         return found->second;
                     }
-                    Value v = eval(declared(node.text), s);
+                    Value v = eval(declared(node.text), s, known);
                     memo_.emplace(key, v);
                     return v;
                 }
@@ -225,9 +399,9 @@ namespace quantBacktest::script
                     case Node::Kind::Number:
                         return scalar(node.number);
                     case Node::Kind::Operator:
-                        return operation(node, s);
+                        return operation(node, s, known);
                     case Node::Kind::Call:
-                        return call(node, s);
+                        return call(node, s, known);
                     default:
                         throw Error(located(node.at, "internal: this value cannot be evaluated"));
                 }
@@ -282,6 +456,18 @@ namespace quantBacktest::script
                 {
                     return back(day, node.argument("lag"));
                 }
+                if (isRegression(node) && onPublished(node))
+                {
+                    // The window ends on the last day whose factor values are
+                    // known: it starts earlier than its length says.
+                    const std::optional<Sample> sample = sampleOf(node, day, regressionDays(node));
+                    if (!sample)
+                    {
+                        return kBefore;
+                    }
+                    const auto first = static_cast<std::int64_t>(sample->days.front());
+                    return op == "residual_volatility" ? first - 1 : std::min(first - 1, reach(node.argument("to"), first));
+                }
                 if (op == "volatility" || op == "ewma_volatility" || op == "residual_volatility")
                 {
                     return s - static_cast<std::int64_t>(node.argument("window").number);
@@ -293,7 +479,7 @@ namespace quantBacktest::script
                 }
                 if (op == "shrunk_beta")
                 {
-                    const std::int64_t w = shrunkBetaDays(node);
+                    const auto w = static_cast<std::int64_t>(regressionDays(node));
                     return std::min(s - w, reach(node.argument("to"), s - w + 1));
                 }
                 if (op == "ts_momentum")
@@ -319,14 +505,6 @@ namespace quantBacktest::script
                     child(value, s);
                 }
                 return earliest;
-            }
-
-            // The daily returns a shrunk beta reads: those of the
-            // volatilities, and the three-day returns of the correlation,
-            // which start two days before its window.
-            static std::int64_t shrunkBetaDays(const Node &n)
-            {
-                return std::max(static_cast<std::int64_t>(n.argument("volatility").number), static_cast<std::int64_t>(n.argument("correlation").number) + 2);
             }
 
             // The sizes of time-series momentum on day s (Moskowitz, Ooi and
@@ -394,29 +572,104 @@ namespace quantBacktest::script
             }
 
           private:
+            // The days a regression reads and the returns of its factors on
+            // them, one vector per factor.
+            struct Sample
+            {
+                std::vector<Index> days;
+                std::vector<std::vector<Real>> factors;
+            };
+
+            // True when a factor of the regression has availability dates.
+            bool onPublished(const Node &n) const
+            {
+                if (!dated_)
+                {
+                    return false;
+                }
+                std::set<std::string> names;
+                factorsRead(n, program_, "", names);
+                return anyDated(names, data_);
+            }
+
+            // The sample of a regression on day s, oldest day first: the
+            // `length` days that end on s or, when a factor has availability
+            // dates, the last `length` days on which every factor has a value
+            // known on s. Nothing when there are not that many days, or when a
+            // factor without availability dates has no value on one of them.
+            std::optional<Sample> sampleOf(const Node &n, Index s, Index length)
+            {
+                std::vector<const Factor *> series;
+                if (n.text == "residual_volatility")
+                {
+                    for (const Node &name : n.argument("factors").items)
+                    {
+                        series.push_back(&data_.factors.at(name.text));
+                    }
+                }
+                const Index count = series.empty() ? 1 : series.size();
+                const bool skips = onPublished(n);
+                Sample out;
+                out.factors.resize(count);
+                std::vector<Real> row(count);
+                for (Index k = s; k > 0 && out.days.size() < length; --k)
+                {
+                    for (Index j = 0; j < count; ++j)
+                    {
+                        row[j] = series.empty() ? eval(n.argument("to"), k, s).number : series[j]->at(k, market_.date(s));
+                    }
+                    if (std::any_of(row.begin(), row.end(), [](Real x)
+                                    { return is_missing(x); }))
+                    {
+                        if (skips)
+                        {
+                            continue;
+                        }
+                        return std::nullopt;
+                    }
+                    out.days.push_back(k);
+                    for (Index j = 0; j < count; ++j)
+                    {
+                        out.factors[j].push_back(row[j]);
+                    }
+                }
+                if (out.days.size() < length)
+                {
+                    return std::nullopt;
+                }
+                std::reverse(out.days.begin(), out.days.end());
+                for (std::vector<Real> &factor : out.factors)
+                {
+                    std::reverse(factor.begin(), factor.end());
+                }
+                return out;
+            }
+
             // The beta of Frazzini and Pedersen (2014), section 3.1:
             // beta_ts = rho sigma_i / sigma_m, the volatilities those of the
             // daily log returns over `volatility` (sample, n - 1), rho the
             // correlation of the overlapping three-day log returns over
             // `correlation`; then beta = shrink beta_ts + (1 - shrink). NaN
             // without every return of the windows. The paper accepts 120 and
-            // 750 valid days; here none may be missing.
+            // 750 valid days; here none may be missing. With a factor published
+            // with a lag, the days are the last ones whose values are known.
             Value shrunkBeta(const Node &n, Index s)
             {
                 Value out = cross();
-                const auto days = static_cast<Index>(shrunkBetaDays(n));
-                if (s < days)
+                const Index days = regressionDays(n);
+                const std::optional<Sample> sample = sampleOf(n, s, days);
+                if (!sample)
                 {
                     return out;
                 }
                 const auto volatility = static_cast<Index>(n.argument("volatility").number);
                 const auto correlation = static_cast<Index>(n.argument("correlation").number);
-                // Daily log returns from s - days + 1 to s, oldest first.
+                // Daily log returns of the sample, oldest first.
                 std::vector<Real> market(days);
                 for (Index k = 0; k < days; ++k)
                 {
-                    const Real m = eval(n.argument("to"), s - days + 1 + k).number;
-                    if (is_missing(m) || !(m > -1.0))
+                    const Real m = sample->factors.front()[k];
+                    if (!(m > -1.0))
                     {
                         return out;
                     }
@@ -449,7 +702,7 @@ namespace quantBacktest::script
                 std::vector<Real> asset(days);
                 for (Index i = 0; i < assets_; ++i)
                 {
-                    if (!window(s, days, i, r_))
+                    if (!returnsOn(sample->days, i, r_))
                     {
                         continue;
                     }
@@ -589,21 +842,38 @@ namespace quantBacktest::script
                 return true;
             }
 
-            std::vector<std::int64_t> groupsOf(const Node &group) const
+            // The daily total returns on the given days.
+            bool returnsOn(const std::vector<Index> &days, Index i, std::vector<Real> &out) const
+            {
+                out.clear();
+                for (const Index k : days)
+                {
+                    const Real r = dailyReturn(k, i);
+                    if (is_missing(r))
+                    {
+                        return false;
+                    }
+                    out.push_back(r);
+                }
+                return true;
+            }
+
+            // The group of each asset on day s.
+            std::vector<std::int64_t> groupsOf(const Node &group, Index s) const
             {
                 if (group.text == "universe")
                 {
                     return std::vector<std::int64_t>(assets_, 0);
                 }
-                const std::span<const std::int64_t> table = data_.groups.at(group.text);
-                return {table.begin(), table.end()};
+                const Groups &g = data_.groups.at(group.text);
+                return market_.table_row<std::int64_t>(g.group, s, -1, g.by_date);
             }
 
             // The assets of each group that take part in a cross-section on
             // day s: in the universe, in a group, with a defined value.
             std::map<std::int64_t, std::vector<Index>> members(const std::vector<Real> &x, const Node &group, Index s) const
             {
-                const std::vector<std::int64_t> ids = groupsOf(group);
+                const std::vector<std::int64_t> ids = groupsOf(group, s);
                 std::map<std::int64_t, std::vector<Index>> out;
                 for (Index i = 0; i < assets_; ++i)
                 {
@@ -768,7 +1038,7 @@ namespace quantBacktest::script
                 return out;
             }
 
-            Value call(const Node &n, Index s)
+            Value call(const Node &n, Index s, Index known)
             {
                 const std::string &op = n.text;
                 Value out = cross();
@@ -889,11 +1159,13 @@ namespace quantBacktest::script
                     {
                         return x.type == Type::Series ? scalar(kNaN) : out;
                     }
-                    Value sum = eval(x, static_cast<Index>(first));
+                    const auto at = [&](Index k)
+                    { return eval(x, k, x.type == Type::Series ? known : k); };
+                    Value sum = at(static_cast<Index>(first));
                     const auto count = static_cast<Real>(s - static_cast<Index>(first) + 1);
                     for (Index k = static_cast<Index>(first) + 1; k <= s; ++k)
                     {
-                        const Value v = eval(x, k);
+                        const Value v = at(k);
                         sum.number += v.number;
                         for (Index i = 0; i < sum.values.size(); ++i)
                         {
@@ -915,7 +1187,7 @@ namespace quantBacktest::script
                     {
                         return x.type == Type::Series ? scalar(kNaN) : (x.type == Type::Mask ? mask() : out);
                     }
-                    return eval(x, static_cast<Index>(at));
+                    return eval(x, static_cast<Index>(at), x.type == Type::Series ? known : static_cast<Index>(at));
                 }
                 if (op == "rank" || op == "zscore" || op == "demean" || op == "winsorize" || op == "neutralize")
                 {
@@ -988,13 +1260,18 @@ namespace quantBacktest::script
                     const Date today = market_.date(s);
                     for (Index i = 0; i < assets_; ++i)
                     {
-                        const std::vector<Date> &filed = f.filed[i];
+                        const Index column = market_.table_column(s, i);
+                        if (column == npos)
+                        {
+                            continue;
+                        }
+                        const std::vector<Date> &filed = f.filed[column];
                         // The latest filing on or before the day: one made
                         // after it is not known yet.
                         const auto it = std::upper_bound(filed.begin(), filed.end(), today);
                         if (it != filed.begin())
                         {
-                            out.values[i] = f.value[i][static_cast<Index>(it - filed.begin()) - 1];
+                            out.values[i] = f.value[column][static_cast<Index>(it - filed.begin()) - 1];
                         }
                     }
                     return out;
@@ -1005,17 +1282,16 @@ namespace quantBacktest::script
                 }
                 if (op == "factor")
                 {
-                    (void)market_.date(s); // through the view: never after the day
-                    return scalar(data_.factors.at(n.argument("name").text)[s]);
+                    // Through the view: never after the day.
+                    return scalar(data_.factors.at(n.argument("name").text).at(s, market_.date(known)));
                 }
                 if (op == "membership")
                 {
-                    const std::span<const std::uint8_t> members = data_.universes.at(n.argument("name").text);
+                    const std::vector<std::uint8_t> members = market_.table_row<std::uint8_t>(data_.universes.at(n.argument("name").text), s, 0);
                     Value m = mask();
-                    (void)market_.date(s); // through the view: never after the day
                     for (Index i = 0; i < assets_; ++i)
                     {
-                        m.values[i] = members[s * assets_ + i] != 0 ? 1.0 : 0.0;
+                        m.values[i] = members[i] != 0 ? 1.0 : 0.0;
                     }
                     return m;
                 }
@@ -1042,14 +1318,19 @@ namespace quantBacktest::script
                 const Date first = market_.date(0);
                 for (Index i = 0; i < assets_; ++i)
                 {
-                    const std::vector<Date> &filed = f.filed[i];
+                    const Index column = market_.table_column(day, i);
+                    if (column == npos)
+                    {
+                        continue;
+                    }
+                    const std::vector<Date> &filed = f.filed[column];
                     const auto it = std::upper_bound(filed.begin(), filed.end(), date);
                     if (it == filed.begin() || *(it - 1) < first)
                     {
                         continue;
                     }
                     const Date when = *(it - 1);
-                    Real shares = f.value[i][static_cast<Index>(it - filed.begin()) - 1];
+                    Real shares = f.value[column][static_cast<Index>(it - filed.begin()) - 1];
                     for (Index k = day + 1; k-- > 0 && market_.date(k) >= when;)
                     {
                         shares *= market_.split_ratio(k, i);
@@ -1061,46 +1342,19 @@ namespace quantBacktest::script
 
             // Least squares of the daily excess total returns of each asset on
             // the factors (beta: one series, its slope; residual volatility:
-            // the annualised standard deviation of the residuals).
+            // the annualised standard deviation of the residuals), both taken
+            // on the days of the sample.
             Value regression(const Node &n, Index s)
             {
                 Value out = cross();
-                const auto length = static_cast<Index>(n.argument("window").number);
-                if (s < length)
+                const Index length = regressionDays(n);
+                const std::optional<Sample> sample = sampleOf(n, s, length);
+                if (!sample)
                 {
                     return out;
                 }
-                std::vector<std::vector<Real>> factors;
-                if (n.text == "beta")
-                {
-                    factors.emplace_back();
-                    for (Index k = s - length + 1; k <= s; ++k)
-                    {
-                        factors.back().push_back(eval(n.argument("to"), k).number);
-                    }
-                }
-                else
-                {
-                    for (const Node &name : n.argument("factors").items)
-                    {
-                        factors.emplace_back();
-                        const std::span<const Real> series = data_.factors.at(name.text);
-                        for (Index k = s - length + 1; k <= s; ++k)
-                        {
-                            (void)market_.date(k); // through the view: never after the day
-                            factors.back().push_back(series[k]);
-                        }
-                    }
-                }
+                const std::vector<std::vector<Real>> &factors = sample->factors;
                 const Index f = factors.size();
-                for (const std::vector<Real> &series : factors)
-                {
-                    if (std::any_of(series.begin(), series.end(), [](Real x)
-                                    { return is_missing(x); }))
-                    {
-                        return out;
-                    }
-                }
                 Eigen::MatrixXd design(static_cast<Eigen::Index>(length), static_cast<Eigen::Index>(f + 1));
                 for (Index k = 0; k < length; ++k)
                 {
@@ -1118,13 +1372,13 @@ namespace quantBacktest::script
                 Eigen::VectorXd y(static_cast<Eigen::Index>(length));
                 for (Index i = 0; i < assets_; ++i)
                 {
-                    if (!window(s, length, i, r_))
+                    if (!returnsOn(sample->days, i, r_))
                     {
                         continue;
                     }
                     for (Index k = 0; k < length; ++k)
                     {
-                        y(static_cast<Eigen::Index>(k)) = r_[k] - market_.cash_rate(s - length + 1 + k);
+                        y(static_cast<Eigen::Index>(k)) = r_[k] - market_.cash_rate(sample->days[k]);
                     }
                     const Eigen::VectorXd coefficients = qr.solve(y);
                     if (n.text == "beta")
@@ -1138,13 +1392,13 @@ namespace quantBacktest::script
                 return out;
             }
 
-            Value operation(const Node &n, Index s)
+            Value operation(const Node &n, Index s, Index known)
             {
                 const std::string &op = n.text;
                 std::vector<Value> operands;
                 for (const Node &item : n.items)
                 {
-                    operands.push_back(eval(item, s));
+                    operands.push_back(eval(item, s, known));
                 }
                 if (op == "not")
                 {
@@ -1241,7 +1495,9 @@ namespace quantBacktest::script
             const MarketView &market_;
             Real ppy_;
             Index assets_;
-            std::map<std::pair<std::string, Index>, Value> memo_;
+            // A factor has availability dates.
+            bool dated_ = false;
+            std::map<std::tuple<std::string, Index, Index>, Value> memo_;
             std::vector<Real> r_;
         };
 
@@ -1490,11 +1746,91 @@ namespace quantBacktest::script
             return static_cast<Index>(n.number);
         }
 
+        // A regression on a factor published with a lag waits for its window;
+        // one that never gets it is an error, not a run without a decision.
+        void requirePublishedDays(const Node &node, const Program &program, const Prepared &data, std::span<const Date> dates)
+        {
+            if (node.expansion)
+            {
+                requirePublishedDays(*node.expansion, program, data, dates);
+                return;
+            }
+            if (isRegression(node))
+            {
+                std::set<std::string> names;
+                factorsRead(node, program, "", names);
+                if (anyDated(names, data))
+                {
+                    Index known = 0;
+                    for (Index k = 0; k < dates.size(); ++k)
+                    {
+                        known += std::none_of(names.begin(), names.end(), [&](const std::string &name)
+                                              { return is_missing(data.factors.at(name).at(k, dates.back())); })
+                                     ? 1
+                                     : 0;
+                    }
+                    const Index needed = regressionDays(node);
+                    if (known < needed)
+                    {
+                        throw Error(located(node.at, node.text + " needs " + std::to_string(needed) + " days whose factor values are available, and on " +
+                                                         format_date(dates.back()) + ", the last date of the data, there are " + std::to_string(known)));
+                    }
+                }
+            }
+            for (const auto &[name, value] : node.arguments)
+            {
+                requirePublishedDays(value, program, data, dates);
+            }
+            for (const Node &item : node.items)
+            {
+                requirePublishedDays(item, program, data, dates);
+            }
+        }
+
+        // How the factors given with their availability dates are read.
+        std::string factorConvention(const std::set<std::string> &names, const Prepared &data, std::span<const Date> dates)
+        {
+            std::string text;
+            for (const std::string &name : names)
+            {
+                const Factor &f = data.factors.at(name);
+                if (!f.dated)
+                {
+                    continue;
+                }
+                // The last day with a value, and when it first had one.
+                const auto last = std::find_if(f.published.rbegin(), f.published.rend(), [](const Factor::Published &p)
+                                               { return !is_missing(p.value); });
+                if (last == f.published.rend())
+                {
+                    text += "; \"" + name + "\": no value available on these dates";
+                    continue;
+                }
+                const auto first = std::find_if(f.published.begin() + static_cast<std::ptrdiff_t>(f.offsets[last->day]), f.published.end(),
+                                                [](const Factor::Published &p)
+                                                { return !is_missing(p.value); });
+                text += "; \"" + name + "\": the last value is of " + format_date(dates[last->day]) + ", available from " + format_date(first->available);
+                const auto after = std::upper_bound(dates.begin(), dates.end(), first->available);
+                if (after != dates.end())
+                {
+                    text += ": from " + format_date(*after) + " on the regressions are stale, they reuse the window that ends on " + format_date(dates[last->day]) +
+                            " at the latest";
+                }
+            }
+            if (text.empty())
+            {
+                return text;
+            }
+            return "a factor return is read from the date it became available, and a regression uses the last days of its window length whose values were "
+                   "available on the decision day, the returns of the assets taken on the same days" +
+                   text;
+        }
+
     } // namespace
 
     ScriptPlan plan(const Program &program, const ScriptData &data, Index assets, std::span<const Date> dates, Real periodsPerYear)
     {
-        Prepared prepared = prepare(data, assets, dates.size());
+        Prepared prepared = prepare(data, assets, dates, true);
         if (program.universe != "all" && prepared.universes.count(program.universe) == 0)
         {
             throw Error(located(program.universe_at, "the data hold no universe \"" + program.universe + "\" (given: " + namesOf(prepared.universes) + ")"));
@@ -1514,6 +1850,26 @@ namespace quantBacktest::script
         }
 
         ScriptPlan out;
+        std::set<std::string> factors;
+        const auto read = [&](const Node &node)
+        {
+            factorsRead(node, program, "", factors);
+            requirePublishedDays(node, program, prepared, dates);
+        };
+        for (const Declared &d : program.signals)
+        {
+            read(d.expression);
+        }
+        for (const Declared &d : program.scores)
+        {
+            read(d.expression);
+        }
+        read(program.portfolio);
+        for (const Node &o : program.overlays)
+        {
+            read(o);
+        }
+        out.factor_convention = factorConvention(factors, prepared, dates);
         out.universe = program.universe;
         AllocationConfig &a = out.allocation;
         const Node &p = program.portfolio;
@@ -1649,8 +2005,9 @@ namespace quantBacktest::script
                 }
                 else
                 {
-                    const std::span<const std::int64_t> groups = prepared.groups.at(o.argument("by").text);
-                    a.neutral.sectors.assign(groups.begin(), groups.end());
+                    const Groups &groups = prepared.groups.at(o.argument("by").text);
+                    a.neutral.sectors.assign(groups.group.begin(), groups.group.end());
+                    a.neutral.sectors_by_date = groups.by_date;
                 }
             }
             else if (o.text == "max_gross")
@@ -1720,7 +2077,7 @@ namespace quantBacktest::script
 
         Prepared prepared(const ScriptData &data, const MarketView &market)
         {
-            return prepare(data, market.assets(), std::nullopt);
+            return prepare(data, market.table_assets(), market.dates(), false);
         }
 
     } // namespace

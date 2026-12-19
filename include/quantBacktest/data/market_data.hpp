@@ -1,6 +1,7 @@
 #ifndef QUANTBACKTEST_DATA_MARKET_DATA_HPP
 #define QUANTBACKTEST_DATA_MARKET_DATA_HPP
 
+#include "quantBacktest/core/error.hpp"
 #include "quantBacktest/core/types.hpp"
 
 #include <cstdint>
@@ -140,6 +141,14 @@ namespace quantBacktest
         /// by `RootMarket` for the products a strategy over futures sees
         /// (B12). Empty for any other market.
         std::span<const CurvePoint> curve;
+        /// Optional, row-major like the tables: for each date and column, the
+        /// column of the caller's data behind it, or `npos` for none that day.
+        /// Set by `RootMarket`, whose columns are not those of the data (an
+        /// equity is its own column, a product its active contract), with
+        /// `source_assets` the number of columns of the data. Empty: each
+        /// column is its own.
+        std::span<const Index> source;
+        Index source_assets = 0;
 
         bool is_future(Index asset) const noexcept { return !instruments.empty() && instruments[asset].kind == InstrumentKind::Future; }
         Real multiplier(Index asset) const noexcept { return instruments.empty() ? 1.0 : instruments[asset].multiplier; }
@@ -221,6 +230,41 @@ namespace quantBacktest
         /// market has none (an equity, or a market of contracts).
         CurvePoint curve(Index s, Index asset) const;
 
+        /// Number of columns of a table the caller gives beside the prices (a
+        /// universe, the groups, the fundamentals): those of the data, which
+        /// are not `assets()` when the view shows futures products.
+        Index table_assets() const noexcept { return source_.empty() ? assets_ : source_assets_; }
+        /// The column of such a table that describes `asset` on day s, `npos`
+        /// for none. Every reader of these tables goes through it: an index
+        /// of this view is not an index of theirs (issue #77).
+        Index table_column(Index s, Index asset) const
+        {
+            const Index row = checked(s);
+            return source_.empty() ? asset : source_[row * assets_ + asset];
+        }
+        /// What such a table says of each asset of the view on day s, `none`
+        /// for an asset without a column that day. The table has one row per
+        /// date, or a single one for every date unless `by_date`.
+        template <class T>
+        std::vector<T> table_row(std::span<const T> table, Index s, T none, bool by_date = true) const
+        {
+            const Index first = by_date ? checked(s) * table_assets() : 0;
+            if (table.size() < first + table_assets())
+            {
+                throw Error("a table by asset has no row for " + format_date(date(s)));
+            }
+            std::vector<T> row(assets_, none);
+            for (Index i = 0; i < assets_; ++i)
+            {
+                const Index column = table_column(s, i);
+                if (column != npos)
+                {
+                    row[i] = table[first + column];
+                }
+            }
+            return row;
+        }
+
         std::span<const Dividend> dividends() const noexcept { return events_->dividends_through(day_); }
         std::span<const Split> splits() const noexcept { return events_->splits_through(day_); }
         Real split_ratio(Index s, Index asset) const { return events_->split_ratio(checked(s), asset); }
@@ -241,6 +285,8 @@ namespace quantBacktest
         std::span<const std::uint8_t> universe_;
         std::span<const Real> cash_rate_;
         std::span<const CurvePoint> curve_;
+        std::span<const Index> source_;
+        Index source_assets_;
         const EventIndex *events_;
     };
 

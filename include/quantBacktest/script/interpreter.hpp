@@ -27,20 +27,38 @@ namespace quantBacktest::script
         std::span<const Real> value;
     };
 
-    /// The daily return of a factor, one value per date of the market.
+    /// The daily return of a factor, in one of two forms (issue #68).
+    ///
+    /// Without `dates` and `available`: one value per date of the market, read
+    /// as a close is, on its own day.
+    ///
+    /// With them: one row per value, its day, the value and the date from
+    /// which it was available (its publication). A decision on day s reads a
+    /// value only if it was available on s; a day given again with a later
+    /// date is a revision, read from that date on. A regression then uses the
+    /// last days of its window length whose values were available on s, the
+    /// returns of the assets taken on the same days. A NaN is no value. Days
+    /// outside the dates of the market are not read; one between them that is
+    /// not a date of the market is an error, no return being aligned on it.
     struct FactorSeries
     {
         std::string name;
         std::span<const Real> values;
+        std::span<const Date> dates = {};
+        std::span<const Date> available = {};
     };
 
-    /// A group of each asset (a sector), one per asset; a negative group is
-    /// "no group": the asset is left out of the cross-sections taken within
-    /// those groups.
+    /// A group of each asset (a sector); a negative group is "no group": the
+    /// asset is left out of the cross-sections taken within those groups.
     struct GroupTable
     {
         std::string name;
+        /// One per asset for the whole run or, `by_date`, one per date and
+        /// asset, row-major: a classification that changes over time. The row
+        /// of a day is the classification in force at its close, and only the
+        /// rows up to the decision day are read (issue #69).
         std::span<const std::int64_t> group;
+        bool by_date = false;
     };
 
     /// The members of a universe, one flag per date and asset, row-major.
@@ -76,6 +94,10 @@ namespace quantBacktest::script
         Index spread_min_pairs = 10;
         std::optional<Real> impact_coefficient;
         Index impact_window = 21;
+        /// For the factors given with their availability dates: how they are
+        /// read, and from when the regressions reuse their last window. Empty
+        /// when the script reads none.
+        std::string factor_convention;
     };
 
     /// Turns a checked program into what the engine runs, against the data it

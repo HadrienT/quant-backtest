@@ -183,6 +183,124 @@ def test_fundamentals_factors_and_groups_are_read_point_in_time():
         )
 
 
+LOW_IDIOSYNCRATIC = """strategy "Low idiosyncratic volatility"
+universe all
+schedule rebalance monthly
+signal x = low_idiosyncratic_volatility(["mkt_rf"], 60d)
+portfolio long_short(x, long=top 25%, window=21d)
+"""
+
+
+def test_factors_may_carry_the_date_they_became_available():
+    """Issue #68: (dates, values, available_from), as French publishes."""
+    dates, close, *_ = market(assets=16, seed=6)
+    values = np.random.default_rng(7).normal(0.0, 0.01, len(dates))
+
+    def run(factor, **kwargs):
+        return qb.run_strategy(
+            LOW_IDIOSYNCRATIC,
+            dates,
+            close,
+            initial_capital=1e6,
+            factors={"mkt_rf": factor},
+            **kwargs,
+        )
+
+    plain = run(values)
+    assert "factors" not in plain["conventions"]
+    same_day = run((dates, values, dates))
+    assert np.array_equal(plain["strategy"]["value"], same_day["strategy"]["value"])
+
+    # Published 40 days late, the last value 60 rows before the end.
+    late = (dates[:-60], values[:-60], dates[:-60] + np.timedelta64(40, "D"))
+    result = run(late)
+    words = result["conventions"]["factors"]
+    assert f"the last value is of {dates[-61]}" in words
+    assert "on the regressions are stale" in words
+    assert result["allocations"]["dates"][-1] > late[2][-1]
+    assert result["first_decision"] > plain["first_decision"]
+    report = qb.strategy_report(
+        result, bootstrap_replications=0, mean_block_length=5.0, seed=1
+    )
+    assert report["identity"]["conventions"]["factors"] == words
+
+    # A value published after as_of cannot move the decision.
+    record = result["allocations"]
+    k = len(record["dates"]) // 2
+    as_of = record["dates"][k]
+    hidden = (late[0] <= as_of) & (late[2] > as_of)
+    assert hidden.any()
+    for changed in (late[1], np.where(late[2] > as_of, 0.5, late[1])):
+        decision = qb.decide_strategy(
+            LOW_IDIOSYNCRATIC,
+            dates,
+            close,
+            as_of=as_of,
+            initial_capital=1e6,
+            factors={"mkt_rf": (late[0], changed, late[2])},
+        )
+        assert np.array_equal(decision["weights"], record["weights"][k])
+    assert "factors" in decision["conventions"]
+    curve = qb.strategy_cost_sensitivity(
+        LOW_IDIOSYNCRATIC,
+        dates,
+        close,
+        initial_capital=1e6,
+        proportional_costs=[0.0, 0.001],
+        factors={"mkt_rf": late},
+    )
+    assert curve["convention"].endswith(words)
+    with pytest.raises(qb.Error, match="three arrays of the same length"):
+        run((dates, values[:-1], dates))
+    with pytest.raises(qb.Error, match="before its own day"):
+        run((dates, values, dates - np.timedelta64(1, "D")))
+
+
+SECTORS = """strategy "Sector neutral momentum"
+universe all
+schedule rebalance monthly
+signal mom = rank(momentum(3m, 5d)) within sector
+portfolio rank_weights(mom, window=21d)
+overlay neutral(sector, by=sector), max_weight(30%)
+"""
+
+
+def test_groups_may_change_over_time():
+    """Issue #69: a dates x assets table of groups, read on the decision day."""
+    dates, close, *_ = market(assets=24, seed=5)
+    fixed = np.arange(24) % 3
+    later = np.arange(24) // 8
+    account = dict(
+        initial_capital=1e6,
+        allow_short=True,
+        borrow_rate=np.full(len(dates), 0.01 / 252.0),
+    )
+    once = qb.run_strategy(SECTORS, dates, close, groups={"sector": fixed}, **account)
+    table = np.tile(fixed, (len(dates), 1))
+    same = qb.run_strategy(SECTORS, dates, close, groups={"sector": table}, **account)
+    assert np.array_equal(once["strategy"]["value"], same["strategy"]["value"])
+
+    # A reclassification moves the decisions from its date on, none before.
+    decided = once["allocations"]["dates"]
+    k = len(decided) // 2
+    change = int(np.searchsorted(dates, decided[k])) + 1
+    table[change:] = later
+    moved = qb.run_strategy(SECTORS, dates, close, groups={"sector": table}, **account)
+    weights, before = (r["allocations"]["weights"] for r in (moved, once))
+    assert np.array_equal(weights[: k + 1], before[: k + 1])
+    assert not np.array_equal(weights[k + 1], before[k + 1])
+    net = [np.abs(weights[k + 1 :][:, later == g].sum(axis=1)).max() for g in range(3)]
+    assert max(net) < 1e-13
+    for day in (decided[k], decided[k + 1]):
+        decision = qb.decide_strategy(
+            SECTORS, dates, close, as_of=day, groups={"sector": table}, **account
+        )
+        row = list(decided).index(day)
+        assert np.array_equal(decision["weights"], weights[row])
+    with pytest.raises(qb.Error, match="one row per date"):
+        qb.run_strategy(SECTORS, dates, close, groups={"sector": table.T}, **account)
+
+
 NAMED_VALUE = """strategy "Value, Novy-Marx lag"
 universe all
 schedule rebalance monthly

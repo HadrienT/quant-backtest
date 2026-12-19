@@ -72,17 +72,24 @@ namespace quantBacktest::script
             // Another figure filed with the same filings.
             std::vector<Real> fundamentalValue2;
             std::vector<std::int64_t> sector;
+            // Not empty: the groups change over time, one row per date, and
+            // this table is given in place of `sector` (issue #69).
+            std::vector<std::int64_t> sectorByDate;
             std::vector<std::uint8_t> half;
+            // Not empty: the factors are given with the date each value became
+            // available (issue #68), one row per date of `factorDates`.
+            std::vector<Date> factorDates;
+            std::vector<Date> factorAvailable;
 
             ScriptData data() const
             {
                 ScriptData d;
-                d.factors = {{"mkt_rf", factor}, {"smb", factor2}};
+                d.factors = {{"mkt_rf", factor, factorDates, factorAvailable}, {"smb", factor2, factorDates, factorAvailable}};
                 d.fundamentals = {{"book_equity", fundamentalAsset, fundamentalFiled, fundamentalValue},
                                   {"shares_outstanding", fundamentalAsset, fundamentalFiled, fundamentalValue2},
                                   {"gross_profit", fundamentalAsset, fundamentalFiled, fundamentalValue},
                                   {"total_assets", fundamentalAsset, fundamentalFiled, fundamentalValue2}};
-                d.groups = {{"sector", sector}};
+                d.groups = {sectorByDate.empty() ? GroupTable{"sector", sector} : GroupTable{"sector", sectorByDate, true}};
                 d.universes = {{"half", half}};
                 return d;
             }
@@ -120,6 +127,47 @@ namespace quantBacktest::script
             return t;
         }
 
+        // A classification that moves: every 40 days each asset changes group,
+        // and some are in none for a while.
+        Tables withMovingSectors(Tables t, Index days, Index assets)
+        {
+            for (Index d = 0; d < days; ++d)
+            {
+                for (Index i = 0; i < assets; ++i)
+                {
+                    const Index k = d / 40 + i;
+                    t.sectorByDate.push_back(k % 11 == 10 ? -1 : static_cast<std::int64_t>((k + k / 5) % 3));
+                }
+            }
+            return t;
+        }
+
+        // The factors published in batches, as Kenneth French's library is: the
+        // values of `batch` days come out together, `lag` days after the last.
+        Tables withPublishedFactors(Tables t, const testing::SyntheticMarket &m, Index batch, Index lag)
+        {
+            t.factorDates = m.dates;
+            t.factorAvailable.clear();
+            for (Index d = 0; d < m.days; ++d)
+            {
+                const Index out = (d / batch + 1) * batch - 1 + lag;
+                t.factorAvailable.push_back(out < m.days ? m.dates[out] : m.dates.back() + static_cast<Date>(out));
+            }
+            return t;
+        }
+
+        const std::vector<std::string> &regressions()
+        {
+            static const std::vector<std::string> all{
+                "beta(to=factor(\"mkt_rf\"), window=40d)",
+                "beta(to=factor(\"mkt_rf\") + factor(\"smb\"), window=40d)",
+                "residual_volatility([\"mkt_rf\", \"smb\"], 40d)",
+                "low_idiosyncratic_volatility([\"mkt_rf\", \"smb\"], 30d)",
+                "shrunk_beta(factor(\"mkt_rf\"), volatility=30d, correlation=40d, shrink=0.6)",
+            };
+            return all;
+        }
+
         // Every value of the market and of the tables after day t changed,
         // and filings made after day t added or changed.
         void scrambleAfter(testing::SyntheticMarket &m, Tables &t, Index day, std::uint64_t seed)
@@ -135,6 +183,11 @@ namespace quantBacktest::script
                         (*table)[m.at(d, i)] *= u(rng);
                     }
                     t.half[d * m.assets + i] ^= 1;
+                    if (!t.sectorByDate.empty())
+                    {
+                        std::int64_t &g = t.sectorByDate[d * m.assets + i];
+                        g = (g + 2) % 3;
+                    }
                 }
                 t.factor[d] = u(rng) - 1.0;
                 t.factor2[d] = u(rng) - 1.0;
@@ -161,6 +214,30 @@ namespace quantBacktest::script
                 t.fundamentalValue.push_back(u(rng));
                 t.fundamentalValue2.push_back(u(rng));
             }
+        }
+
+        // A market whose daily total returns are planted: `ret(t, i)`, the
+        // closes compounding them, no dividend, open, high and low at the
+        // close.
+        template <class Return>
+        testing::SyntheticMarket plantedMarket(Index days, Index assets, Return ret)
+        {
+            testing::MarketOptions options;
+            options.dividends = false;
+            testing::SyntheticMarket m = testing::makeMarket(days, assets, 1, options);
+            for (Index i = 0; i < assets; ++i)
+            {
+                Real price = 100.0;
+                for (Index t = 0; t < days; ++t)
+                {
+                    price *= t == 0 ? 1.0 : 1.0 + ret(t, i);
+                    for (std::vector<Real> *table : {&m.open, &m.high, &m.low, &m.close})
+                    {
+                        (*table)[m.at(t, i)] = price;
+                    }
+                }
+            }
+            return m;
         }
 
         // One use of each operator that runs in B11, as the signal `a`, and
@@ -285,6 +362,201 @@ namespace quantBacktest::script
                 }
                 EXPECT_TRUE(defined) << name << " on day " << day;
             }
+        }
+    }
+
+    // Issue #69: a reclassification dated after the day cannot move what is
+    // read on it, for every operator taken within groups.
+    TEST(ScriptInterpreter, GroupsByDateAreReadOnTheirDay)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(260, 12, 7);
+        const Tables tables = withMovingSectors(makeTables(market, 8), market.days, market.assets);
+        const std::vector<Use> within{
+            {"rank(total_return()) within sector", Type::Cross},
+            {"zscore(volume(), within=sector)", Type::Cross},
+            {"winsorize(total_return(), 30%, within=sector)", Type::Cross},
+            {"demean(price(), within=sector)", Type::Cross},
+            {"neutralize(total_return(), by=sector)", Type::Cross},
+            {"top(total_return(), 30%, within=sector)", Type::Mask},
+            {"bottom(volume(), 1, within=sector)", Type::Mask},
+            {"quantile(price(), 2, of=2, within=sector)", Type::Mask},
+            {"lag(rank(price(), within=sector), 1m)", Type::Cross},
+            {"moving_average(demean(price(), within=sector), 60d)", Type::Cross},
+        };
+        for (const Use &use : within)
+        {
+            const Program p = compiled(scriptFor(use));
+            for (const Index day : {Index{120}, Index{199}, Index{258}})
+            {
+                const std::vector<Real> before = valuesAt(p, market, tables, day, use.type);
+                testing::SyntheticMarket other = market;
+                Tables otherTables = tables;
+                scrambleAfter(other, otherTables, day, day);
+                EXPECT_TRUE(identical(before, valuesAt(p, other, otherTables, day, use.type))) << use.expression << " on day " << day;
+            }
+        }
+        // The row of the day is the one read: the group means are zero within
+        // the classification in force that day, not within another day's.
+        const Program demeaned = compiled(scriptFor({"demean(price(), within=sector)", Type::Cross}));
+        for (const Index day : {Index{39}, Index{40}, Index{200}})
+        {
+            const std::vector<Real> x = valuesAt(demeaned, market, tables, day, Type::Cross);
+            const std::span<const std::int64_t> today = std::span<const std::int64_t>(tables.sectorByDate).subspan(day * market.assets, market.assets);
+            std::map<std::int64_t, Real> sums;
+            std::map<std::int64_t, Real> levels;
+            for (Index i = 0; i < market.assets; ++i)
+            {
+                ASSERT_EQ(std::isnan(x[i]), today[i] < 0);
+                if (today[i] >= 0)
+                {
+                    sums[today[i]] += x[i];
+                    levels[today[i]] += market.close[market.at(day, i)];
+                }
+            }
+            ASSERT_GT(sums.size(), 1u);
+            for (const auto &[group, sum] : sums)
+            {
+                // Rounding of the sum of at most 12 prices.
+                EXPECT_LE(std::abs(sum), 12.0 * std::numeric_limits<Real>::epsilon() * levels[group]);
+            }
+        }
+    }
+
+    // Issue #68: a factor value whose availability date is after the day
+    // cannot move what is read on it, even when its own date is before.
+    TEST(ScriptInterpreter, AFactorIsReadFromTheDateItBecameAvailable)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(260, 9, 7);
+        const Tables tables = withPublishedFactors(makeTables(market, 8), market, 20, 25);
+        std::vector<std::string> expressions = regressions();
+        expressions.push_back("lag(beta(factor(\"mkt_rf\"), 40d), 10d)");
+        expressions.push_back("moving_average(beta(factor(\"mkt_rf\"), 40d), 10d)");
+        expressions.push_back("beta(to=moving_average(lag(factor(\"mkt_rf\"), 2d), 3d), window=40d)");
+        expressions.push_back("price() * lag(factor(\"mkt_rf\"), 60d)");
+        for (const std::string &expression : expressions)
+        {
+            const Program p = compiled(scriptFor({expression.c_str(), Type::Cross}));
+            for (const Index day : {Index{150}, Index{199}, Index{258}})
+            {
+                const std::vector<Real> before = valuesAt(p, market, tables, day, Type::Cross);
+                EXPECT_FALSE(std::any_of(before.begin(), before.end(), [](Real x)
+                                         { return std::isnan(x); }))
+                    << expression << " on day " << day;
+                testing::SyntheticMarket other = market;
+                Tables unpublished = tables;
+                scrambleAfter(other, unpublished, day, day);
+                Index past = 0;
+                for (Index d = 0; d <= day; ++d)
+                {
+                    if (tables.factorAvailable[d] > market.dates[day])
+                    {
+                        unpublished.factor[d] = 0.5;
+                        unpublished.factor2[d] = -0.5;
+                        ++past;
+                    }
+                }
+                ASSERT_GE(past, 25u); // values of days before the decision
+                EXPECT_TRUE(identical(before, valuesAt(p, other, unpublished, day, Type::Cross))) << expression << " on day " << day;
+            }
+        }
+        // A lagged beta is the one computed on its own day, with what had been
+        // published then: not with the values published since.
+        const Program beta = compiled(scriptFor({"beta(factor(\"mkt_rf\"), 40d)", Type::Cross}));
+        const Program lagged = compiled(scriptFor({"lag(beta(factor(\"mkt_rf\"), 40d), 10d)", Type::Cross}));
+        for (Index day = 150; day < 190; ++day)
+        {
+            EXPECT_TRUE(identical(valuesAt(lagged, market, tables, day, Type::Cross), valuesAt(beta, market, tables, day - 10, Type::Cross))) << day;
+        }
+        // The value of the day itself is not known on it.
+        const Program today = compiled(scriptFor({"factor(\"mkt_rf\")", Type::Series}));
+        EXPECT_TRUE(std::isnan(valuesAt(today, market, tables, 200, Type::Series).front()));
+    }
+
+    // The regression reads the returns of the assets on the days of the
+    // factor: published `lag` days late, it is the regression of `lag` days
+    // earlier, bit for bit; published on its day, it is the plain form.
+    TEST(ScriptInterpreter, APublicationLagMovesTheWholeWindow)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(260, 9, 7);
+        const Tables plain = makeTables(market, 8);
+        const Index lag = 30;
+        Tables late = plain;
+        late.factorDates = market.dates;
+        for (Index d = 0; d < market.days; ++d)
+        {
+            late.factorAvailable.push_back(d + lag < market.days ? market.dates[d + lag] : market.dates.back() + 1);
+        }
+        Tables sameDay = plain;
+        sameDay.factorDates = market.dates;
+        sameDay.factorAvailable = market.dates;
+        // A value of a day given twice is a revision, read from its own date.
+        Tables revised = sameDay;
+        for (Index d = 0; d < market.days; ++d)
+        {
+            revised.factor.push_back(revised.factor[d] + 0.001 * static_cast<Real>(d % 3));
+            revised.factor2.push_back(revised.factor2[d]);
+            revised.factorDates.push_back(market.dates[d]);
+            revised.factorAvailable.push_back(market.dates[200]);
+        }
+        for (Index d = 200; d < market.days; ++d)
+        {
+            revised.factorAvailable[market.days + d] = market.dates[d] + 400;
+        }
+        const ScriptData data = late.data();
+        for (const std::string &expression : regressions())
+        {
+            const Program p = compiled(scriptFor({expression.c_str(), Type::Cross}));
+            for (const Index day : {Index{100}, Index{199}, Index{258}})
+            {
+                EXPECT_TRUE(identical(valuesAt(p, market, late, day, Type::Cross), valuesAt(p, market, plain, day - lag, Type::Cross))) << expression;
+                EXPECT_TRUE(identical(valuesAt(p, market, sameDay, day, Type::Cross), valuesAt(p, market, plain, day, Type::Cross))) << expression;
+            }
+            EXPECT_TRUE(identical(valuesAt(p, market, revised, 199, Type::Cross), valuesAt(p, market, plain, 199, Type::Cross))) << expression;
+            EXPECT_FALSE(identical(valuesAt(p, market, revised, 200, Type::Cross), valuesAt(p, market, plain, 200, Type::Cross))) << expression;
+            // The earliest day read moves with the window, and the warm-up
+            // waits for enough published days.
+            const MarketData m = market.data();
+            const EventIndex events(m);
+            const MarketView view(m, events, 150);
+            const MarketView earlier(m, events, 150 - lag);
+            EXPECT_EQ(reach(p, "a", view, data), reach(p, "a", earlier, plain.data())) << expression;
+            EXPECT_LT(reach(p, "a", MarketView(m, events, 50), data), 0) << expression;
+        }
+    }
+
+    // A day without a value (a hole, or a NaN) is left out of the window, for
+    // the factor and for the assets: the planted slope is recovered exactly.
+    TEST(ScriptInterpreter, ADayWithoutAFactorValueIsLeftOutOfTheWindow)
+    {
+        const Index days = 200;
+        Tables t = makeTables(testing::makeMarket(days, 4, 3), 5);
+        const std::vector<Real> factor = t.factor;
+        const testing::SyntheticMarket market =
+            plantedMarket(days, 4, [&](Index d, Index i)
+                          { return (0.5 + 0.5 * static_cast<Real>(i)) * factor[d]; });
+        t.factor.clear();
+        t.factor2.clear();
+        for (Index d = 0; d < days; ++d)
+        {
+            if (d % 7 == 3)
+            {
+                continue;
+            }
+            t.factor.push_back(d % 7 == 5 ? std::numeric_limits<Real>::quiet_NaN() : factor[d]);
+            t.factor2.push_back(factor[d]);
+            t.factorDates.push_back(market.dates[d]);
+            t.factorAvailable.push_back(market.dates[d] + 45);
+        }
+        const Program p = compiled(scriptFor({"beta(factor(\"mkt_rf\"), 40d)", Type::Cross}));
+        MarketData data = market.data();
+        data.cash_rate = {};
+        const EventIndex events(data);
+        const std::vector<Real> beta = evaluate(p, "a", MarketView(data, events, 180), t.data(), 252.0);
+        for (Index i = 0; i < 4; ++i)
+        {
+            // Each return carries the rounding of a ratio of prices, 1e-16 on
+            // a factor of 1e-2: 1e-14 relative.
+            EXPECT_NEAR(beta[i], 0.5 + 0.5 * static_cast<Real>(i), 1e-13);
         }
     }
 
@@ -574,30 +846,6 @@ namespace quantBacktest::script
             return out;
         }
 
-        // A market whose daily total returns are planted: `ret(t, i)`, the
-        // closes compounding them, no dividend, open, high and low at the
-        // close.
-        template <class Return>
-        testing::SyntheticMarket plantedMarket(Index days, Index assets, Return ret)
-        {
-            testing::MarketOptions options;
-            options.dividends = false;
-            testing::SyntheticMarket m = testing::makeMarket(days, assets, 1, options);
-            for (Index i = 0; i < assets; ++i)
-            {
-                Real price = 100.0;
-                for (Index t = 0; t < days; ++t)
-                {
-                    price *= t == 0 ? 1.0 : 1.0 + ret(t, i);
-                    for (std::vector<Real> *table : {&m.open, &m.high, &m.low, &m.close})
-                    {
-                        (*table)[m.at(t, i)] = price;
-                    }
-                }
-            }
-            return m;
-        }
-
         Index dayOf(const testing::SyntheticMarket &market, Date date)
         {
             return static_cast<Index>(std::find(market.dates.begin(), market.dates.end(), date) - market.dates.begin());
@@ -717,6 +965,62 @@ namespace quantBacktest::script
             EXPECT_NEAR(gross, 2.0, 1e-13);
         }
         EXPECT_GT(before, 0.05);
+    }
+
+    // Issue #69: with a classification by date, a portfolio is neutral to the
+    // sectors of each decision day; and a table that never moves gives, bit
+    // for bit, the run of the one-per-asset form.
+    TEST(ScriptInterpreter, SectorNeutralityFollowsTheClassificationOfTheDay)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(400, 24, 41);
+        const std::string text = "strategy \"t\"\nuniverse all\nschedule rebalance monthly\nsignal mom = rank(momentum(3m, 5d)) within sector\n"
+                                 "portfolio rank_weights(mom, window=21d)\noverlay neutral(sector, by=sector), max_weight(30%)\n";
+        const Tables fixed = makeTables(market, 42);
+        const Tables moving = withMovingSectors(fixed, market.days, market.assets);
+        const ShortRun run = runShort(market, moving, text);
+        ASSERT_GT(run.history.size(), 5u);
+        Real withFirstRow = 0.0;
+        for (const AllocationRecord &r : run.history)
+        {
+            const Index day = dayOf(market, r.date);
+            std::map<std::int64_t, Real> net;
+            std::map<std::int64_t, Real> stale;
+            for (Index i = 0; i < market.assets; ++i)
+            {
+                const std::int64_t g = moving.sectorByDate[day * market.assets + i];
+                if (g >= 0)
+                {
+                    net[g] += r.weights[i];
+                }
+                stale[moving.sectorByDate[i]] += r.weights[i];
+            }
+            ASSERT_EQ(net.size(), 3u);
+            for (const auto &[group, weight] : net)
+            {
+                EXPECT_LE(std::abs(weight), 1e-13); // as TheNeutralitiesHoldOnEveryRebalancing
+            }
+            for (const auto &[group, weight] : stale)
+            {
+                withFirstRow = std::max(withFirstRow, std::abs(weight));
+            }
+        }
+        EXPECT_GT(withFirstRow, 0.01);
+
+        Tables repeated = fixed;
+        for (Index d = 0; d < market.days; ++d)
+        {
+            repeated.sectorByDate.insert(repeated.sectorByDate.end(), fixed.sector.begin(), fixed.sector.end());
+        }
+        const ShortRun once = runShort(market, fixed, text);
+        const ShortRun table = runShort(market, repeated, text);
+        ASSERT_EQ(once.history.size(), table.history.size());
+        for (Index k = 0; k < once.history.size(); ++k)
+        {
+            EXPECT_TRUE(identical(once.history[k].weights, table.history[k].weights));
+        }
+        Tables wrong = fixed;
+        wrong.sectorByDate.assign(market.assets, 0);
+        EXPECT_THROW(script::plan(run.program, wrong.data(), market.assets, market.dates, 252.0), Error);
     }
 
     // A minimum-variance portfolio takes a beta of zero as a constraint, and
@@ -1086,11 +1390,30 @@ namespace quantBacktest::script
             "strategy \"t\"\nuniverse all\nschedule rebalance weekly\nsignal v = volatility(21d)\n"
             "portfolio long_short(v, long=bottom 20%, short=top 20%, weights=rank, window=30d)\n"
             "overlay buy_hold_band(20%, 40%)\n",
+            // Factors published 25 days after the end of each batch of 20
+            // (issue #68).
+            "strategy \"late\"\nuniverse all\nschedule rebalance weekly\nsignal v = volatility(21d)\n"
+            "signal b = beta(factor(\"mkt_rf\"), 42d)\n"
+            "portfolio long_short(v, long=bottom 40%, short=top 40%, weights=rank, window=30d)\n"
+            "overlay neutral(beta, by=b)\n",
+            // A classification that moves (issue #69), in a score and in a
+            // neutrality.
+            "strategy \"t\"\nuniverse all\nschedule rebalance weekly\nsignal v = rank(volatility(21d)) within sector\n"
+            "portfolio rank_weights(v, window=30d)\noverlay neutral(sector, by=sector), max_weight(30%)\n",
         };
         for (const std::string &text : texts)
         {
             const testing::SyntheticMarket market = testing::makeMarket(300, text.find("half") != std::string::npos ? 8 : 24, 21);
-            const Tables tables = makeTables(market, 22);
+            Tables tables = makeTables(market, 22);
+            if (text.find("by=sector") != std::string::npos)
+            {
+                tables = withMovingSectors(std::move(tables), market.days, market.assets);
+            }
+            const bool late = text.find("\"late\"") != std::string::npos;
+            if (late)
+            {
+                tables = withPublishedFactors(std::move(tables), market, 20, 25);
+            }
             const std::vector<Real> borrow(market.days, 0.01 / 252.0);
             CheckOptions options;
             options.allow_short = true;
@@ -1124,12 +1447,92 @@ namespace quantBacktest::script
             testing::SyntheticMarket other = market;
             Tables otherTables = tables;
             scrambleAfter(other, otherTables, day, 99);
+            for (Index d = 0; late && d <= day; ++d)
+            {
+                // Values of past days, published after the decision.
+                if (tables.factorAvailable[d] > market.dates[day])
+                {
+                    otherTables.factor[d] = 0.5;
+                }
+            }
             const DecisionAt after = decide(other, otherTables);
             EXPECT_TRUE(identical(before.held, after.held)) << text;
             EXPECT_EQ(before.rebalances, after.rebalances);
             EXPECT_TRUE(identical(before.run.value, after.run.value)) << text;
             EXPECT_FALSE(before.run.value.empty());
         }
+    }
+
+    // Issue #68: a run that goes past the last factor date completes on the
+    // last window available, and its convention says from when.
+    TEST(ScriptInterpreter, ARunPastTheLastFactorDateReusesTheLastWindow)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(300, 24, 31);
+        Tables t = makeTables(market, 32);
+        const std::string text = "strategy \"t\"\nuniverse all\nschedule rebalance weekly\nsignal x = low_idiosyncratic_volatility([\"mkt_rf\", \"smb\"], 60d)\n"
+                                 "portfolio long_short(x, long=top 25%, window=21d)\n";
+        const Index last = 200;
+        const Index out = 230;
+        t.factorDates.assign(market.dates.begin(), market.dates.begin() + last + 1);
+        t.factor.resize(last + 1);
+        t.factor2.resize(last + 1);
+        for (Index d = 0; d <= last; ++d)
+        {
+            t.factorAvailable.push_back(market.dates[d + out - last]);
+        }
+        const ShortRun run = runShort(market, t, text);
+        ASSERT_FALSE(run.history.empty());
+        // The first decision waits for 60 published days and the close before.
+        EXPECT_GE(dayOf(market, run.history.front().date), 60 + out - last);
+        EXPECT_GT(dayOf(market, run.history.back().date), 290u);
+        std::vector<Real> held;
+        for (const AllocationRecord &r : run.history)
+        {
+            if (dayOf(market, r.date) >= out)
+            {
+                EXPECT_TRUE(held.empty() || identical(held, r.weights)) << format_date(r.date);
+                held = r.weights;
+            }
+        }
+        const ScriptPlan plan = script::plan(run.program, t.data(), market.assets, market.dates, 252.0);
+        EXPECT_NE(plan.factor_convention.find("\"mkt_rf\": the last value is of " + format_date(market.dates[last]) + ", available from " +
+                                              format_date(market.dates[out]) + ": from " + format_date(market.dates[out + 1]) + " on the regressions are stale"),
+                  std::string::npos)
+            << plan.factor_convention;
+        Tables plain = makeTables(market, 32);
+        EXPECT_TRUE(script::plan(run.program, plain.data(), market.assets, market.dates, 252.0).factor_convention.empty());
+
+        // What the tables cannot say is an error.
+        const auto refused = [&](const Tables &tables, const std::string &why)
+        {
+            try
+            {
+                script::plan(run.program, tables.data(), market.assets, market.dates, 252.0);
+                ADD_FAILURE() << "accepted: " << why;
+            }
+            catch (const Error &e)
+            {
+                EXPECT_NE(std::string(e.what()).find(why), std::string::npos) << e.what();
+            }
+        };
+        Tables bad = t;
+        bad.factorAvailable[5] = bad.factorDates[5] - 1;
+        refused(bad, "before its own day");
+        bad = t;
+        bad.factorDates[6] = bad.factorDates[5];
+        bad.factorAvailable[6] = bad.factorAvailable[5];
+        refused(bad, "holds two values");
+        bad = t;
+        const auto gap = std::adjacent_find(market.dates.begin(), market.dates.end(), [](Date a, Date b)
+                                            { return b > a + 1; });
+        bad.factorDates[static_cast<Index>(gap - market.dates.begin())] += 1;
+        refused(bad, "not a date of the market");
+        bad = t;
+        bad.factorAvailable.pop_back();
+        refused(bad, "as many dates");
+        bad = t;
+        std::fill(bad.factorAvailable.begin() + 50, bad.factorAvailable.end(), market.dates.back() + 1);
+        refused(bad, "line 4, column 12: residual_volatility needs 60 days whose factor values are available");
     }
 
     TEST(ScriptInterpreter, ThePlanChecksTheDataItReads)

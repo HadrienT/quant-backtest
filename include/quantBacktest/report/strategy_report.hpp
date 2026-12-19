@@ -131,9 +131,13 @@ namespace quantBacktest
         /// Trials of the research family that have no column of `trials`
         /// (run on a window that does not cover the run's periods). They add
         /// to N, the number of trials, in the expected maximum Sharpe ratio,
-        /// the deflated Sharpe ratios and the minimum backtest length; the
+        /// the deflated Sharpe ratios and the minimum backtest length, and to
+        /// the number of tests of the haircut Sharpe ratio (their p-values
+        /// drawn from the model of the paper; quant-modeling #767); the
         /// dispersion of the Sharpe ratios stays that of the columns (Bailey
-        /// and Lopez de Prado 2014, eq. 2; quant-modeling issue #739).
+        /// and Lopez de Prado 2014, eq. 2; quant-modeling issue #739). The
+        /// clustering of the effective number of trials needs returns on one
+        /// window: it stays on the columns, and the report says so.
         Index other_trials = 0;
         std::vector<NamedWindow> crises;
     };

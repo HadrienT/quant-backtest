@@ -632,3 +632,53 @@ daily settlement), 3.4 (impact of daily settlement, tailing) and 3.6 (stack and 
 French (1983) and MacKinlay and Ramaswamy (1988) for the basis; Moskowitz, Ooi and Pedersen (2012),
 2.1. The CME contract specifications and roll calendar, and a history of CME margins, are not in
 the knowledge base yet.
+
+---
+
+## ADR-020 — The tables of a script are read as they were known on the decision day
+
+**Status.** Proposed (issues #68 and #69). Both shapes below are additions to §5 of the contract: the
+shapes `quant-modeling` sends today are read as before, bit for bit.
+
+**Decision.**
+
+- **Groups by date.** A group (a sector) is either one integer per asset, for a classification that
+  does not move over the run, or a table (dates × assets) like a universe. A decision on day $s$ reads
+  row $s$, the classification in force at its close; a signal that looks back (`lag`,
+  `moving_average`) reads the row of each day it is evaluated on. `neutral(sector)` takes the groups
+  of the decision day.
+- **Factors with an availability date.** A factor is either one return per date, read on its own day
+  as a close is, or three arrays (day, value, date from which the value was available), as
+  fundamentals have a filing date. A regression at decision $s$ uses the last `window` days whose
+  values were available on $s$, the returns of the assets aligned on the same days. The window then
+  ends before $s$ by the publication lag, and a run can go past the last factor date: later decisions
+  reuse the last window, and `conventions.factors` says from when. Revisions are kept: a day may have
+  several values, the latest one available on $s$ is read.
+- **Availability is judged on the day a cross-section is taken.** `lag(beta(...), 10d)` is the beta a
+  desk would have computed ten days ago, as `fundamental` already reads a lagged filing. A series
+  inside a regression is read with what is known on the day of the regression.
+- **A day without a value is left out, not filled**: the window reaches further back (principle 3).
+  With the first shape, a missing value still makes the regression undefined.
+- **Over futures products, a table is read through the contract behind the column** (issue #77). The
+  tables have one column per column of `close`; the strategy sees a `RootMarket` (ADR-019), whose
+  columns are others. On each day an equity reads its own column and a product that of its active
+  contract, the rule ADR-019 already applies to the universe of the run. `RootMarket` states the
+  correspondence once (`MarketData::source`) and every reader goes through `MarketView::table_column`.
+
+**Why.**
+- Kenneth French rebuilds his library about once a month, one to two months behind. Read on its own
+  day, a factor return gives a decision of $s$ data no one had on $s$, and a run had to stop at the
+  last factor date (issue #68).
+- A static classification has to be today's, a look-ahead for a decision of 2015, or that of one date,
+  wrong after it: GICS split real estate from financials in 2016 and created communication services in
+  2018 (issue #69).
+
+**Set aside.**
+- *A `publication_lag` in days per factor*: one number does not describe a monthly publication (the lag
+  runs from one to two months within a batch), and `data-ingest` stores the date of each vintage. A
+  caller who only knows a lag writes `available_from = dates + lag`.
+- *Keeping the window at $s$ and dropping its unpublished end*: the regression would have fewer days
+  than the script says, and a number of days that changes through the month.
+- *Groups as events* (asset, date, group), as fundamentals are given: smaller, but the caller already
+  builds dates × assets tables for the universes, and a table has no rule to state for the days before
+  the first event.
