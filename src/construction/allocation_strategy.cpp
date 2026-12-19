@@ -523,16 +523,11 @@ namespace quantBacktest
         // The scores, legs and betas of a script, on the assets that remain.
         SignalDay day;
         const Neutrality &neutral = config_.neutral;
-        day.sectors = neutral.sectors;
-        if (neutral.sector_columns != 0)
+        if (!neutral.sectors.empty())
         {
             // The classification of the decision day: a later row is never
             // read (issue #69).
-            if (neutral.sectors.size() < (t + 1) * neutral.sector_columns)
-            {
-                throw Error("the sectors have no row for " + format_date(market.date(t)));
-            }
-            day.sectors = day.sectors.subspan(t * neutral.sector_columns, neutral.sector_columns);
+            day.sectors = market.table_row<std::int64_t>(neutral.sectors, t, -1, neutral.sectors_by_date);
         }
         if (isSignal(config_.method) || config_.neutral.beta)
         {

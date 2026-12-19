@@ -102,21 +102,30 @@ namespace quantBacktest
             }
         }
 
-        // The closes the strategy sees.
+        // The column of the market behind each column on each day: the equity,
+        // or the active contract. The universe and every table given by column
+        // are read through it.
         const Index width = columns_.size();
         const Index equities = equities_.size();
+        source_.assign(days * width, npos);
+        universe_.assign(days * width, 0);
+        for (Index t = 0; t < days; ++t)
+        {
+            for (Index j = 0; j < width; ++j)
+            {
+                const Index column = j < equities ? equities_[j] : active(j - equities, t);
+                source_[t * width + j] = column;
+                universe_[t * width + j] = column != npos && (market.universe.empty() || market.universe[t * assets + column] != 0);
+            }
+        }
+
+        // The closes the strategy sees.
         close_.assign(days * width, kNaN);
-        const bool universe = !market.universe.empty();
-        universe_.assign(days * width, 1);
         for (Index t = 0; t < days; ++t)
         {
             for (Index j = 0; j < equities; ++j)
             {
                 close_[t * width + j] = market.close(t, equities_[j]);
-                if (universe)
-                {
-                    universe_[t * width + j] = market.universe[t * assets + equities_[j]];
-                }
             }
         }
         for (Index r = 0; r < roots; ++r)
@@ -127,7 +136,6 @@ namespace quantBacktest
             for (Index t = 0; t < days; ++t)
             {
                 const Index now = active(r, t);
-                universe_[t * width + column] = now != npos && (!universe || market.universe[t * assets + now] != 0);
                 if (last == npos)
                 {
                     // The index starts at the settlement of its first active
@@ -211,6 +219,8 @@ namespace quantBacktest
         data_.dates = market.dates;
         data_.assets = width;
         data_.curve = curve_;
+        data_.source = source_;
+        data_.source_assets = assets;
         data_.close = {close_.data(), days, width};
         data_.universe = universe_;
         data_.cash_rate = market.cash_rate;

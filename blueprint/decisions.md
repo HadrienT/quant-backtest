@@ -659,6 +659,11 @@ shapes `quant-modeling` sends today are read as before, bit for bit.
   inside a regression is read with what is known on the day of the regression.
 - **A day without a value is left out, not filled**: the window reaches further back (principle 3).
   With the first shape, a missing value still makes the regression undefined.
+- **Over futures products, a table is read through the contract behind the column** (issue #77). The
+  tables have one column per column of `close`; the strategy sees a `RootMarket` (ADR-019), whose
+  columns are others. On each day an equity reads its own column and a product that of its active
+  contract, the rule ADR-019 already applies to the universe of the run. `RootMarket` states the
+  correspondence once (`MarketData::source`) and every reader goes through `MarketView::table_column`.
 
 **Why.**
 - Kenneth French rebuilds his library about once a month, one to two months behind. Read on its own

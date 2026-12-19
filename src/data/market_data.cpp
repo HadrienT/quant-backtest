@@ -130,6 +130,8 @@ namespace quantBacktest
           universe_(market.universe.empty() ? market.universe : market.universe.first((day + 1) * market.assets)),
           cash_rate_(market.cash_rate.empty() ? market.cash_rate : market.cash_rate.first(day + 1)),
           curve_(market.curve.empty() ? market.curve : market.curve.first((day + 1) * market.assets)),
+          source_(market.source.empty() ? market.source : market.source.first((day + 1) * market.assets)),
+          source_assets_(market.source_assets),
           events_(&events)
     {
     }

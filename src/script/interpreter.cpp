@@ -125,6 +125,8 @@ namespace quantBacktest::script
         }
 
         // The tables of `ScriptData`, checked and indexed once.
+        // Their columns are those of the data, read through
+        // `MarketView::table_column`, never by an index of the view.
         struct Prepared
         {
             Index assets = 0;
@@ -349,6 +351,11 @@ namespace quantBacktest::script
             Evaluator(const Program &program, const Prepared &data, const MarketView &market, Real periodsPerYear)
                 : program_(program), data_(data), market_(market), ppy_(periodsPerYear), assets_(market.assets())
             {
+                if (data.assets != market.table_assets())
+                {
+                    throw Error("the tables of the script describe " + std::to_string(data.assets) + " assets, and the market holds " +
+                                std::to_string(market.table_assets()));
+                }
                 dated_ = std::any_of(data.factors.begin(), data.factors.end(), [](const auto &f)
                                      { return f.second.dated; });
             }
@@ -859,13 +866,7 @@ namespace quantBacktest::script
                     return std::vector<std::int64_t>(assets_, 0);
                 }
                 const Groups &g = data_.groups.at(group.text);
-                std::span<const std::int64_t> row = g.group;
-                if (g.by_date)
-                {
-                    (void)market_.date(s); // through the view: never after the day
-                    row = row.subspan(s * data_.assets, data_.assets);
-                }
-                return {row.begin(), row.end()};
+                return market_.table_row<std::int64_t>(g.group, s, -1, g.by_date);
             }
 
             // The assets of each group that take part in a cross-section on
@@ -1259,13 +1260,18 @@ namespace quantBacktest::script
                     const Date today = market_.date(s);
                     for (Index i = 0; i < assets_; ++i)
                     {
-                        const std::vector<Date> &filed = f.filed[i];
+                        const Index column = market_.table_column(s, i);
+                        if (column == npos)
+                        {
+                            continue;
+                        }
+                        const std::vector<Date> &filed = f.filed[column];
                         // The latest filing on or before the day: one made
                         // after it is not known yet.
                         const auto it = std::upper_bound(filed.begin(), filed.end(), today);
                         if (it != filed.begin())
                         {
-                            out.values[i] = f.value[i][static_cast<Index>(it - filed.begin()) - 1];
+                            out.values[i] = f.value[column][static_cast<Index>(it - filed.begin()) - 1];
                         }
                     }
                     return out;
@@ -1281,12 +1287,11 @@ namespace quantBacktest::script
                 }
                 if (op == "membership")
                 {
-                    const std::span<const std::uint8_t> members = data_.universes.at(n.argument("name").text);
+                    const std::vector<std::uint8_t> members = market_.table_row<std::uint8_t>(data_.universes.at(n.argument("name").text), s, 0);
                     Value m = mask();
-                    (void)market_.date(s); // through the view: never after the day
                     for (Index i = 0; i < assets_; ++i)
                     {
-                        m.values[i] = members[s * assets_ + i] != 0 ? 1.0 : 0.0;
+                        m.values[i] = members[i] != 0 ? 1.0 : 0.0;
                     }
                     return m;
                 }
@@ -1313,14 +1318,19 @@ namespace quantBacktest::script
                 const Date first = market_.date(0);
                 for (Index i = 0; i < assets_; ++i)
                 {
-                    const std::vector<Date> &filed = f.filed[i];
+                    const Index column = market_.table_column(day, i);
+                    if (column == npos)
+                    {
+                        continue;
+                    }
+                    const std::vector<Date> &filed = f.filed[column];
                     const auto it = std::upper_bound(filed.begin(), filed.end(), date);
                     if (it == filed.begin() || *(it - 1) < first)
                     {
                         continue;
                     }
                     const Date when = *(it - 1);
-                    Real shares = f.value[i][static_cast<Index>(it - filed.begin()) - 1];
+                    Real shares = f.value[column][static_cast<Index>(it - filed.begin()) - 1];
                     for (Index k = day + 1; k-- > 0 && market_.date(k) >= when;)
                     {
                         shares *= market_.split_ratio(k, i);
@@ -1997,7 +2007,7 @@ namespace quantBacktest::script
                 {
                     const Groups &groups = prepared.groups.at(o.argument("by").text);
                     a.neutral.sectors.assign(groups.group.begin(), groups.group.end());
-                    a.neutral.sector_columns = groups.by_date ? assets : 0;
+                    a.neutral.sectors_by_date = groups.by_date;
                 }
             }
             else if (o.text == "max_gross")
@@ -2067,7 +2077,7 @@ namespace quantBacktest::script
 
         Prepared prepared(const ScriptData &data, const MarketView &market)
         {
-            return prepare(data, market.assets(), market.dates(), false);
+            return prepare(data, market.table_assets(), market.dates(), false);
         }
 
     } // namespace

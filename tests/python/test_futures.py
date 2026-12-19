@@ -220,3 +220,240 @@ def test_time_series_momentum_and_carry_on_futures_products():
     assert (weights[:, 0] == 0.0).all()
     assert (weights[:, 1] < 0.0).all() and (weights[:, 2] > 0.0).all()
     assert "Koijen, Moskowitz, Pedersen and Vrugt (2018)" in carry["read_back"]
+
+
+# ---- Tables by column of the data, read by a strategy over products (#77) ----
+#
+# The strategy sees E0, E1, E2, UP, DN; the tables have one column per equity
+# and per contract, in any order. Every reader must give the same answer in
+# each layout: an equity reads its own column, a product its active contract.
+
+EQUITIES, CONTRACTS = 3, 6
+UP = list(range(EQUITIES, EQUITIES + CONTRACTS))
+DN = list(range(EQUITIES + CONTRACTS, EQUITIES + 2 * CONTRACTS))
+LAYOUTS = {
+    "equities_first": [0, 1, 2, *UP, *DN],
+    "futures_first": [*UP, *DN, 0, 1, 2],
+    "interleaved": [0, *DN, 1, *UP, 2],
+}
+MONTHLY = 'strategy "t"\nuniverse {}\nschedule rebalance monthly\n'
+
+
+class Products:
+    """Three equities near 200, 500 and 1000 with a split and dividends, UP
+    near 4000 and DN near 80. `order` lists the columns of the first layout in
+    the order the data have them."""
+
+    def __init__(self, order):
+        self.order = np.array(order)
+        self.dates, close, self.rate, instruments, _ = two_products()
+        days = len(self.dates)
+        noise = np.random.default_rng(77).normal(0.0, 0.004, (days, EQUITIES))
+        equities = np.array([200.0, 500.0, 1000.0]) * np.cumprod(1.0 + noise, axis=0)
+        self.split_row = 100
+        equities[self.split_row :, 1] /= 2.0
+        table = np.hstack([equities, close[:, 1:]])
+        at = {c: int(np.flatnonzero(self.order == c)[0]) for c in range(table.shape[1])}
+        self.at = at
+        self.close = table[:, self.order]
+        specs = {k: [v[0]] * EQUITIES + list(v[1:]) for k, v in instruments.items()}
+        fee = np.full(table.shape, 0.01 / 252.0)
+        fee[:, 0] = 0.05 / 252.0
+        self.arguments = dict(
+            initial_capital=1e8,
+            cash_rate=self.rate,
+            borrow_rate=fee[:, self.order],
+            instruments={k: [v[c] for c in order] for k, v in specs.items()},
+            futures_roots={"UP": [at[c] for c in UP], "DN": [at[c] for c in DN]},
+            roll_days_before_expiry=8,
+            allow_short=True,
+            allow_borrowing=True,
+            splits=([at[1]], self.dates[[self.split_row]], [2.0]),
+            dividends=([at[0], at[2]], self.dates[[130, 200]], [4.0, 10.0]),
+        )
+
+    def run(self, script, **tables):
+        return qb.run_strategy(
+            script, self.dates, self.close, **self.arguments, **tables
+        )
+
+    def weights(self, script, **tables):
+        result = self.run(script, **tables)
+        # The last rebalancing is also the decision at its date.
+        record = result["allocations"]
+        decision = qb.decide_strategy(
+            script,
+            self.dates,
+            self.close,
+            as_of=record["dates"][-1],
+            **self.arguments,
+            **tables,
+        )
+        assert len(record["dates"]) >= 8
+        assert np.array_equal(decision["weights"], record["weights"][-1])
+        return record["weights"]
+
+
+@pytest.fixture(params=LAYOUTS, name="products")
+def products_fixture(request):
+    return Products(LAYOUTS[request.param])
+
+
+def test_membership_of_one_equity_holds_it_on_every_rebalancing():
+    """The example of #77: it was held on 4 rebalancing days of 11."""
+    dates, close, rate, instruments = futures_market()
+    members = np.zeros(close.shape, dtype=bool)
+    members[:, 0] = True
+    result = qb.run_strategy(
+        MONTHLY.format("all")
+        + 'portfolio equal_weight(where=membership("m"), window=21d)\non_undefined cash\n',
+        dates,
+        close,
+        universes={"m": members},
+        initial_capital=1e7,
+        cash_rate=rate,
+        instruments=instruments,
+        futures_roots={"ES": [1, 2, 3, 4, 5]},
+        roll_days_before_expiry=8,
+    )
+    weights = result["allocations"]["weights"]
+    assert len(weights) == 11
+    assert (weights == [1.0, 0.0]).all()
+
+
+def test_membership_is_the_universe_on_products(products):
+    """`where=membership(u)` is `universe u`, which RootMarket maps itself."""
+    rng = np.random.default_rng(5)
+    days = len(products.dates)
+    table = np.repeat(rng.random((14, EQUITIES + 2 * CONTRACTS)) < 0.6, 20, axis=0)
+    table[:, 1] = True
+    # A contract is a member only around the time it is active (it expires
+    # every 63 rows); DN leaves between two rolls.
+    table[:, EQUITIES:] = False
+    for c in range(CONTRACTS):
+        table[max(0, 63 * c - 20) : 63 * (c + 1), UP[c]] = True
+        table[max(0, 63 * c - 20) : min(days, 63 * c + 30), DN[c]] = True
+    members = table[:, products.order]
+    portfolio = "portfolio equal_weight({}window=21d)\n"
+    a = products.weights(
+        MONTHLY.format("all") + portfolio.format('where=membership("u"), '),
+        universes={"u": members},
+    )
+    b = products.weights(
+        MONTHLY.format("u") + portfolio.format(""), universes={"u": members}
+    )
+    assert np.array_equal(a, b)
+    assert len(np.unique(a > 0.0, axis=0)) > 2
+
+
+@pytest.mark.parametrize("by_date", [False, True])
+def test_groups_on_products(products, by_date):
+    # {E0, E1, DN} and {E2, UP}: the lowest prices are DN and E2.
+    sector = np.array([0, 0, 1] + [1] * CONTRACTS + [0] * CONTRACTS)
+    script = MONTHLY.format("all") + (
+        "portfolio equal_weight(where=bottom(price(), 1, within=sector), window=21d)\n"
+    )
+    table = np.tile(sector, (len(products.dates), 1)) if by_date else sector
+    expected = np.array([0.0, 0.0, 0.5, 0.0, 0.5])
+    weights = products.weights(script, groups={"sector": table[..., products.order]})
+    assert (weights == expected).all()
+    if by_date:
+        # DN leaves its group, and UP joins it, on one date: {E0, E1, UP}
+        # and {E2}.
+        change = 150
+        table[change:, UP], table[change:, DN] = 0, -1
+        result = products.run(script, groups={"sector": table[:, products.order]})
+        record = result["allocations"]
+        after = record["dates"] >= products.dates[change]
+        assert (record["weights"][~after] == expected).all()
+        # E1 trades at half its price after the split: near 250, E0 near 200.
+        assert (record["weights"][after] == [0.5, 0.0, 0.5, 0.0, 0.0]).all()
+
+
+@pytest.mark.parametrize("by_date", [False, True])
+def test_sector_neutrality_on_products(products, by_date):
+    # By price, DN < E0 (E1 after its split is between) < E2 < UP. The sectors
+    # {DN, E2} and {E0, UP} each hold one long and one short.
+    sector = np.array([1, -1, 0] + [1] * CONTRACTS + [0] * CONTRACTS)
+    table = np.tile(sector, (len(products.dates), 1)) if by_date else sector
+    weights = products.weights(
+        MONTHLY.format("all") + "portfolio rank_weights(price(), window=21d)\n"
+        "overlay neutral(sector, by=sector)\n",
+        groups={"sector": table[..., products.order]},
+    )
+    seen = np.array([1, -1, 0, 1, 0])
+    assert (np.abs(weights[:, seen == 0]) > 0.1).all()
+    for group in (0, 1):
+        # The tolerance of TheNeutralitiesHoldOnEveryRebalancing (C++).
+        assert np.abs(weights[:, seen == group].sum(axis=1)).max() <= 1e-13
+
+
+def test_fundamentals_on_products(products):
+    """An equity reads its filings; a product those of its active contract,
+    none if there are none."""
+    script = MONTHLY.format("all") + (
+        'portfolio equal_weight(where=fundamental("f") > 2.5, window=21d)\n'
+    )
+    values = {0: 1.0, 1: 3.0, 2: 2.0}
+
+    def filings(given):
+        when = np.full(len(given), products.dates[0])
+        return {"f": ([products.at[c] for c in given], when, list(given.values()))}
+
+    weights = products.weights(script, fundamentals=filings(values))
+    assert (weights == [0.0, 1.0, 0.0, 0.0, 0.0]).all()
+    values.update({c: 5.0 for c in UP})
+    values.update({c: 1.0 for c in DN})
+    weights = products.weights(script, fundamentals=filings(values))
+    assert (weights == [0.0, 0.5, 0.0, 0.5, 0.0]).all()
+
+
+def test_market_equity_on_products(products):
+    """Shares by column of the data, splits and closes: 10 shares of 200, 8 of
+    500 and then 16 of 250, 1 of 1000."""
+    given = {0: 10.0, 1: 8.0, 2: 1.0}
+    weights = products.weights(
+        MONTHLY.format("all")
+        + "portfolio equal_weight(where=market_equity(lag=5d) > 3000, window=21d)\n",
+        fundamentals={
+            "shares_outstanding": (
+                [products.at[c] for c in given],
+                np.full(3, products.dates[0]),
+                list(given.values()),
+            )
+        },
+    )
+    assert (weights == [0.0, 1.0, 0.0, 0.0, 0.0]).all()
+
+
+def test_prices_events_fees_and_universes_do_not_depend_on_the_layout():
+    """Prices, dividends, splits, borrow fees, the universe of the run and the
+    contracts: the same book, whatever the order of the columns."""
+    rng = np.random.default_rng(9)
+    table = np.repeat(rng.random((14, EQUITIES + 2 * CONTRACTS)) < 0.9, 20, axis=0)
+    table[:, EQUITIES:] = True
+    script = MONTHLY.format("u") + (
+        "signal r = return(3m)\nportfolio rank_weights(r, window=63d)\n"
+        "costs proportional(5bp)\non_undefined hold\n"
+    )
+    runs = {}
+    for name, order in LAYOUTS.items():
+        p = Products(order)
+        result = p.run(script, universes={"u": table[:, p.order]})
+        shares = np.empty_like(result["strategy"]["shares"])
+        shares[:, p.order] = result["strategy"]["shares"]
+        runs[name] = (result, shares)
+    first, shares = runs.pop("equities_first")
+    assert first["strategy"]["borrow_cost"].sum() > 0.0
+    assert first["strategy"]["dividends"].any()
+    for result, other in runs.values():
+        assert np.array_equal(
+            first["allocations"]["weights"], result["allocations"]["weights"]
+        )
+        # The value sums the positions in the order of the columns: at most
+        # 15 additions, each rounded once.
+        eps = 15 * np.finfo(float).eps * len(p.dates)
+        assert np.allclose(
+            first["strategy"]["value"], result["strategy"]["value"], rtol=eps, atol=0
+        )
+        assert np.allclose(shares, other, rtol=eps, atol=0)

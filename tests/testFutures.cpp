@@ -513,6 +513,44 @@ namespace quantBacktest
         EXPECT_THROW(RootMarket(data, FuturesBook{{{"ES", {1, 2}}}, 8}), Error);
     }
 
+    // A table by column of the data, read by a strategy over products: an
+    // equity reads its column, a product that of its active contract, and a
+    // product without one nothing (issue #77).
+    TEST(FuturesRoots, TablesOfTheDataAreReadThroughTheActiveContract)
+    {
+        const FuturesMarket f = makeFutures(260, 3, 78);
+        const MarketData data = f.data();
+        const RootMarket roots(data, FuturesBook{{{"ES", {1, 2, 3}}}, 8});
+        std::vector<std::int64_t> table(f.days * f.assets);
+        std::iota(table.begin(), table.end(), std::int64_t{0});
+        bool without = false;
+        for (Index t = 0; t < f.days; ++t)
+        {
+            const MarketView view(roots.data(), roots.events(), t);
+            EXPECT_EQ(view.table_assets(), f.assets);
+            const Index now = roots.active(0, t);
+            without |= now == npos;
+            const std::int64_t product = now == npos ? -1 : table[f.at(t, now)];
+            EXPECT_EQ(view.table_row<std::int64_t>(table, t, -1), (std::vector<std::int64_t>{table[f.at(t, 0)], product})) << t;
+            // One row for every date.
+            const std::int64_t fixed = now == npos ? -1 : table[now];
+            EXPECT_EQ(view.table_row<std::int64_t>(std::span<const std::int64_t>(table).first(f.assets), t, -1, false),
+                      (std::vector<std::int64_t>{0, fixed}))
+                << t;
+        }
+        EXPECT_TRUE(without);
+        // Never a later row, nor one the table does not have.
+        const MarketView view(roots.data(), roots.events(), 100);
+        EXPECT_THROW(view.table_column(101, 0), Error);
+        EXPECT_THROW(view.table_row<std::int64_t>(table, 101, -1), Error);
+        EXPECT_THROW(view.table_row<std::int64_t>(std::span<const std::int64_t>(table).first(100 * f.assets), 100, -1), Error);
+        // Without products, a column is its own.
+        const EventIndex events(data);
+        const MarketView plain(data, events, 100);
+        EXPECT_EQ(plain.table_assets(), f.assets);
+        EXPECT_EQ(plain.table_column(100, 2), 2u);
+    }
+
     // An allocation over the spot and the product: the exposure is always in
     // the active contract once the roll is executed, the roll trades both
     // legs, and no position reaches an expiry.

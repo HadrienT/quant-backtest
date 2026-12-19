@@ -70,7 +70,7 @@ namespace quantBacktest
         std::vector<Real> beta;
         /// For a sector-neutral portfolio: the group of each asset on the day
         /// (negative: none). Read by the strategy in its `Neutrality`.
-        std::span<const std::int64_t> sectors;
+        std::vector<std::int64_t> sectors;
     };
 
     /// The neutralities of a portfolio (B13, section 3). A signal portfolio
@@ -81,12 +81,14 @@ namespace quantBacktest
     {
         bool dollar = false;
         bool beta = false;
-        /// One group per asset (negative: none): the net weight of each group
-        /// is zero. Empty: no sector neutrality.
+        /// One group per column of the data (negative: none): the net weight of
+        /// each group is zero. Empty: no sector neutrality. Over futures
+        /// products it is read through `MarketView::table_row`: a product
+        /// takes the group of its active contract.
         std::vector<std::int64_t> sectors;
-        /// Not zero: `sectors` is a table, one row per date of the market and
-        /// this many columns. The row of the decision day is read.
-        Index sector_columns = 0;
+        /// `sectors` has one row per date of the market. The row of the
+        /// decision day is read.
+        bool sectors_by_date = false;
 
         bool any() const noexcept { return dollar || beta || !sectors.empty(); }
     };
