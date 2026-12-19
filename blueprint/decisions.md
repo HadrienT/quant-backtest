@@ -637,7 +637,7 @@ the knowledge base yet.
 
 ## ADR-020 — The tables of a script are read as they were known on the decision day
 
-**Status.** Proposed (issues #68 and #69). Both shapes below are additions to §5 of the contract: the
+**Status.** Accepted on 2026-12-19 (issues #68, #69 and #77). Both shapes below are additions to §5 of the contract: the
 shapes `quant-modeling` sends today are read as before, bit for bit.
 
 **Decision.**
