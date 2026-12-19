@@ -1553,7 +1553,7 @@ namespace
             {
                 throw qb::Error("give 'tests' or 'other_p_values', not both: with the p-values, the number of tests is one plus their number");
             }
-            const std::vector<double> given = vector(*otherPValues, "other_p_values");
+            const std::span<const double> given = vector(*otherPValues, "other_p_values");
             const py::gil_scoped_release release;
             h = qb::haircut_sharpe_ratio(sharpe, config, given, static_cast<std::size_t>(otherTrials));
         }
