@@ -2535,6 +2535,9 @@ namespace
         std::vector<std::vector<std::uint8_t>> members;
         std::vector<std::string> factorNames;
         std::vector<std::vector<double>> factors;
+        // Empty for a factor given as one value per date.
+        std::vector<std::vector<qb::Date>> factorDates;
+        std::vector<std::vector<qb::Date>> factorAvailable;
         std::vector<std::string> groupNames;
         std::vector<std::vector<std::int64_t>> groups;
         std::vector<bool> groupsByDate;
@@ -2559,11 +2562,33 @@ namespace
             }
             for (const auto &[name, table] : dictOf(factorTables, "factors"))
             {
+                if (py::isinstance<py::tuple>(table) && py::len(table) == 3)
+                {
+                    const py::tuple parts = py::cast<py::tuple>(table);
+                    const std::string what = "factor \"" + name + "\"";
+                    std::vector<qb::Date> when = toDates(parts[0], what.c_str());
+                    const Array given = py::cast<Array>(parts[1]);
+                    const std::span<const double> values = vector(given, what.c_str());
+                    std::vector<qb::Date> available = toDates(parts[2], what.c_str());
+                    if (when.empty() || when.size() != values.size() || when.size() != available.size())
+                    {
+                        throw qb::Error("the factor \"" + name +
+                                        "\" given with its availability needs three arrays of the same length, not empty: dates, values, available_from");
+                    }
+                    factorNames.push_back(name);
+                    factors.emplace_back(values.begin(), values.end());
+                    factorDates.push_back(std::move(when));
+                    factorAvailable.push_back(std::move(available));
+                    continue;
+                }
                 const Array array = py::cast<Array>(table);
                 if (array.ndim() != 1 || static_cast<std::size_t>(array.shape(0)) != days)
                 {
-                    throw qb::Error("the factor \"" + name + "\" must be a one-dimensional array, one value per date");
+                    throw qb::Error("the factor \"" + name +
+                                    "\" must be a one-dimensional array, one value per date, or a tuple (dates, values, available_from)");
                 }
+                factorDates.emplace_back();
+                factorAvailable.emplace_back();
                 factorNames.push_back(name);
                 factors.emplace_back(array.data(), array.data() + rows);
             }
@@ -2601,7 +2626,7 @@ namespace
             }
             for (std::size_t k = 0; k < factorNames.size(); ++k)
             {
-                data.factors.push_back({factorNames[k], factors[k]});
+                data.factors.push_back({factorNames[k], factors[k], factorDates[k], factorAvailable[k]});
             }
             for (std::size_t k = 0; k < groupNames.size(); ++k)
             {
@@ -2682,9 +2707,15 @@ namespace
         return plan.impact_coefficient ? py::object(py::float_(*plan.impact_coefficient)) : py::object(py::none());
     }
 
-    // What every result of a script carries: its identity and its words.
-    void stamp(py::dict &out, const qs::Validation &v)
+    // What every result of a script carries: its identity and its words, and
+    // how it reads the factors given with their availability dates.
+    void stamp(py::dict &out, const qs::Validation &v, const qs::ScriptPlan &plan)
     {
+        if (!plan.factor_convention.empty())
+        {
+            py::dict conventions = out["conventions"];
+            conventions["factors"] = plan.factor_convention;
+        }
         out["fingerprint"] = v.fingerprint;
         out["canonical"] = v.canonical;
         out["read_back"] = v.read_back;
@@ -2724,7 +2755,7 @@ namespace
                           spreadName(plan.spread), plan.spread_window, plan.spread_min_pairs, impactOf(plan), plan.impact_window, instruments, initialMarginTable,
                           maintenanceMarginTable, costPerUnit);
         py::dict out = allocationRun(setup, plan.allocation, futuresRoots, rollDays, startIndex, periodsPerYear, progress, cancel);
-        stamp(out, v);
+        stamp(out, v, plan);
         const py::dict allocations = out["allocations"];
         const py::object first = allocations["dates"];
         out["first_decision"] = py::len(first) > 0 ? py::object(first[py::int_(0)]) : py::object(py::none());
@@ -2783,7 +2814,7 @@ namespace
             d = qb::decide_at(setup.market, plan.allocation, setup.backtest, control.get(), book ? &*book : nullptr);
         }
         py::dict out = decisionOutput(d, all, assets, plan.allocation.on_undefined);
-        stamp(out, v);
+        stamp(out, v, plan);
         return out;
     }
 
@@ -2976,6 +3007,10 @@ namespace
                           instruments, initialMarginTable, maintenanceMarginTable, costPerUnit);
         py::dict out = capacityOutput(setup, plan.allocation, grid, futuresRoots, rollDays, periodsPerYear, confidence, threads, progress, cancel);
         out["fingerprint"] = v.fingerprint;
+        if (!plan.factor_convention.empty())
+        {
+            out["convention"] = py::cast<std::string>(out["convention"]) + "; " + plan.factor_convention;
+        }
         return out;
     }
 
@@ -3004,6 +3039,10 @@ namespace
                           maintenanceMarginTable, costPerUnit);
         py::dict out = sensitivityOutput(setup, plan.allocation, costs, futuresRoots, rollDays, periodsPerYear, confidence, threads, progress, cancel);
         out["fingerprint"] = v.fingerprint;
+        if (!plan.factor_convention.empty())
+        {
+            out["convention"] = py::cast<std::string>(out["convention"]) + "; " + plan.factor_convention;
+        }
         return out;
     }
 
@@ -3073,7 +3112,10 @@ PYBIND11_MODULE(quantbacktest, m)
           "the calendar, the triggers, the execution and the costs; the call gives the data and\n"
           "what the account allows. An invalid script raises Error with every located error.\n\n"
           "universes: {name: bool array (dates, assets)}; the script's universe is one of them,\n"
-          "or 'all'. factors: {name: daily returns (dates,)}. groups: {name: int array (assets,)\n"
+          "or 'all'. factors: {name: daily returns (dates,)}, each read on its own day, or\n"
+          "{name: (dates, values, available_from)}, a value being read only from the date it\n"
+          "became available: a regression uses the last days of its window length available\n"
+          "on the decision day, and conventions['factors'] says from when it is stale. groups: {name: int array (assets,)\n"
           "or (dates, assets), negative for no group}, the row of a day being the\n"
           "classification in force at its close. fundamentals: {name: (assets, filed dates, values)}, a value\n"
           "being read only from its filing date on.");

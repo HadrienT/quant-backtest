@@ -187,7 +187,8 @@ latest filing made **on or before** the decision date (`sec_fundamentals.filed` 
 
 The data arguments are those of `run_allocation`, minus what the script declares (method, calendar,
 triggers, timing, costs), plus `universes`, `fundamentals`, `factors` and `groups` as plain tables
-(groups one per asset, or one row per date when the classification moves, issue #69).
+(groups one per asset, or one row per date when the classification moves, issue #69; factors one
+value per date, or with the date each value became available, issue #68; ADR-020).
 
 ## 7. Acceptance
 
