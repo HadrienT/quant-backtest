@@ -2,6 +2,7 @@
 #include "quantBacktest/costs/cost_model.hpp"
 #include "quantBacktest/metrics/performance.hpp"
 #include "quantBacktest/report/strategy_report.hpp"
+#include "quantBacktest/validation/multiple_testing.hpp"
 #include "quantBacktest/validation/overfitting.hpp"
 
 #include "support/synthetic_market.hpp"
@@ -444,6 +445,27 @@ namespace quantBacktest
         ASSERT_NE(w->figure("minimum_backtest_length"), nullptr);
         EXPECT_GT(w->figure("minimum_backtest_length")->value, a->figure("minimum_backtest_length")->value);
         EXPECT_NE(w->figure("minimum_backtest_length")->method.find("for 10 trials"), std::string::npos);
+        // So does the haircut Sharpe ratio (quant-modeling #767), on the same
+        // N: Bonferroni multiplies the p-value of the run by it. The expected
+        // value is recomputed from the run.
+        std::vector<Real> excess(run);
+        for (Index t = 0; t < rows; ++t)
+        {
+            excess[t] -= p.cash[t + 1];
+        }
+        HaircutConfig haircut;
+        haircut.observations = rows;
+        haircut.periods_per_year = 252.0;
+        haircut.tests = 10;
+        const HaircutSharpe ten = haircut_sharpe_ratio(sharpe_ratio(excess) * std::sqrt(252.0), haircut);
+        EXPECT_DOUBLE_EQ(w->figure("haircut_sharpe_ratio_bonferroni")->value, ten.bonferroni.sharpe);
+        EXPECT_LT(w->figure("haircut_sharpe_ratio_bonferroni")->value, a->figure("haircut_sharpe_ratio_bonferroni")->value);
+        EXPECT_NE(w->figure("haircut_sharpe_ratio_bhy")->method.find(", 10 tests"), std::string::npos);
+        EXPECT_NE(a->figure("haircut_sharpe_ratio_bhy")->method.find(", 4 tests"), std::string::npos);
+        // The clustering stays on the columns, and says it.
+        EXPECT_EQ(w->figure("effective_trials")->value, a->figure("effective_trials")->value);
+        EXPECT_NE(w->figure("effective_trials")->method.find("without the 6 trials on other windows"), std::string::npos);
+        EXPECT_EQ(a->figure("effective_trials")->method.find("other windows"), std::string::npos);
         // The walk-forward and the rest read the columns only.
         EXPECT_EQ(w->figure("probability_of_backtest_overfitting")->value, a->figure("probability_of_backtest_overfitting")->value);
     }

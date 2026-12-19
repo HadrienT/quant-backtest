@@ -1243,14 +1243,18 @@ namespace quantBacktest
                                  statistic(significant(table.columns[3].values), c.confidence, "Holm (1979): familywise error rate",
                                            "number of trials significant with the familywise error rate held at " + number(level), "count")});
 
-            // The run's haircut Sharpe ratio, from the real p-values of the
-            // other trials (Harvey and Liu 2015).
+            // The run's haircut Sharpe ratio (Harvey and Liu 2015), on the N of
+            // the deflated Sharpe ratio: the real p-values of the other
+            // columns, and those of the trials on other windows drawn from the
+            // paper's model (quant-modeling #767).
             try
             {
                 const Real runSharpe = sharpe_ratio(c.excess) * annual;
                 HaircutConfig config;
                 config.observations = c.excess.size();
                 config.periods_per_year = c.ppy;
+                config.seed = c.config.performance.bootstrap.seed;
+                config.threads = c.config.performance.bootstrap.threads;
                 std::vector<Real> others;
                 for (Index j = 0; j < cols; ++j)
                 {
@@ -1259,12 +1263,14 @@ namespace quantBacktest
                         others.push_back(pValues[j]);
                     }
                 }
-                const HaircutSharpe h = haircut_sharpe_ratio(runSharpe, config, others);
+                const HaircutSharpe h = haircut_sharpe_ratio(runSharpe, config, others, c.in.other_trials, c.control);
                 const std::string how = "Harvey and Liu (2015), from the p-values of the " + counted(others.size(), "other trial") +
                                         (c.in.chosen_trial == npos ? " (the run was not identified among them: it counts as one more test)" : "") +
                                         ", " + counted(h.tests, "test") +
-                                        (c.in.other_trials > 0 ? " (without the " + counted(c.in.other_trials, "trial") +
-                                                                     " on other windows: no p-value on these periods)"
+                                        (c.in.other_trials > 0 ? " (the p-values of the " + counted(c.in.other_trials, "trial") +
+                                                                     " on other windows are not known on these periods: they are drawn from the model of Harvey, "
+                                                                     "Liu and Zhu (2016), average correlation " +
+                                                                     number(config.correlation) + ", median of " + counted(config.simulations, "simulation") + ")"
                                                                : "");
                 for (const auto &[name, adjustment] :
                      {std::pair<const char *, const HaircutAdjustment *>{"haircut_sharpe_ratio_bonferroni", &h.bonferroni},
@@ -1315,7 +1321,10 @@ namespace quantBacktest
                 config.max_clusters = c.config.validation.max_clusters;
                 const EffectiveTrials e = effective_number_of_trials(trials, config, c.control);
                 const std::string how = "optimal number of clusters of Lopez de Prado and Lewis (2019), " + counted(cols, "trial") + ", quality " +
-                                        number(e.quality);
+                                        number(e.quality) +
+                                        (c.in.other_trials > 0 ? "; without the " + counted(c.in.other_trials, "trial") +
+                                                                     " on other windows, which have no returns to cluster"
+                                                               : "");
                 s.figures.push_back({"effective_trials",
                                      statistic(static_cast<Real>(e.clusters), c.confidence, how, "number of clusters of correlated trials: the trials that count as independent", "count")});
                 std::vector<Real> labels(e.labels.begin(), e.labels.end());
@@ -1327,10 +1336,7 @@ namespace quantBacktest
                         {"effective_deflated_sharpe_ratio",
                          statistic(deflated_sharpe_ratio(sr, skewness(c.excess), kurtosis(c.excess), c.excess.size(), e.clusters, e.sharpe_deviation),
                                    c.confidence,
-                                   how + ", dispersion of the Sharpe ratios of the clusters (inverse-variance weights within each)" +
-                                       (c.in.other_trials > 0 ? "; without the " + counted(c.in.other_trials, "trial") +
-                                                                    " on other windows: no returns to cluster"
-                                                              : ""),
+                                   how + ", dispersion of the Sharpe ratios of the clusters (inverse-variance weights within each)",
                                    "probability that the run's true Sharpe ratio is positive, with the effective number of trials in place of their count",
                                    "probability")});
                 }

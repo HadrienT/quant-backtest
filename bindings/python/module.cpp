@@ -1532,7 +1532,7 @@ namespace
     }
 
     py::dict haircutSharpe(double sharpe, std::size_t observations, double periodsPerYear, double autocorrelation, const py::object &tests,
-                           double correlation, std::size_t simulations, std::uint64_t seed, const std::optional<Array> &otherPValues, std::size_t threads)
+                           double correlation, std::size_t simulations, std::uint64_t seed, const std::optional<Array> &otherPValues, long long otherTrials, std::size_t threads)
     {
         qb::HaircutConfig config;
         config.observations = observations;
@@ -1543,19 +1543,29 @@ namespace
         config.seed = seed;
         config.threads = threads;
         qb::HaircutSharpe h;
+        if (otherTrials < 0)
+        {
+            throw qb::Error("'other_trials' must be a non-negative count");
+        }
         if (otherPValues)
         {
             if (!tests.is_none())
             {
                 throw qb::Error("give 'tests' or 'other_p_values', not both: with the p-values, the number of tests is one plus their number");
             }
-            h = qb::haircut_sharpe_ratio(sharpe, config, vector(*otherPValues, "other_p_values"));
+            const std::vector<double> given = vector(*otherPValues, "other_p_values");
+            const py::gil_scoped_release release;
+            h = qb::haircut_sharpe_ratio(sharpe, config, given, static_cast<std::size_t>(otherTrials));
         }
         else
         {
             if (tests.is_none())
             {
                 throw qb::Error("the haircut needs 'tests' (the number of tests, this one included) or 'other_p_values'");
+            }
+            if (otherTrials > 0)
+            {
+                throw qb::Error("'other_trials' goes with 'other_p_values': 'tests' already counts every test");
             }
             config.tests = py::cast<std::size_t>(tests);
             const py::gil_scoped_release release;
@@ -3167,8 +3177,10 @@ PYBIND11_MODULE(quantbacktest, m)
           "    (the haircut Sharpe ratio then counts the run as one more test).\n"
           "other_trials: trials of the family without a column of trials (run on a window\n"
           "    that does not cover the run's periods): they add to N in the expected maximum\n"
-          "    Sharpe ratio, the deflated Sharpe ratios and the minimum backtest length, not\n"
-          "    to the dispersion of the Sharpe ratios (Bailey and Lopez de Prado 2014, eq. 2).\n"
+          "    Sharpe ratio, the deflated Sharpe ratios and the minimum backtest length, and to\n"
+          "    the tests of the haircut Sharpe ratio (their p-values drawn from the model of\n"
+          "    Harvey, Liu and Zhu 2016); not to the dispersion of the Sharpe ratios (Bailey\n"
+          "    and Lopez de Prado 2014, eq. 2), nor to the clusters of effective_trials.\n"
           "crises: list of {name, start, end} (or tuples); None uses reference_crises(),\n"
           "    [] none. assets: the names of the columns of the exposure.\n"
           "bootstrap_replications, mean_block_length, seed: the stationary bootstrap of every\n"
@@ -3470,14 +3482,16 @@ PYBIND11_MODULE(quantbacktest, m)
           py::kw_only(),
           py::arg("observations"), py::arg("periods_per_year") = 12.0, py::arg("autocorrelation") = 0.0,
           py::arg("tests") = py::none(), py::arg("correlation") = 0.2, py::arg("simulations") = 5000, py::arg("seed") = 0,
-          py::arg("other_p_values") = py::none(), py::arg("threads") = 1,
+          py::arg("other_p_values") = py::none(), py::arg("other_trials") = 0, py::arg("threads") = 1,
           "Haircut Sharpe ratio of Harvey and Liu (2015): the annualised Sharpe ratio once its\n"
           "p-value is adjusted for the number of tests.\n\n"
           "sharpe: annualised; observations at periods_per_year; autocorrelation: first-order,\n"
           "to correct the annualisation (Lo 2002). Either tests (the total number, this one\n"
           "included; the others simulated from the model of Harvey, Liu and Zhu 2016 at the\n"
           "average correlation given) or other_p_values (the real p-values of the other\n"
-          "trials, no simulation).\n\n"
+          "trials, no simulation). other_trials, with other_p_values: trials made whose\n"
+          "p-values are not known (run on another window); they count as tests and their\n"
+          "p-values are simulated from the same model.\n\n"
           "Returns a dict: sharpe, corrected_sharpe, t_statistic, p_value, tests, and for\n"
           "bonferroni, holm, bhy and average: p_value, sharpe (the haircut Sharpe ratio),\n"
           "haircut (the share taken off).");
