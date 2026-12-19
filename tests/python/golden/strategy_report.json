@@ -6906,7 +6906,7 @@
     "confidence": 0.95,
     "convention": "number of trials whose mean return in excess of the cash rate is positive, with the familywise error rate held at 0.05",
     "lower": 4.0,
-    "method": "Romano and Wolf (2005), studentized StepM, 200 stationary bootstrap replications of mean block length 5, in 1 steps",
+    "method": "Romano and Wolf (2005), studentized StepM, 200 stationary bootstrap replications of mean block length 5, in 1 step",
     "standard_error": 0.0,
     "unit": "count",
     "upper": 4.0,
