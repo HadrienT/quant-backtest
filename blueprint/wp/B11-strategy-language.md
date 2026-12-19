@@ -186,7 +186,8 @@ latest filing made **on or before** the decision date (`sec_fundamentals.filed` 
 | `decide_strategy(script, data…, as_of)` | the decision at one date (B9), plus `fingerprint` |
 
 The data arguments are those of `run_allocation`, minus what the script declares (method, calendar,
-triggers, timing, costs), plus `universes`, `fundamentals`, `factors` and `groups` as plain tables.
+triggers, timing, costs), plus `universes`, `fundamentals`, `factors` and `groups` as plain tables
+(groups one per asset, or one row per date when the classification moves, issue #69).
 
 ## 7. Acceptance
 

@@ -37,13 +37,20 @@ namespace quantBacktest::script
             std::vector<std::vector<Real>> value;
         };
 
+        // The groups of one name: one per asset, or a row of them per date.
+        struct Groups
+        {
+            std::span<const std::int64_t> group;
+            bool by_date = false;
+        };
+
         // The tables of `ScriptData`, checked and indexed once.
         struct Prepared
         {
             Index assets = 0;
             std::map<std::string, Filings> fundamentals;
             std::map<std::string, std::span<const Real>> factors;
-            std::map<std::string, std::span<const std::int64_t>> groups;
+            std::map<std::string, Groups> groups;
             std::map<std::string, std::span<const std::uint8_t>> universes;
         };
 
@@ -113,11 +120,18 @@ namespace quantBacktest::script
             }
             for (const GroupTable &g : data.groups)
             {
-                if (g.group.size() != assets)
+                if (g.by_date)
+                {
+                    if (days && g.group.size() != *days * assets)
+                    {
+                        throw Error("the groups \"" + g.name + "\" must hold one group per date and asset");
+                    }
+                }
+                else if (g.group.size() != assets)
                 {
                     throw Error("the groups \"" + g.name + "\" hold " + std::to_string(g.group.size()) + " values for " + std::to_string(assets) + " assets");
                 }
-                if (g.name == "universe" || !p.groups.emplace(g.name, g.group).second)
+                if (g.name == "universe" || !p.groups.emplace(g.name, Groups{g.group, g.by_date}).second)
                 {
                     throw Error("the groups \"" + g.name + "\" are given twice, or take the name universe");
                 }
@@ -589,21 +603,28 @@ namespace quantBacktest::script
                 return true;
             }
 
-            std::vector<std::int64_t> groupsOf(const Node &group) const
+            // The group of each asset on day s.
+            std::vector<std::int64_t> groupsOf(const Node &group, Index s) const
             {
                 if (group.text == "universe")
                 {
                     return std::vector<std::int64_t>(assets_, 0);
                 }
-                const std::span<const std::int64_t> table = data_.groups.at(group.text);
-                return {table.begin(), table.end()};
+                const Groups &g = data_.groups.at(group.text);
+                std::span<const std::int64_t> row = g.group;
+                if (g.by_date)
+                {
+                    (void)market_.date(s); // through the view: never after the day
+                    row = row.subspan(s * data_.assets, data_.assets);
+                }
+                return {row.begin(), row.end()};
             }
 
             // The assets of each group that take part in a cross-section on
             // day s: in the universe, in a group, with a defined value.
             std::map<std::int64_t, std::vector<Index>> members(const std::vector<Real> &x, const Node &group, Index s) const
             {
-                const std::vector<std::int64_t> ids = groupsOf(group);
+                const std::vector<std::int64_t> ids = groupsOf(group, s);
                 std::map<std::int64_t, std::vector<Index>> out;
                 for (Index i = 0; i < assets_; ++i)
                 {
@@ -1649,8 +1670,9 @@ namespace quantBacktest::script
                 }
                 else
                 {
-                    const std::span<const std::int64_t> groups = prepared.groups.at(o.argument("by").text);
-                    a.neutral.sectors.assign(groups.begin(), groups.end());
+                    const Groups &groups = prepared.groups.at(o.argument("by").text);
+                    a.neutral.sectors.assign(groups.group.begin(), groups.group.end());
+                    a.neutral.sector_columns = groups.by_date ? assets : 0;
                 }
             }
             else if (o.text == "max_gross")

@@ -2537,6 +2537,7 @@ namespace
         std::vector<std::vector<double>> factors;
         std::vector<std::string> groupNames;
         std::vector<std::vector<std::int64_t>> groups;
+        std::vector<bool> groupsByDate;
         std::vector<std::string> fundamentalNames;
         std::vector<std::vector<std::size_t>> fundamentalAssets;
         std::vector<std::vector<qb::Date>> fundamentalFiled;
@@ -2569,12 +2570,18 @@ namespace
             for (const auto &[name, table] : dictOf(groupTables, "groups"))
             {
                 const auto array = py::cast<py::array_t<std::int64_t, py::array::c_style | py::array::forcecast>>(table);
-                if (array.ndim() != 1 || static_cast<std::size_t>(array.shape(0)) != assets)
+                const bool perAsset = array.ndim() == 1 && static_cast<std::size_t>(array.shape(0)) == assets;
+                const bool perDate =
+                    array.ndim() == 2 && static_cast<std::size_t>(array.shape(0)) == days && static_cast<std::size_t>(array.shape(1)) == assets;
+                if (!perAsset && !perDate)
                 {
-                    throw qb::Error("the groups \"" + name + "\" must be a one-dimensional array of integers, one per asset");
+                    throw qb::Error("the groups \"" + name +
+                                    "\" must be integers, a one-dimensional array (one per asset) or a two-dimensional one (one row per date and one "
+                                    "column per asset)");
                 }
                 groupNames.push_back(name);
-                groups.emplace_back(array.data(), array.data() + assets);
+                groupsByDate.push_back(perDate);
+                groups.emplace_back(array.data(), array.data() + (perDate ? rows * assets : assets));
             }
             for (const auto &[name, table] : dictOf(fundamentals, "fundamentals"))
             {
@@ -2598,7 +2605,7 @@ namespace
             }
             for (std::size_t k = 0; k < groupNames.size(); ++k)
             {
-                data.groups.push_back({groupNames[k], groups[k]});
+                data.groups.push_back({groupNames[k], groups[k], groupsByDate[k]});
             }
             for (std::size_t k = 0; k < fundamentalNames.size(); ++k)
             {
@@ -3066,8 +3073,9 @@ PYBIND11_MODULE(quantbacktest, m)
           "the calendar, the triggers, the execution and the costs; the call gives the data and\n"
           "what the account allows. An invalid script raises Error with every located error.\n\n"
           "universes: {name: bool array (dates, assets)}; the script's universe is one of them,\n"
-          "or 'all'. factors: {name: daily returns (dates,)}. groups: {name: int array (assets,),\n"
-          "negative for no group}. fundamentals: {name: (assets, filed dates, values)}, a value\n"
+          "or 'all'. factors: {name: daily returns (dates,)}. groups: {name: int array (assets,)\n"
+          "or (dates, assets), negative for no group}, the row of a day being the\n"
+          "classification in force at its close. fundamentals: {name: (assets, filed dates, values)}, a value\n"
           "being read only from its filing date on.");
 
     m.def("decide_strategy", &decideStrategy,

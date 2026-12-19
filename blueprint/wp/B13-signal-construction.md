@@ -56,7 +56,7 @@ A **short leg needs `allow_short`**: the checker says so at the position of the 
 |---|---|
 | `neutral(dollar)` | $\sum_i w_i = 0$ |
 | `neutral(beta, by=beta(...))` | $\beta^\top w = 0$, where $\beta$ is the cross-section given by `by`, read on the decision day |
-| `neutral(sector, by=<groups>)` | $\sum_{i \in g} w_i = 0$ in each group $g$; an asset without a group is left out of the constraint |
+| `neutral(sector, by=<groups>)` | $\sum_{i \in g} w_i = 0$ in each group $g$; an asset without a group is left out of the constraint; with a table of groups by date, the groups of the decision day (issue #69) |
 | `max_gross(maximum)` | The weights are scaled down so that $\sum_i \lvert w_i \rvert$ is at most the maximum |
 
 Several `neutral` overlays combine; each `to` may appear once.

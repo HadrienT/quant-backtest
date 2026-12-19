@@ -183,6 +183,51 @@ def test_fundamentals_factors_and_groups_are_read_point_in_time():
         )
 
 
+SECTORS = """strategy "Sector neutral momentum"
+universe all
+schedule rebalance monthly
+signal mom = rank(momentum(3m, 5d)) within sector
+portfolio rank_weights(mom, window=21d)
+overlay neutral(sector, by=sector), max_weight(30%)
+"""
+
+
+def test_groups_may_change_over_time():
+    """Issue #69: a dates x assets table of groups, read on the decision day."""
+    dates, close, *_ = market(assets=24, seed=5)
+    fixed = np.arange(24) % 3
+    later = np.arange(24) // 8
+    account = dict(
+        initial_capital=1e6,
+        allow_short=True,
+        borrow_rate=np.full(len(dates), 0.01 / 252.0),
+    )
+    once = qb.run_strategy(SECTORS, dates, close, groups={"sector": fixed}, **account)
+    table = np.tile(fixed, (len(dates), 1))
+    same = qb.run_strategy(SECTORS, dates, close, groups={"sector": table}, **account)
+    assert np.array_equal(once["strategy"]["value"], same["strategy"]["value"])
+
+    # A reclassification moves the decisions from its date on, none before.
+    decided = once["allocations"]["dates"]
+    k = len(decided) // 2
+    change = int(np.searchsorted(dates, decided[k])) + 1
+    table[change:] = later
+    moved = qb.run_strategy(SECTORS, dates, close, groups={"sector": table}, **account)
+    weights, before = (r["allocations"]["weights"] for r in (moved, once))
+    assert np.array_equal(weights[: k + 1], before[: k + 1])
+    assert not np.array_equal(weights[k + 1], before[k + 1])
+    net = [np.abs(weights[k + 1 :][:, later == g].sum(axis=1)).max() for g in range(3)]
+    assert max(net) < 1e-13
+    for day in (decided[k], decided[k + 1]):
+        decision = qb.decide_strategy(
+            SECTORS, dates, close, as_of=day, groups={"sector": table}, **account
+        )
+        row = list(decided).index(day)
+        assert np.array_equal(decision["weights"], weights[row])
+    with pytest.raises(qb.Error, match="one row per date"):
+        qb.run_strategy(SECTORS, dates, close, groups={"sector": table.T}, **account)
+
+
 NAMED_VALUE = """strategy "Value, Novy-Marx lag"
 universe all
 schedule rebalance monthly

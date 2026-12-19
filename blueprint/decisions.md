@@ -632,3 +632,28 @@ daily settlement), 3.4 (impact of daily settlement, tailing) and 3.6 (stack and 
 French (1983) and MacKinlay and Ramaswamy (1988) for the basis; Moskowitz, Ooi and Pedersen (2012),
 2.1. The CME contract specifications and roll calendar, and a history of CME margins, are not in
 the knowledge base yet.
+
+---
+
+## ADR-020 — The tables of a script are read as they were known on the decision day
+
+**Status.** Proposed (issues #68 and #69). Both shapes below are additions to §5 of the contract: the
+shapes `quant-modeling` sends today are read as before, bit for bit.
+
+**Decision.**
+
+- **Groups by date.** A group (a sector) is either one integer per asset, for a classification that
+  does not move over the run, or a table (dates × assets) like a universe. A decision on day $s$ reads
+  row $s$, the classification in force at its close; a signal that looks back (`lag`,
+  `moving_average`) reads the row of each day it is evaluated on. `neutral(sector)` takes the groups
+  of the decision day.
+
+**Why.**
+- A static classification has to be today's, a look-ahead for a decision of 2015, or that of one date,
+  wrong after it: GICS split real estate from financials in 2016 and created communication services in
+  2018 (issue #69).
+
+**Set aside.**
+- *Groups as events* (asset, date, group), as fundamentals are given: smaller, but the caller already
+  builds dates × assets tables for the universes, and a table has no rule to state for the days before
+  the first event.

@@ -34,13 +34,17 @@ namespace quantBacktest::script
         std::span<const Real> values;
     };
 
-    /// A group of each asset (a sector), one per asset; a negative group is
-    /// "no group": the asset is left out of the cross-sections taken within
-    /// those groups.
+    /// A group of each asset (a sector); a negative group is "no group": the
+    /// asset is left out of the cross-sections taken within those groups.
     struct GroupTable
     {
         std::string name;
+        /// One per asset for the whole run or, `by_date`, one per date and
+        /// asset, row-major: a classification that changes over time. The row
+        /// of a day is the classification in force at its close, and only the
+        /// rows up to the decision day are read (issue #69).
         std::span<const std::int64_t> group;
+        bool by_date = false;
     };
 
     /// The members of a universe, one flag per date and asset, row-major.

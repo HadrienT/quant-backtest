@@ -72,6 +72,9 @@ namespace quantBacktest::script
             // Another figure filed with the same filings.
             std::vector<Real> fundamentalValue2;
             std::vector<std::int64_t> sector;
+            // Not empty: the groups change over time, one row per date, and
+            // this table is given in place of `sector` (issue #69).
+            std::vector<std::int64_t> sectorByDate;
             std::vector<std::uint8_t> half;
 
             ScriptData data() const
@@ -82,7 +85,7 @@ namespace quantBacktest::script
                                   {"shares_outstanding", fundamentalAsset, fundamentalFiled, fundamentalValue2},
                                   {"gross_profit", fundamentalAsset, fundamentalFiled, fundamentalValue},
                                   {"total_assets", fundamentalAsset, fundamentalFiled, fundamentalValue2}};
-                d.groups = {{"sector", sector}};
+                d.groups = {sectorByDate.empty() ? GroupTable{"sector", sector} : GroupTable{"sector", sectorByDate, true}};
                 d.universes = {{"half", half}};
                 return d;
             }
@@ -120,6 +123,21 @@ namespace quantBacktest::script
             return t;
         }
 
+        // A classification that moves: every 40 days each asset changes group,
+        // and some are in none for a while.
+        Tables withMovingSectors(Tables t, Index days, Index assets)
+        {
+            for (Index d = 0; d < days; ++d)
+            {
+                for (Index i = 0; i < assets; ++i)
+                {
+                    const Index k = d / 40 + i;
+                    t.sectorByDate.push_back(k % 11 == 10 ? -1 : static_cast<std::int64_t>((k + k / 5) % 3));
+                }
+            }
+            return t;
+        }
+
         // Every value of the market and of the tables after day t changed,
         // and filings made after day t added or changed.
         void scrambleAfter(testing::SyntheticMarket &m, Tables &t, Index day, std::uint64_t seed)
@@ -135,6 +153,11 @@ namespace quantBacktest::script
                         (*table)[m.at(d, i)] *= u(rng);
                     }
                     t.half[d * m.assets + i] ^= 1;
+                    if (!t.sectorByDate.empty())
+                    {
+                        std::int64_t &g = t.sectorByDate[d * m.assets + i];
+                        g = (g + 2) % 3;
+                    }
                 }
                 t.factor[d] = u(rng) - 1.0;
                 t.factor2[d] = u(rng) - 1.0;
@@ -284,6 +307,63 @@ namespace quantBacktest::script
                     defined = defined || !std::isnan(x);
                 }
                 EXPECT_TRUE(defined) << name << " on day " << day;
+            }
+        }
+    }
+
+    // Issue #69: a reclassification dated after the day cannot move what is
+    // read on it, for every operator taken within groups.
+    TEST(ScriptInterpreter, GroupsByDateAreReadOnTheirDay)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(260, 12, 7);
+        const Tables tables = withMovingSectors(makeTables(market, 8), market.days, market.assets);
+        const std::vector<Use> within{
+            {"rank(total_return()) within sector", Type::Cross},
+            {"zscore(volume(), within=sector)", Type::Cross},
+            {"winsorize(total_return(), 30%, within=sector)", Type::Cross},
+            {"demean(price(), within=sector)", Type::Cross},
+            {"neutralize(total_return(), by=sector)", Type::Cross},
+            {"top(total_return(), 30%, within=sector)", Type::Mask},
+            {"bottom(volume(), 1, within=sector)", Type::Mask},
+            {"quantile(price(), 2, of=2, within=sector)", Type::Mask},
+            {"lag(rank(price(), within=sector), 1m)", Type::Cross},
+            {"moving_average(demean(price(), within=sector), 60d)", Type::Cross},
+        };
+        for (const Use &use : within)
+        {
+            const Program p = compiled(scriptFor(use));
+            for (const Index day : {Index{120}, Index{199}, Index{258}})
+            {
+                const std::vector<Real> before = valuesAt(p, market, tables, day, use.type);
+                testing::SyntheticMarket other = market;
+                Tables otherTables = tables;
+                scrambleAfter(other, otherTables, day, day);
+                EXPECT_TRUE(identical(before, valuesAt(p, other, otherTables, day, use.type))) << use.expression << " on day " << day;
+            }
+        }
+        // The row of the day is the one read: the group means are zero within
+        // the classification in force that day, not within another day's.
+        const Program demeaned = compiled(scriptFor({"demean(price(), within=sector)", Type::Cross}));
+        for (const Index day : {Index{39}, Index{40}, Index{200}})
+        {
+            const std::vector<Real> x = valuesAt(demeaned, market, tables, day, Type::Cross);
+            const std::span<const std::int64_t> today = std::span<const std::int64_t>(tables.sectorByDate).subspan(day * market.assets, market.assets);
+            std::map<std::int64_t, Real> sums;
+            std::map<std::int64_t, Real> levels;
+            for (Index i = 0; i < market.assets; ++i)
+            {
+                ASSERT_EQ(std::isnan(x[i]), today[i] < 0);
+                if (today[i] >= 0)
+                {
+                    sums[today[i]] += x[i];
+                    levels[today[i]] += market.close[market.at(day, i)];
+                }
+            }
+            ASSERT_GT(sums.size(), 1u);
+            for (const auto &[group, sum] : sums)
+            {
+                // Rounding of the sum of at most 12 prices.
+                EXPECT_LE(std::abs(sum), 12.0 * std::numeric_limits<Real>::epsilon() * levels[group]);
             }
         }
     }
@@ -719,6 +799,62 @@ namespace quantBacktest::script
         EXPECT_GT(before, 0.05);
     }
 
+    // Issue #69: with a classification by date, a portfolio is neutral to the
+    // sectors of each decision day; and a table that never moves gives, bit
+    // for bit, the run of the one-per-asset form.
+    TEST(ScriptInterpreter, SectorNeutralityFollowsTheClassificationOfTheDay)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(400, 24, 41);
+        const std::string text = "strategy \"t\"\nuniverse all\nschedule rebalance monthly\nsignal mom = rank(momentum(3m, 5d)) within sector\n"
+                                 "portfolio rank_weights(mom, window=21d)\noverlay neutral(sector, by=sector), max_weight(30%)\n";
+        const Tables fixed = makeTables(market, 42);
+        const Tables moving = withMovingSectors(fixed, market.days, market.assets);
+        const ShortRun run = runShort(market, moving, text);
+        ASSERT_GT(run.history.size(), 5u);
+        Real withFirstRow = 0.0;
+        for (const AllocationRecord &r : run.history)
+        {
+            const Index day = dayOf(market, r.date);
+            std::map<std::int64_t, Real> net;
+            std::map<std::int64_t, Real> stale;
+            for (Index i = 0; i < market.assets; ++i)
+            {
+                const std::int64_t g = moving.sectorByDate[day * market.assets + i];
+                if (g >= 0)
+                {
+                    net[g] += r.weights[i];
+                }
+                stale[moving.sectorByDate[i]] += r.weights[i];
+            }
+            ASSERT_EQ(net.size(), 3u);
+            for (const auto &[group, weight] : net)
+            {
+                EXPECT_LE(std::abs(weight), 1e-13); // as TheNeutralitiesHoldOnEveryRebalancing
+            }
+            for (const auto &[group, weight] : stale)
+            {
+                withFirstRow = std::max(withFirstRow, std::abs(weight));
+            }
+        }
+        EXPECT_GT(withFirstRow, 0.01);
+
+        Tables repeated = fixed;
+        for (Index d = 0; d < market.days; ++d)
+        {
+            repeated.sectorByDate.insert(repeated.sectorByDate.end(), fixed.sector.begin(), fixed.sector.end());
+        }
+        const ShortRun once = runShort(market, fixed, text);
+        const ShortRun table = runShort(market, repeated, text);
+        ASSERT_EQ(once.history.size(), table.history.size());
+        for (Index k = 0; k < once.history.size(); ++k)
+        {
+            EXPECT_TRUE(identical(once.history[k].weights, table.history[k].weights));
+        }
+        Tables wrong = fixed;
+        wrong.sectorByDate.assign(market.assets, 0);
+        EXPECT_THROW(script::plan(run.program, wrong.data(), market.assets, market.dates, 252.0), Error);
+    }
+
     // A minimum-variance portfolio takes a beta of zero as a constraint, and
     // max_gross scales a portfolio down to its limit.
     TEST(ScriptInterpreter, BetaNeutralMinimumVarianceAndMaximumGross)
@@ -1086,11 +1222,19 @@ namespace quantBacktest::script
             "strategy \"t\"\nuniverse all\nschedule rebalance weekly\nsignal v = volatility(21d)\n"
             "portfolio long_short(v, long=bottom 20%, short=top 20%, weights=rank, window=30d)\n"
             "overlay buy_hold_band(20%, 40%)\n",
+            // A classification that moves (issue #69), in a score and in a
+            // neutrality.
+            "strategy \"t\"\nuniverse all\nschedule rebalance weekly\nsignal v = rank(volatility(21d)) within sector\n"
+            "portfolio rank_weights(v, window=30d)\noverlay neutral(sector, by=sector), max_weight(30%)\n",
         };
         for (const std::string &text : texts)
         {
             const testing::SyntheticMarket market = testing::makeMarket(300, text.find("half") != std::string::npos ? 8 : 24, 21);
-            const Tables tables = makeTables(market, 22);
+            Tables tables = makeTables(market, 22);
+            if (text.find("by=sector") != std::string::npos)
+            {
+                tables = withMovingSectors(std::move(tables), market.days, market.assets);
+            }
             const std::vector<Real> borrow(market.days, 0.01 / 252.0);
             CheckOptions options;
             options.allow_short = true;

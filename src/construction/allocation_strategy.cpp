@@ -522,6 +522,18 @@ namespace quantBacktest
         }
         // The scores, legs and betas of a script, on the assets that remain.
         SignalDay day;
+        const Neutrality &neutral = config_.neutral;
+        day.sectors = neutral.sectors;
+        if (neutral.sector_columns != 0)
+        {
+            // The classification of the decision day: a later row is never
+            // read (issue #69).
+            if (neutral.sectors.size() < (t + 1) * neutral.sector_columns)
+            {
+                throw Error("the sectors have no row for " + format_date(market.date(t)));
+            }
+            day.sectors = day.sectors.subspan(t * neutral.sector_columns, neutral.sector_columns);
+        }
         if (isSignal(config_.method) || config_.neutral.beta)
         {
             std::vector<std::uint8_t> flags(assets, 0);
@@ -871,7 +883,7 @@ namespace quantBacktest
             std::vector<std::int64_t> groups;
             for (Index j = 0; j < n; ++j)
             {
-                const std::int64_t g = neutral.sectors[eligible[j]];
+                const std::int64_t g = day.sectors[eligible[j]];
                 if (g >= 0 && w[j] != 0.0 && std::find(groups.begin(), groups.end(), g) == groups.end())
                 {
                     groups.push_back(g);
@@ -881,7 +893,7 @@ namespace quantBacktest
             for (const std::int64_t g : groups)
             {
                 row([&](Index j)
-                    { return neutral.sectors[eligible[j]] == g ? 1.0 : 0.0; });
+                    { return day.sectors[eligible[j]] == g ? 1.0 : 0.0; });
             }
         }
         return neutralize(w, count == 0 ? MatrixView{} : MatrixView{rows.data(), count, n}, config_.max_weight);
