@@ -11,6 +11,7 @@
 #include <cmath>
 #include <limits>
 #include <random>
+#include <regex>
 
 namespace quantBacktest
 {
@@ -445,6 +446,49 @@ namespace quantBacktest
         EXPECT_NE(w->figure("minimum_backtest_length")->method.find("for 10 trials"), std::string::npos);
         // The walk-forward and the rest read the columns only.
         EXPECT_EQ(w->figure("probability_of_backtest_overfitting")->value, a->figure("probability_of_backtest_overfitting")->value);
+    }
+
+    // Issue #76: every count of the validation section agrees with its noun.
+    TEST(StrategyReport, CountsAgreeWithTheirNouns)
+    {
+        const Path p = path(600, 0.0004, 0.01, 21);
+        const std::vector<Real> run = simple_returns(p.value);
+        const Index rows = run.size();
+        std::mt19937_64 random(23);
+        std::normal_distribution<Real> z(0.0, 0.01);
+        std::vector<Real> trials;
+        for (const Real r : run)
+        {
+            trials.push_back(r);
+            trials.push_back(z(random));
+        }
+        ReportInputs in;
+        in.dates = p.dates;
+        in.value = p.value;
+        in.cash_rate = p.cash;
+        in.trials = MatrixView(trials.data(), rows, 2);
+        in.chosen_trial = 0;
+        const std::regex plural("(^|[^0-9.])1 (other )?(trials|columns|tests|periods|steps|paths|groups|splits|blocks|assets|factors)\\b");
+        for (const Index others : {Index{0}, Index{1}, Index{2}})
+        {
+            in.other_trials = others;
+            const StrategyReport report = strategy_report(in, config(50));
+            const ReportSection *s = report.section("validation");
+            for (const NamedEstimate &f : s->figures)
+            {
+                EXPECT_FALSE(std::regex_search(f.estimate.method + " | " + f.estimate.convention, plural))
+                    << f.name << ": " << f.estimate.method << " | " << f.estimate.convention;
+            }
+            for (const OmittedMetric &o : s->omitted)
+            {
+                EXPECT_FALSE(std::regex_search(o.reason, plural)) << o.name << ": " << o.reason;
+            }
+            if (others > 0)
+            {
+                const std::string &text = s->figure("trials")->convention;
+                EXPECT_NE(text.find(others == 1 ? "1 trial on other windows" : "2 trials on other windows"), std::string::npos) << text;
+            }
+        }
     }
 
     // Issue #63: each omission says why that figure is missing, not why

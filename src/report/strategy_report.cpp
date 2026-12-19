@@ -59,6 +59,12 @@ namespace quantBacktest
             return {value, 0.0, value, value, confidence, std::move(method), std::move(convention), std::move(unit)};
         }
 
+        // "1 trial", "2 trials": the count and its noun agree (issue #76).
+        std::string counted(Index n, const std::string &noun)
+        {
+            return std::to_string(n) + " " + noun + (n == 1 ? "" : "s");
+        }
+
         void omit(ReportSection &section, std::string name, std::string reason)
         {
             section.omitted.push_back({std::move(name), std::move(reason)});
@@ -746,7 +752,7 @@ namespace quantBacktest
                     }
                 }
                 s.charts.push_back(c.overTime("weight other", c.in.dates, rest, "fraction of the value",
-                                              "summed exposure over the value of the " + std::to_string(assets - shown) + " other assets"));
+                                              "summed exposure over the value of the " + counted(assets - shown, "other asset")));
             }
             omit(s, "weights_by_sector", "no sector map is an input of the report yet");
             return s;
@@ -816,7 +822,7 @@ namespace quantBacktest
                 if (kept.size() < cols + 3)
                 {
                     const std::string reason = "the factors are given on " + std::to_string(kept.size()) + " of the " + std::to_string(c.returns.size()) +
-                                               " periods of the run, too few for a regression on " + std::to_string(cols) + " factors";
+                                               " periods of the run, too few for a regression on " + counted(cols, "factor");
                     for (const char *name : {"alpha", "timing", "rolling_loadings"})
                     {
                         omit(s, name, reason);
@@ -1254,11 +1260,11 @@ namespace quantBacktest
                     }
                 }
                 const HaircutSharpe h = haircut_sharpe_ratio(runSharpe, config, others);
-                const std::string how = "Harvey and Liu (2015), from the p-values of the " + std::to_string(others.size()) + " other trials" +
+                const std::string how = "Harvey and Liu (2015), from the p-values of the " + counted(others.size(), "other trial") +
                                         (c.in.chosen_trial == npos ? " (the run was not identified among them: it counts as one more test)" : "") +
-                                        ", " + std::to_string(h.tests) + " tests" +
-                                        (c.in.other_trials > 0 ? " (the " + std::to_string(c.in.other_trials) +
-                                                                     " trial(s) on other windows have no p-value on these periods and are not counted)"
+                                        ", " + counted(h.tests, "test") +
+                                        (c.in.other_trials > 0 ? " (without the " + counted(c.in.other_trials, "trial") +
+                                                                     " on other windows: no p-value on these periods)"
                                                                : "");
                 for (const auto &[name, adjustment] :
                      {std::pair<const char *, const HaircutAdjustment *>{"haircut_sharpe_ratio_bonferroni", &h.bonferroni},
@@ -1285,9 +1291,9 @@ namespace quantBacktest
                 {
                     s.figures.push_back({"minimum_backtest_length",
                                          statistic(minimum_backtest_length(n, runSharpe), c.confidence,
-                                                   "Bailey, Borwein, Lopez de Prado and Zhu (2014), theorem 2, for " + std::to_string(n) + " trials" +
-                                                       (c.in.other_trials > 0 ? " (" + std::to_string(cols) + " columns and " + std::to_string(c.in.other_trials) +
-                                                                                    " trials on other windows)"
+                                                   "Bailey, Borwein, Lopez de Prado and Zhu (2014), theorem 2, for " + counted(n, "trial") +
+                                                       (c.in.other_trials > 0 ? " (" + counted(cols, "column") + " and " + counted(c.in.other_trials, "trial") +
+                                                                                    " on other windows)"
                                                                               : ""),
                                                    "years of data under which the best of that many trials of no skill reaches the run's annualised Sharpe "
                                                    "ratio on average; the run has " +
@@ -1308,7 +1314,7 @@ namespace quantBacktest
                 config.threads = c.config.performance.bootstrap.threads;
                 config.max_clusters = c.config.validation.max_clusters;
                 const EffectiveTrials e = effective_number_of_trials(trials, config, c.control);
-                const std::string how = "optimal number of clusters of Lopez de Prado and Lewis (2019), " + std::to_string(cols) + " trials, quality " +
+                const std::string how = "optimal number of clusters of Lopez de Prado and Lewis (2019), " + counted(cols, "trial") + ", quality " +
                                         number(e.quality);
                 s.figures.push_back({"effective_trials",
                                      statistic(static_cast<Real>(e.clusters), c.confidence, how, "number of clusters of correlated trials: the trials that count as independent", "count")});
@@ -1322,8 +1328,8 @@ namespace quantBacktest
                          statistic(deflated_sharpe_ratio(sr, skewness(c.excess), kurtosis(c.excess), c.excess.size(), e.clusters, e.sharpe_deviation),
                                    c.confidence,
                                    how + ", dispersion of the Sharpe ratios of the clusters (inverse-variance weights within each)" +
-                                       (c.in.other_trials > 0 ? "; the " + std::to_string(c.in.other_trials) +
-                                                                    " trial(s) on other windows have no returns to cluster and are not counted"
+                                       (c.in.other_trials > 0 ? "; without the " + counted(c.in.other_trials, "trial") +
+                                                                    " on other windows: no returns to cluster"
                                                               : ""),
                                    "probability that the run's true Sharpe ratio is positive, with the effective number of trials in place of their count",
                                    "probability")});
@@ -1364,8 +1370,7 @@ namespace quantBacktest
                                                "the reality check studentized, less sensitive to poor trials", "probability")});
                 s.figures.push_back({"stepm_discoveries",
                                      statistic(static_cast<Real>(d.stepm.rejected.size()), c.confidence,
-                                               "Romano and Wolf (2005), studentized StepM, " + setup.str() + ", in " + std::to_string(d.stepm.critical_values.size()) +
-                                                   " steps",
+                                               "Romano and Wolf (2005), studentized StepM, " + setup.str() + ", in " + counted(d.stepm.critical_values.size(), "step"),
                                                "number of trials whose mean return " + against + " is positive, with the familywise error rate held at " +
                                                    number(level),
                                                "count")});
@@ -1412,8 +1417,8 @@ namespace quantBacktest
                 omit(s, "deflated_sharpe_ratio",
                      why + (trials.empty() ? "a deflated Sharpe ratio needs every trial of the research family"
                             : c.in.other_trials > 0
-                                ? "the " + std::to_string(c.in.other_trials) +
-                                      " trial(s) on other windows raise the number of trials, but the dispersion of the Sharpe ratios is estimated on "
+                                ? counted(c.in.other_trials, "trial") +
+                                      " on other windows added to the number of trials, but the dispersion of the Sharpe ratios is estimated on "
                                       "the columns of the table, which needs two"
                                 : "there is nothing to correct for, and a deflated Sharpe ratio on one trial would not be a correction"));
                 omit(s, "walk_forward",
@@ -1434,8 +1439,8 @@ namespace quantBacktest
             const Index others = c.in.other_trials;
             const Index n = cols + others;
             const std::string family =
-                others == 0 ? std::to_string(cols) + " trials of " + std::to_string(rows) + " periods"
-                            : std::to_string(n) + " trials (" + std::to_string(cols) + " columns of " + std::to_string(rows) + " periods and " +
+                others == 0 ? counted(cols, "trial") + " of " + counted(rows, "period")
+                            : counted(n, "trial") + " (" + counted(cols, "column") + " of " + counted(rows, "period") + " and " +
                                   std::to_string(others) + " on other windows, counted in N but not in the dispersion of the Sharpe ratios)";
 
             // The run's own Sharpe ratio, deflated by the number of trials and
@@ -1456,8 +1461,8 @@ namespace quantBacktest
             const Real threshold = expected_maximum_sharpe(n, deviation);
             s.figures.push_back({"trials", exact(static_cast<Real>(n), c.confidence,
                                                  others == 0 ? "number of trials of the research family (columns of the table)"
-                                                             : "number of trials of the research family: " + std::to_string(cols) + " columns of the table and " +
-                                                                   std::to_string(others) + " trials on other windows",
+                                                             : "number of trials of the research family: " + counted(cols, "column") + " of the table and " +
+                                                                   counted(others, "trial") + " on other windows",
                                                  "count")});
             s.figures.push_back({"expected_maximum_sharpe",
                                  statistic(threshold * annual, c.confidence, "Bailey and Lopez de Prado (2014), from the " + family,
@@ -1488,8 +1493,8 @@ namespace quantBacktest
                 const WalkForwardResult wf = walk_forward(trials, config);
                 const Estimate oos = sharpe_estimate(wf.returns, c.ppy, c.confidence);
                 Estimate figure = oos;
-                figure.convention = "annualised Sharpe ratio of the walk-forward returns: the trial chosen on each " + std::to_string(config.train) +
-                                    " periods, applied to the next " + std::to_string(config.test);
+                figure.convention = "annualised Sharpe ratio of the walk-forward returns: the trial chosen on each " + counted(config.train, "period") +
+                                    ", applied to the next " + std::to_string(config.test);
                 s.figures.push_back({"walk_forward_sharpe_ratio", figure});
                 Table folds{"walk_forward_folds", "row of the table where each test starts, trial chosen, annualised Sharpe ratio in and out of sample", {}};
                 folds.columns = {{"test_begin", "row", {}}, {"chosen", "trial", {}}, {"in_sample_sharpe", "annualised Sharpe ratio", {}}, {"out_of_sample_sharpe", "annualised Sharpe ratio", {}}};
@@ -1517,8 +1522,8 @@ namespace quantBacktest
                 const CpcvResult cv = combinatorial_purged_cv(trials, config);
                 std::vector<Real> sorted = cv.path_sharpes;
                 std::sort(sorted.begin(), sorted.end());
-                const std::string setup = std::to_string(cv.paths) + " paths of " + std::to_string(v.groups) + " groups, " + std::to_string(v.test_groups) +
-                                          " held out, purge " + std::to_string(v.purge) + " and embargo " + std::to_string(v.embargo) + " periods";
+                const std::string setup = counted(cv.paths, "path") + " of " + counted(v.groups, "group") + ", " + std::to_string(v.test_groups) +
+                                          " held out, purge " + std::to_string(v.purge) + " and embargo " + counted(v.embargo, "period");
                 s.figures.push_back({"cpcv_median_path_sharpe",
                                      {quantileSorted(sorted, 0.5), 0.0, quantileSorted(sorted, 0.5 - 0.5 * c.confidence),
                                       quantileSorted(sorted, 0.5 + 0.5 * c.confidence), c.confidence,
@@ -1543,8 +1548,8 @@ namespace quantBacktest
                 const BacktestOverfitting pbo = probability_of_backtest_overfitting(trials, v.blocks);
                 s.figures.push_back({"probability_of_backtest_overfitting",
                                      statistic(pbo.probability, c.confidence,
-                                               "Bailey, Borwein, Lopez de Prado and Zhu (2017), " + std::to_string(pbo.splits) + " splits of " +
-                                                   std::to_string(v.blocks) + " blocks: a frequency over splits that share their data",
+                                               "Bailey, Borwein, Lopez de Prado and Zhu (2017), " + counted(pbo.splits, "split") + " of " +
+                                                   counted(v.blocks, "block") + ": a frequency over splits that share their data",
                                                "share of the splits where the trial best in sample ranks below the median out of sample", "probability")});
                 s.charts.push_back(histogram("pbo_logits", pbo.logits, 20, "logit of the out-of-sample rank",
                                              "distribution over the splits of ln(w / (1 - w)), w the out-of-sample rank of the in-sample champion"));
