@@ -459,6 +459,14 @@ namespace quantBacktest::script
                 EXPECT_TRUE(identical(before, valuesAt(p, other, unpublished, day, Type::Cross))) << expression << " on day " << day;
             }
         }
+        // A lagged beta is the one computed on its own day, with what had been
+        // published then: not with the values published since.
+        const Program beta = compiled(scriptFor({"beta(factor(\"mkt_rf\"), 40d)", Type::Cross}));
+        const Program lagged = compiled(scriptFor({"lag(beta(factor(\"mkt_rf\"), 40d), 10d)", Type::Cross}));
+        for (Index day = 150; day < 190; ++day)
+        {
+            EXPECT_TRUE(identical(valuesAt(lagged, market, tables, day, Type::Cross), valuesAt(beta, market, tables, day - 10, Type::Cross))) << day;
+        }
         // The value of the day itself is not known on it.
         const Program today = compiled(scriptFor({"factor(\"mkt_rf\")", Type::Series}));
         EXPECT_TRUE(std::isnan(valuesAt(today, market, tables, 200, Type::Series).front()));
