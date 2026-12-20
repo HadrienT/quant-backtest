@@ -222,6 +222,52 @@ def test_time_series_momentum_and_carry_on_futures_products():
     assert "Koijen, Moskowitz, Pedersen and Vrugt (2018)" in carry["read_back"]
 
 
+@pytest.mark.parametrize(
+    "portfolio, product, sign",
+    [
+        ("equal_weight(window=21d)", "UP", 1.0),
+        (
+            "ts_momentum(lookback=3m, target=40%, center_of_mass=20d, window=63d)",
+            "DN",
+            -1.0,
+        ),
+    ],
+)
+def test_a_product_that_rolls_out_of_the_universe_is_closed(portfolio, product, sign):
+    """Issue #78: the next contract is not a member on the day of the roll.
+    The position, long or short, is closed there instead of stopping the run,
+    and a rebalancing opens it again once its active contract is a member."""
+    dates, close, _, instruments, roots = two_products()
+    # The contract left out is the third: the short has its signal by then.
+    before, out, after = roots[product][1:4]
+    members = np.ones(close.shape, dtype=bool)
+    members[:, out] = False
+    script = (
+        f'strategy "t"\nuniverse u\nschedule rebalance monthly\nportfolio {portfolio}\n'
+    )
+    result = run_on_products(script, universes={"u": members})
+    shares = result["strategy"]["shares"]
+
+    # Held to the roll, never in the contract left out, then in the next one.
+    assert (shares[:, out] == 0.0).all()
+    held = np.flatnonzero(shares[:, before])
+    assert (np.sign(shares[held, before]) == sign).all()
+    expiry = np.datetime64(instruments["expiry"][before])
+    roll = np.flatnonzero((expiry - dates).astype("int64") <= 8)[0]
+    # Decided at the close of the roll day, executed on the next one.
+    assert held[-1] == roll
+    again = np.flatnonzero(shares[:, after])
+    assert len(again) and again[0] > roll + 20
+    product_shares = shares[:, roots[product]]
+    assert (product_shares[roll + 1 : again[0]] == 0.0).all()
+
+    # With every contract a member, the same script rolls into it.
+    everyone = run_on_products(
+        script, universes={"u": np.ones(close.shape, dtype=bool)}
+    )
+    assert everyone["strategy"]["shares"][roll + 1, out] * sign > 0.0
+
+
 # ---- Tables by column of the data, read by a strategy over products (#77) ----
 #
 # The strategy sees E0, E1, E2, UP, DN; the tables have one column per equity
