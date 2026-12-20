@@ -109,9 +109,10 @@ namespace quantBacktest
     /// the product are closed. On a day the strategy leaves a product alone,
     /// a position in a contract that is no longer active is rolled: closed,
     /// and the same notional, as a fraction of the value, opened in the
-    /// active contract. The engine nets and costs both legs. Nothing is
-    /// rolled while a decision waits for its execution. The strategy must
-    /// decide in target weights.
+    /// active contract. If that contract is outside the universe that day,
+    /// the product has left it and the position is closed instead. The engine
+    /// nets and costs both legs. Nothing is rolled while a decision waits for
+    /// its execution. The strategy must decide in target weights.
     class FuturesAdapter final : public Strategy
     {
       public:

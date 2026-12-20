@@ -313,7 +313,9 @@ namespace quantBacktest
                 {
                     continue;
                 }
-                target = exposure[r] / book.value;
+                // A product whose next contract is outside the universe has
+                // left it: the position is closed, long or short.
+                target = market.in_universe(t, now) ? exposure[r] / book.value : 0.0;
             }
             if (now == npos)
             {

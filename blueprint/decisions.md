@@ -608,8 +608,12 @@ transaction costs; Donohue and Yip (2003); Masters (2003); Sun et al. (2006).
   would need the future calendar. A `FuturesAdapter` puts the target weight of a product on its
   active contract and closes the others. On a day the strategy leaves the product alone, it rolls a
   position that is no longer in the active contract, at the same notional as a fraction of the
-  value. The engine nets and costs both legs. The allocations, `run_with_comparisons` (buy and hold
-  rolls too), the grid and `decide_at` take the book of products.
+  value. The engine nets and costs both legs. **When the new active contract is outside the universe
+  that day, the position is closed instead** (decided on 2026-12-19, issue #78): the product has left
+  the universe, and keeping it would mean buying a contract outside it. An equity that leaves the
+  universe is held until the next rebalancing, because holding it buys nothing. A product that comes
+  back is bought again by the next rebalancing only. The allocations, `run_with_comparisons` (buy
+  and hold rolls too), the grid and `decide_at` take the book of products.
 
 **Why.**
 - quant-trading paper-trades index futures with the same code as the backtest (its ADR-004), and B12
