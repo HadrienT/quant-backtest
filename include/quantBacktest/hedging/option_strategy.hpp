@@ -1,0 +1,256 @@
+#ifndef QUANTBACKTEST_HEDGING_OPTION_STRATEGY_HPP
+#define QUANTBACKTEST_HEDGING_OPTION_STRATEGY_HPP
+
+#include "quantBacktest/core/run_control.hpp"
+#include "quantBacktest/core/types.hpp"
+
+#include <cstdint>
+#include <limits>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace quantBacktest
+{
+
+    // A strategy on listed options over historical chains (B18, lot 1;
+    // blueprint/wp/B18-option-strategies.md, section 5, and ADR-017). One
+    // root of European, cash-settled index options is traded at the close:
+    // contracts are chosen by a declared rule, filled at a declared fraction of
+    // the quoted half-spread, held in whole contracts times the multiplier,
+    // marked every day and settled in cash at expiry. Only this module
+    // computes implied volatilities and deltas, with the quantModeling
+    // library; the interface is plain data.
+
+    /// How an expiry pays: from the final settlement value of the expiry
+    /// (the special opening quotation, SET, of the AM-settled SPX monthlies),
+    /// or from the close of the underlying on the expiry date (PM-settled).
+    enum class OptionSettlement
+    {
+        CashAm,
+        CashPm,
+    };
+
+    /// The quotes of one root, columnar, one row per (date, contract), in the
+    /// shape of `options.chain_history`. Rows are sorted by date; the order
+    /// inside a date does not matter. A missing bid or ask is a NaN.
+    struct OptionChain
+    {
+        std::span<const Date> date;
+        std::span<const Date> expiry;
+        /// 1 for a call, 0 for a put.
+        std::span<const std::uint8_t> is_call;
+        std::span<const Real> strike;
+        std::span<const Real> bid;
+        std::span<const Real> ask;
+    };
+
+    /// The forward and the discount factor to the expiry, seen on a date,
+    /// from put-call parity (`options.chain_iv_expiries`). One row per
+    /// (date, expiry); the forward is that of the underlying in index points.
+    struct ExpiryTerms
+    {
+        std::span<const Date> date;
+        std::span<const Date> expiry;
+        std::span<const Real> forward;
+        std::span<const Real> discount;
+    };
+
+    /// The final settlement value of each expiry (`refdata.final_settlements`),
+    /// for `OptionSettlement::CashAm`.
+    struct FinalSettlements
+    {
+        std::span<const Date> expiry;
+        std::span<const Real> value;
+    };
+
+    /// The underlying on the calendar of the run: its close and the simple
+    /// rate cash earns over the period that ends on each date (as
+    /// `MarketData::cash_rate`). An empty rate means cash earns nothing.
+    struct OptionUnderlying
+    {
+        std::span<const Date> dates;
+        std::span<const Real> close;
+        std::span<const Real> cash_rate;
+    };
+
+    enum class OptionSide
+    {
+        Long,
+        Short,
+    };
+
+    /// Which listed expiry: the nearest to `days` calendar days ahead (ties to
+    /// the later one), or the first one later than `days` calendar days ahead.
+    enum class ExpiryRule
+    {
+        Nearest,
+        FirstAfter,
+    };
+
+    /// Which listed strike, among those of the chosen expiry and type quoted
+    /// that day with a usable quote:
+    /// - `Atm`: nearest to the underlying close (ties to the lower strike);
+    /// - `AtmBelow` / `AtmAbove`: the highest strike at most / the lowest at
+    ///   least the close;
+    /// - `Moneyness`: nearest to `value` x the close (ties to the lower);
+    /// - `Delta`: nearest by |delta - value| (ties to the lower strike); none
+    ///   within `within` is an error, never a widening of the search.
+    enum class StrikeRule
+    {
+        Atm,
+        AtmBelow,
+        AtmAbove,
+        Moneyness,
+        Delta,
+    };
+
+    /// How many contracts. Quantities are rounded down to whole contracts.
+    /// - `Collateral`: a short put whose strike x multiplier x quantity is at
+    ///   most `value` x the equity of the day (the Cboe PutWrite rule when
+    ///   `value` is 1);
+    /// - `Notional`: underlying close x multiplier x quantity at most `value` x
+    ///   the equity;
+    /// - `Contracts`: `value` contracts, a whole number.
+    enum class SizeRule
+    {
+        Collateral,
+        Notional,
+        Contracts,
+    };
+
+    /// When the position is renewed: once the previous one has expired (a
+    /// position is held to expiry), or every `roll_every` trading days, the
+    /// held contract being sold back first.
+    enum class RollRule
+    {
+        AtExpiry,
+        EveryTradingDays,
+    };
+
+    struct OptionStrategySpec
+    {
+        std::string name;
+        OptionSide side = OptionSide::Short;
+        bool is_call = false;
+
+        ExpiryRule expiry_rule = ExpiryRule::Nearest;
+        Real expiry_days = 30.0;
+
+        StrikeRule strike_rule = StrikeRule::Atm;
+        /// The moneyness, or the target delta (dV/dS, negative for a put).
+        Real strike_value = 0.0;
+        /// For `StrikeRule::Delta`.
+        Real delta_within = 0.0;
+
+        SizeRule size_rule = SizeRule::Collateral;
+        Real size_value = 1.0;
+
+        RollRule roll_rule = RollRule::AtExpiry;
+        Index roll_every = 0;
+
+        /// Fraction of the quoted half-spread paid on every fill: 0 fills at
+        /// the mid, 1 at the bid or the ask. It has no default (section
+        /// 5.10, decision 2): NaN is refused.
+        Real half_spread_fraction = std::numeric_limits<Real>::quiet_NaN();
+
+        Real multiplier = 100.0;
+        OptionSettlement settlement = OptionSettlement::CashAm;
+
+        /// Largest age, in trading days, of a mark taken from the model when
+        /// the quote is not usable (section 5.10, decision 4).
+        Index max_model_mark_age = 5;
+
+        /// The band the caller kept when it filtered the chain, printed and
+        /// checked: a contract chosen at the edge of the band is an error,
+        /// since the right one may lie outside. NaN: the chain was not
+        /// filtered on that axis.
+        Real max_expiry_days = std::numeric_limits<Real>::quiet_NaN();
+        Real max_abs_log_moneyness = std::numeric_limits<Real>::quiet_NaN();
+
+        Real initial_equity = 1'000'000.0;
+    };
+
+    /// What happened to an order or a position, in the journal.
+    enum class OptionEvent
+    {
+        Opened,
+        Closed,
+        /// Not filled: the contract had no usable quote at the close.
+        RejectedNoQuote,
+        /// Expired and settled in cash.
+        Settled,
+    };
+
+    struct OptionJournalEntry
+    {
+        Date date = 0;
+        Date expiry = 0;
+        bool is_call = false;
+        Real strike = 0.0;
+        /// Signed contracts traded (or settled); a rejected order keeps the
+        /// quantity it asked for.
+        Real quantity = 0.0;
+        /// Fill price per unit of the underlying, or the settlement payoff.
+        Real price = 0.0;
+        /// The mid at the fill, and the half-spread cost of it, in currency.
+        Real mid = 0.0;
+        Real cost = 0.0;
+        /// The delta of the contract at the fill (NaN when not computed).
+        Real delta = std::numeric_limits<Real>::quiet_NaN();
+        OptionEvent event = OptionEvent::Opened;
+    };
+
+    /// Where a mark came from.
+    enum class MarkSource
+    {
+        Mid,
+        Model,
+    };
+
+    struct OptionStrategyResult
+    {
+        std::vector<Date> dates;
+        std::vector<Real> equity;
+        std::vector<Real> cash;
+        /// Value of the open options at their marks, signed.
+        std::vector<Real> options_value;
+        /// Collateral held aside for short puts (part of `cash`).
+        std::vector<Real> collateral;
+
+        std::vector<OptionJournalEntry> journal;
+
+        /// The parts of equity - initial equity, which they add up to (the
+        /// conservation test of the companion, section 16): premiums at the
+        /// mid (received positive), settlements, interest, the open value,
+        /// and the half-spread costs (positive, subtracted).
+        Real premiums = 0.0;
+        Real settlements = 0.0;
+        Real interest = 0.0;
+        Real open_value = 0.0;
+        Real costs = 0.0;
+
+        /// Marks of held contracts by source, over the run, and the oldest
+        /// model mark met.
+        Index mid_marks = 0;
+        Index model_marks = 0;
+        Index oldest_model_mark = 0;
+        /// Put-call parity checks made on the held and chosen strikes.
+        Index parity_checks = 0;
+
+        std::string conventions;
+    };
+
+    /// Throws `Error` on an inconsistent input or specification, on a
+    /// put-call parity violation of the day's quotes beyond their spreads, on
+    /// a model mark older than the limit, on a missing final settlement value,
+    /// and `Cancelled` if asked to stop. The run never repairs a quote.
+    OptionStrategyResult run_option_strategy(const OptionUnderlying &underlying, const OptionChain &chain,
+                                             const ExpiryTerms &terms, const FinalSettlements &settlements,
+                                             const OptionStrategySpec &spec, const RunControl &control = {});
+
+    std::string option_event_name(OptionEvent event);
+
+} // namespace quantBacktest
+
+#endif

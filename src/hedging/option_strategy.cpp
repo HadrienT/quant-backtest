@@ -1,0 +1,645 @@
+#include "quantBacktest/hedging/option_strategy.hpp"
+
+#include "quantBacktest/core/error.hpp"
+
+#include "quantModeling/models/equity/sabr.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <optional>
+#include <unordered_map>
+
+namespace quantBacktest
+{
+
+    namespace
+    {
+
+        namespace qm = quantModeling;
+
+        constexpr Real kNaN = std::numeric_limits<Real>::quiet_NaN();
+        constexpr Real kDaysPerYear = 365.0;
+
+        std::uint64_t pairKey(Date a, Date b)
+        {
+            return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) << 32) | static_cast<std::uint32_t>(b);
+        }
+
+        std::string number(Real x)
+        {
+            char buffer[32];
+            std::snprintf(buffer, sizeof buffer, "%.6g", x);
+            return buffer;
+        }
+
+        Real normalCdf(Real x)
+        {
+            return 0.5 * std::erfc(-x / std::sqrt(2.0));
+        }
+
+        bool usable(Real bid, Real ask)
+        {
+            return !is_missing(bid) && !is_missing(ask) && bid > 0.0 && ask >= bid;
+        }
+
+        // One listed contract.
+        struct Contract
+        {
+            Date expiry = 0;
+            bool is_call = false;
+            Real strike = 0.0;
+
+            bool operator==(const Contract &) const = default;
+        };
+
+        struct Quote
+        {
+            Real bid = kNaN;
+            Real ask = kNaN;
+
+            bool usable() const { return quantBacktest::usable(bid, ask); }
+            Real mid() const { return 0.5 * (bid + ask); }
+            Real halfSpread() const { return 0.5 * (ask - bid); }
+        };
+
+        struct Terms
+        {
+            Real forward = kNaN;
+            Real discount = kNaN;
+        };
+
+        struct Position
+        {
+            Contract contract;
+            Real quantity = 0.0;
+            Index opened = 0;
+            // Last implied volatility read from a usable mid, and the number of
+            // trading days the mark has been taken from the model since.
+            Real implied = kNaN;
+            Index model_age = 0;
+            Real mark = kNaN;
+        };
+
+        // Black-76 on the forward to the expiry: the price of the contract and
+        // its delta to the underlying close, dV/dS = D N(d1) F / S for a call,
+        // D (N(d1) - 1) F / S for a put (F = S e^{(r-q)T}).
+        Real modelPrice(const Contract &c, const Terms &terms, Real ttm, Real vol)
+        {
+            const Real call = qm::black76_call_price(terms.forward, c.strike, ttm, vol, terms.discount);
+            return c.is_call ? call : call - terms.discount * (terms.forward - c.strike);
+        }
+
+        Real impliedVol(const Contract &c, const Terms &terms, Real ttm, Real price)
+        {
+            const Real call = c.is_call ? price : price + terms.discount * (terms.forward - c.strike);
+            return qm::black76_implied_vol(call, terms.forward, c.strike, ttm, terms.discount);
+        }
+
+        Real spotDelta(const Contract &c, const Terms &terms, Real ttm, Real vol, Real spot)
+        {
+            const Real d1 = (std::log(terms.forward / c.strike) + 0.5 * vol * vol * ttm) / (vol * std::sqrt(ttm));
+            const Real n = normalCdf(d1);
+            return terms.discount * (c.is_call ? n : n - 1.0) * terms.forward / spot;
+        }
+
+        std::string describe(const Contract &c)
+        {
+            return std::string(c.is_call ? "call " : "put ") + number(c.strike) + " expiring " + format_date(c.expiry);
+        }
+
+        void validate(const OptionUnderlying &u, const OptionChain &chain, const ExpiryTerms &terms,
+                      const FinalSettlements &settlements, const OptionStrategySpec &spec)
+        {
+            if (u.dates.empty())
+                throw Error("the underlying has no date");
+            if (u.close.size() != u.dates.size())
+                throw Error("the underlying needs one close per date");
+            if (!u.cash_rate.empty() && u.cash_rate.size() != u.dates.size())
+                throw Error("the cash rate needs one value per date of the underlying");
+            for (Index t = 1; t < u.dates.size(); ++t)
+                if (u.dates[t] <= u.dates[t - 1])
+                    throw Error("the dates of the underlying must be strictly increasing");
+
+            const Index n = chain.date.size();
+            if (chain.expiry.size() != n || chain.is_call.size() != n || chain.strike.size() != n || chain.bid.size() != n ||
+                chain.ask.size() != n)
+                throw Error("the option chain needs the same number of rows in every column");
+            for (Index r = 1; r < n; ++r)
+                if (chain.date[r] < chain.date[r - 1])
+                    throw Error("the rows of the option chain must be sorted by date");
+            for (Index r = 0; r < n; ++r)
+            {
+                if (!(chain.strike[r] > 0.0))
+                    throw Error("a strike of the chain is not positive, on " + format_date(chain.date[r]));
+                if (chain.expiry[r] < chain.date[r])
+                    throw Error("a quote of the chain on " + format_date(chain.date[r]) + " is for an expiry already past");
+                if (!is_missing(chain.bid[r]) && !is_missing(chain.ask[r]) && chain.ask[r] < chain.bid[r])
+                    throw Error("a quote of the chain has its ask below its bid: " +
+                                describe({chain.expiry[r], chain.is_call[r] != 0, chain.strike[r]}) + " on " + format_date(chain.date[r]));
+            }
+
+            const Index m = terms.date.size();
+            if (terms.expiry.size() != m || terms.forward.size() != m || terms.discount.size() != m)
+                throw Error("the expiry terms need the same number of rows in every column");
+            if (settlements.value.size() != settlements.expiry.size())
+                throw Error("the final settlements need one value per expiry");
+
+            if (is_missing(spec.half_spread_fraction))
+                throw Error("the fill has no default: declare the fraction of the quoted half-spread paid on every fill");
+            if (!(spec.half_spread_fraction >= 0.0 && spec.half_spread_fraction <= 1.0))
+                throw Error("the fraction of the half-spread paid on a fill must be between 0 and 1");
+            if (!(spec.multiplier > 0.0))
+                throw Error("the contract multiplier must be positive");
+            if (!(spec.expiry_days >= 0.0))
+                throw Error("the expiry rule needs a number of calendar days at least 0");
+            if (!(spec.initial_equity > 0.0))
+                throw Error("the initial equity must be positive");
+            if (spec.side == OptionSide::Short && spec.is_call)
+                throw Error("a short call is refused: it would be uncovered, and covering it with the underlying (the "
+                            "buy-write) is not in this version (B18, lot 3)");
+            if (spec.size_rule == SizeRule::Collateral && !(spec.side == OptionSide::Short && !spec.is_call))
+                throw Error("collateral sizing is for short puts only");
+            if (!(spec.size_value > 0.0))
+                throw Error("the size must be positive");
+            if (spec.size_rule == SizeRule::Contracts && spec.size_value != std::floor(spec.size_value))
+                throw Error("a number of contracts must be whole");
+            if (spec.strike_rule == StrikeRule::Moneyness && !(spec.strike_value > 0.0))
+                throw Error("the moneyness of the strike rule must be positive");
+            if (spec.strike_rule == StrikeRule::Delta)
+            {
+                if (!(spec.delta_within > 0.0))
+                    throw Error("a delta rule needs a positive tolerance");
+                const bool sign = spec.is_call ? spec.strike_value > 0.0 && spec.strike_value < 1.0
+                                               : spec.strike_value < 0.0 && spec.strike_value > -1.0;
+                if (!sign)
+                    throw Error("the target delta must lie in (0, 1) for a call and in (-1, 0) for a put");
+            }
+            if (spec.roll_rule == RollRule::EveryTradingDays && spec.roll_every == 0)
+                throw Error("a roll every N trading days needs N > 0");
+            if (!is_missing(spec.max_expiry_days) && !(spec.max_expiry_days > spec.expiry_days))
+                throw Error("the expiry band of the filtered chain must reach beyond the target of the expiry rule");
+            if (!is_missing(spec.max_abs_log_moneyness) && !(spec.max_abs_log_moneyness > 0.0))
+                throw Error("the log-moneyness band of the filtered chain must be positive");
+        }
+
+        std::string conventions(const OptionStrategySpec &spec, bool hasRate)
+        {
+            std::string c = "options: European, settled in cash at expiry from ";
+            c += spec.settlement == OptionSettlement::CashAm ? "the final settlement value of the expiry (AM)"
+                                                             : "the close of the underlying on the expiry date (PM)";
+            c += "; multiplier " + number(spec.multiplier);
+            c += "; decision and fills at the close, at the mid plus " + number(100.0 * spec.half_spread_fraction) +
+                 "% of the quoted half-spread on a purchase, minus it on a sale; no fill without a usable quote (bid > 0, ask >= bid)";
+            c += "; marks: the mid of a usable quote, otherwise Black-76 at the contract's last implied volatility with the "
+                 "day's forward and discount, for at most " +
+                 std::to_string(spec.max_model_mark_age) + " trading days";
+            c += "; time to expiry in calendar days / 365; delta is dV/dS of the underlying close; implied volatilities by the "
+                 "quantModeling library";
+            c += "; put-call parity checked on every held or chosen strike, within the sum of the two half-spreads";
+            c += spec.size_rule == SizeRule::Collateral ? "; short puts sized so that strike x multiplier x contracts is at most " +
+                                                              number(100.0 * spec.size_value) + "% of equity"
+                 : spec.size_rule == SizeRule::Notional ? "; contracts sized so that close x multiplier x contracts is at most " +
+                                                              number(100.0 * spec.size_value) + "% of equity"
+                                                        : "; " + number(spec.size_value) + " contracts";
+            c += ", rounded down; a short put holds strike x multiplier x contracts of cash aside";
+            c += spec.roll_rule == RollRule::AtExpiry ? "; held to expiry, renewed at the close of the day it settles"
+                                                      : "; renewed every " + std::to_string(spec.roll_every) + " trading days";
+            c += hasRate ? "; cash earns the simple rate given for each period" : "; cash earns no interest (no rate was given)";
+            if (!is_missing(spec.max_expiry_days))
+                c += "; chain filtered to expiries within " + number(spec.max_expiry_days) + " calendar days";
+            if (!is_missing(spec.max_abs_log_moneyness))
+                c += "; chain filtered to |log(strike / close)| <= " + number(spec.max_abs_log_moneyness);
+            return c;
+        }
+
+        class Run
+        {
+          public:
+            Run(const OptionUnderlying &u, const OptionChain &chain, const ExpiryTerms &terms,
+                const FinalSettlements &settlements, const OptionStrategySpec &spec, const RunControl &control)
+                : u_(u), chain_(chain), spec_(spec), control_(control)
+            {
+                for (Index r = 0; r < terms.date.size(); ++r)
+                    terms_[pairKey(terms.date[r], terms.expiry[r])] = {terms.forward[r], terms.discount[r]};
+                for (Index r = 0; r < settlements.expiry.size(); ++r)
+                    settlements_[settlements.expiry[r]] = settlements.value[r];
+                indexChain();
+                result_.conventions = conventions(spec, !u.cash_rate.empty());
+            }
+
+            OptionStrategyResult run()
+            {
+                cash_ = spec_.initial_equity;
+                for (Index t = 0; t < u_.dates.size(); ++t)
+                {
+                    control_.check_cancelled();
+                    t_ = t;
+                    if (t > 0 && !u_.cash_rate.empty())
+                    {
+                        const Real interest = cash_ * u_.cash_rate[t];
+                        cash_ += interest;
+                        result_.interest += interest;
+                    }
+                    settle();
+                    if (position_)
+                        mark();
+                    trade();
+                    record();
+                    control_.report(static_cast<double>(t + 1) / static_cast<double>(u_.dates.size()));
+                }
+                result_.open_value = optionsValue();
+                return std::move(result_);
+            }
+
+          private:
+            const OptionUnderlying &u_;
+            const OptionChain &chain_;
+            const OptionStrategySpec &spec_;
+            const RunControl &control_;
+
+            std::unordered_map<std::uint64_t, Terms> terms_;
+            std::unordered_map<Date, Real> settlements_;
+            // Rows of the chain for each date of the underlying: [first, last).
+            std::vector<std::pair<Index, Index>> rows_;
+
+            OptionStrategyResult result_;
+            std::optional<Position> position_;
+            Real cash_ = 0.0;
+            Index t_ = 0;
+
+            Date today() const { return u_.dates[t_]; }
+            Real close() const { return u_.close[t_]; }
+            Real ttm(Date expiry) const { return static_cast<Real>(expiry - today()) / kDaysPerYear; }
+
+            void indexChain()
+            {
+                rows_.assign(u_.dates.size(), {0, 0});
+                Index r = 0;
+                const Index n = chain_.date.size();
+                for (Index t = 0; t < u_.dates.size(); ++t)
+                {
+                    if (r < n && chain_.date[r] < u_.dates[t])
+                        throw Error("the option chain has a quote on " + format_date(chain_.date[r]) +
+                                    ", a date outside the calendar of the underlying");
+                    const Index first = r;
+                    while (r < n && chain_.date[r] == u_.dates[t])
+                        ++r;
+                    rows_[t] = {first, r};
+                }
+                if (r < n)
+                    throw Error("the option chain has a quote on " + format_date(chain_.date[r]) +
+                                ", a date outside the calendar of the underlying");
+            }
+
+            Contract contractAt(Index r) const { return {chain_.expiry[r], chain_.is_call[r] != 0, chain_.strike[r]}; }
+
+            std::optional<Quote> quote(const Contract &c) const
+            {
+                for (Index r = rows_[t_].first; r < rows_[t_].second; ++r)
+                    if (contractAt(r) == c)
+                        return Quote{chain_.bid[r], chain_.ask[r]};
+                return std::nullopt;
+            }
+
+            Terms terms(Date expiry) const
+            {
+                const auto it = terms_.find(pairKey(today(), expiry));
+                if (it == terms_.end() || !(it->second.forward > 0.0) || !(it->second.discount > 0.0))
+                    throw Error("no forward and discount for the expiry " + format_date(expiry) + " on " + format_date(today()));
+                return it->second;
+            }
+
+            Real optionsValue() const
+            {
+                return position_ ? position_->quantity * spec_.multiplier * position_->mark : 0.0;
+            }
+
+            Real collateral() const
+            {
+                if (!position_ || position_->quantity >= 0.0 || position_->contract.is_call)
+                    return 0.0;
+                return -position_->quantity * spec_.multiplier * position_->contract.strike;
+            }
+
+            // Settles a held contract whose expiry is today or was before today
+            // (the next date of the calendar).
+            void settle()
+            {
+                if (!position_ || position_->contract.expiry > today())
+                    return;
+                const Contract &c = position_->contract;
+                Real level = kNaN;
+                if (spec_.settlement == OptionSettlement::CashAm)
+                {
+                    const auto it = settlements_.find(c.expiry);
+                    if (it == settlements_.end() || is_missing(it->second))
+                        throw Error("no final settlement value for the expiry " + format_date(c.expiry) + " of the held " +
+                                    describe(c));
+                    level = it->second;
+                }
+                else
+                {
+                    if (c.expiry != today() || is_missing(close()))
+                        throw Error("a PM-settled expiry needs the close of the underlying on " + format_date(c.expiry));
+                    level = close();
+                }
+                const Real payoff = c.is_call ? std::max(level - c.strike, 0.0) : std::max(c.strike - level, 0.0);
+                const Real flow = position_->quantity * spec_.multiplier * payoff;
+                cash_ += flow;
+                result_.settlements += flow;
+                result_.journal.push_back({today(), c.expiry, c.is_call, c.strike, position_->quantity, payoff, payoff, 0.0, kNaN,
+                                           OptionEvent::Settled});
+                position_.reset();
+            }
+
+            void mark()
+            {
+                Position &p = *position_;
+                const std::optional<Quote> q = quote(p.contract);
+                if (q && q->usable())
+                {
+                    p.mark = q->mid();
+                    p.model_age = 0;
+                    const Real vol = impliedVol(p.contract, terms(p.contract.expiry), ttm(p.contract.expiry), p.mark);
+                    if (!is_missing(vol))
+                        p.implied = vol;
+                    ++result_.mid_marks;
+                    checkParity(p.contract);
+                    return;
+                }
+                if (is_missing(p.implied))
+                    throw Error("the held " + describe(p.contract) + " has no usable quote on " + format_date(today()) +
+                                " and no implied volatility was ever read for it: it cannot be marked");
+                ++p.model_age;
+                if (p.model_age > spec_.max_model_mark_age)
+                    throw Error("the held " + describe(p.contract) + " has had no usable quote for " + std::to_string(p.model_age) +
+                                " trading days on " + format_date(today()) + ", more than the declared limit of " +
+                                std::to_string(spec_.max_model_mark_age));
+                p.mark = modelPrice(p.contract, terms(p.contract.expiry), ttm(p.contract.expiry), p.implied);
+                ++result_.model_marks;
+                result_.oldest_model_mark = std::max(result_.oldest_model_mark, p.model_age);
+            }
+
+            // |C - P - D (F - K)| within the sum of the two half-spreads, when the
+            // call and the put of the strike both have a usable quote.
+            void checkParity(const Contract &c)
+            {
+                const std::optional<Quote> call = quote({c.expiry, true, c.strike});
+                const std::optional<Quote> put = quote({c.expiry, false, c.strike});
+                if (!call || !put || !call->usable() || !put->usable())
+                    return;
+                const Terms tm = terms(c.expiry);
+                const Real gap = call->mid() - put->mid() - tm.discount * (tm.forward - c.strike);
+                const Real band = call->halfSpread() + put->halfSpread();
+                ++result_.parity_checks;
+                if (std::abs(gap) > band + 1e-9 * std::max(1.0, c.strike))
+                    throw Error("put-call parity fails on " + format_date(today()) + " at the strike " + number(c.strike) +
+                                " expiring " + format_date(c.expiry) + ": C - P - D(F - K) = " + number(gap) +
+                                ", beyond the sum of the half-spreads " + number(band) + "; the quotes are not repaired");
+            }
+
+            bool rollDue() const
+            {
+                if (!position_)
+                    return true;
+                return spec_.roll_rule == RollRule::EveryTradingDays && t_ - position_->opened >= spec_.roll_every;
+            }
+
+            // Buys (quantity > 0) or sells at the close; false when the quote is
+            // not usable, the order being journaled as rejected.
+            bool fill(const Contract &c, Real quantity, Real delta, OptionEvent event)
+            {
+                const std::optional<Quote> q = quote(c);
+                if (!q || !q->usable())
+                {
+                    result_.journal.push_back({today(), c.expiry, c.is_call, c.strike, quantity, kNaN, kNaN, 0.0, delta,
+                                               OptionEvent::RejectedNoQuote});
+                    return false;
+                }
+                const Real half = spec_.half_spread_fraction * q->halfSpread();
+                const Real price = quantity > 0.0 ? q->mid() + half : q->mid() - half;
+                const Real premium = -quantity * spec_.multiplier * q->mid();
+                const Real cost = std::abs(quantity) * spec_.multiplier * half;
+                cash_ += premium - cost;
+                result_.premiums += premium;
+                result_.costs += cost;
+                result_.journal.push_back({today(), c.expiry, c.is_call, c.strike, quantity, price, q->mid(), cost, delta, event});
+                return true;
+            }
+
+            void trade()
+            {
+                if (!rollDue())
+                    return;
+                if (position_)
+                {
+                    const Position held = *position_;
+                    if (!fill(held.contract, -held.quantity, kNaN, OptionEvent::Closed))
+                        return; // still held: sold back on the next close with a usable quote
+                    position_.reset();
+                }
+                if (is_missing(close()))
+                    return; // no close: no strike can be chosen today
+                const auto [contract, delta] = choose();
+                const Real equity = cash_ + optionsValue();
+                Real quantity = 0.0;
+                switch (spec_.size_rule)
+                {
+                    case SizeRule::Collateral:
+                        quantity = std::floor(spec_.size_value * equity / (contract.strike * spec_.multiplier));
+                        break;
+                    case SizeRule::Notional:
+                        quantity = std::floor(spec_.size_value * equity / (close() * spec_.multiplier));
+                        break;
+                    case SizeRule::Contracts:
+                        quantity = spec_.size_value;
+                        break;
+                }
+                if (quantity < 1.0)
+                    throw Error("the size rule gives no whole contract on " + format_date(today()) + " for the " + describe(contract) +
+                                " (equity " + number(equity) + ")");
+                if (spec_.side == OptionSide::Short)
+                    quantity = -quantity;
+                if (!fill(contract, quantity, delta, OptionEvent::Opened))
+                    return; // tried again on the next close
+                const Real mid = quote(contract)->mid();
+                position_ = Position{contract, quantity, t_, impliedVol(contract, terms(contract.expiry), ttm(contract.expiry), mid), 0, mid};
+                const Real reserved = collateral();
+                if (cash_ < reserved - 1e-9 * reserved)
+                    throw Error("the short " + describe(contract) + " opened on " + format_date(today()) + " needs " +
+                                number(reserved) + " of cash as collateral; the cash is " + number(cash_) +
+                                ", a shortfall of " + number(reserved - cash_));
+                if (cash_ < 0.0)
+                    throw Error("the purchase of the " + describe(contract) + " on " + format_date(today()) +
+                                " costs more than the cash: a shortfall of " + number(-cash_));
+            }
+
+            // The contract the rules choose today, with its delta when it was
+            // computed.
+            std::pair<Contract, Real> choose()
+            {
+                const Date day = today();
+                // The expiry: among those quoted today for the type, with at least one
+                // usable quote.
+                std::vector<Date> expiries;
+                for (Index r = rows_[t_].first; r < rows_[t_].second; ++r)
+                    if ((chain_.is_call[r] != 0) == spec_.is_call && usable(chain_.bid[r], chain_.ask[r]) && chain_.expiry[r] > day)
+                        expiries.push_back(chain_.expiry[r]);
+                std::sort(expiries.begin(), expiries.end());
+                expiries.erase(std::unique(expiries.begin(), expiries.end()), expiries.end());
+                if (expiries.empty())
+                    throw Error("no listed " + std::string(spec_.is_call ? "call" : "put") + " with a usable quote on " +
+                                format_date(day) + ": the expiry rule has nothing to choose from");
+                std::optional<Date> chosen;
+                const Real target = spec_.expiry_days;
+                if (spec_.expiry_rule == ExpiryRule::Nearest)
+                {
+                    Real best = std::numeric_limits<Real>::infinity();
+                    for (Date e : expiries)
+                    {
+                        const Real gap = std::abs(static_cast<Real>(e - day) - target);
+                        if (gap <= best) // ties to the later expiry
+                        {
+                            best = gap;
+                            chosen = e;
+                        }
+                    }
+                    if (!is_missing(spec_.max_expiry_days) && spec_.max_expiry_days - target < best)
+                        throw Error("the expiry chosen on " + format_date(day) + " is " + number(best) +
+                                    " days from the target, more than the target is from the edge of the filtered chain (" +
+                                    number(spec_.max_expiry_days) + " days): a nearer expiry may have been left out");
+                }
+                else
+                {
+                    for (Date e : expiries)
+                        if (static_cast<Real>(e - day) > target)
+                        {
+                            chosen = e;
+                            break;
+                        }
+                    if (!chosen)
+                        throw Error("no listed expiry later than " + number(target) + " days on " + format_date(day));
+                }
+                const Date expiry = *chosen;
+
+                struct Candidate
+                {
+                    Real strike;
+                    Real mid;
+                };
+                std::vector<Candidate> candidates;
+                for (Index r = rows_[t_].first; r < rows_[t_].second; ++r)
+                    if (chain_.expiry[r] == expiry && (chain_.is_call[r] != 0) == spec_.is_call && usable(chain_.bid[r], chain_.ask[r]))
+                        candidates.push_back({chain_.strike[r], 0.5 * (chain_.bid[r] + chain_.ask[r])});
+                std::sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b)
+                          { return a.strike < b.strike; });
+
+                const Real spot = close();
+                Real deltaChosen = kNaN;
+                std::optional<Index> pick;
+                auto nearest = [&](Real level)
+                {
+                    Real best = std::numeric_limits<Real>::infinity();
+                    for (Index i = 0; i < candidates.size(); ++i)
+                    {
+                        const Real gap = std::abs(candidates[i].strike - level);
+                        if (gap < best) // ties to the lower strike, the list being sorted
+                        {
+                            best = gap;
+                            pick = i;
+                        }
+                    }
+                };
+                switch (spec_.strike_rule)
+                {
+                    case StrikeRule::Atm:
+                        nearest(spot);
+                        break;
+                    case StrikeRule::Moneyness:
+                        nearest(spec_.strike_value * spot);
+                        break;
+                    case StrikeRule::AtmBelow:
+                        for (Index i = 0; i < candidates.size(); ++i)
+                            if (candidates[i].strike <= spot)
+                                pick = i;
+                        break;
+                    case StrikeRule::AtmAbove:
+                        for (Index i = candidates.size(); i-- > 0;)
+                            if (candidates[i].strike >= spot)
+                                pick = i;
+                        break;
+                    case StrikeRule::Delta:
+                    {
+                        const Terms tm = terms(expiry);
+                        const Real tau = ttm(expiry);
+                        Real best = std::numeric_limits<Real>::infinity();
+                        for (Index i = 0; i < candidates.size(); ++i)
+                        {
+                            const Contract c{expiry, spec_.is_call, candidates[i].strike};
+                            const Real vol = impliedVol(c, tm, tau, candidates[i].mid);
+                            if (is_missing(vol))
+                                continue;
+                            const Real d = spotDelta(c, tm, tau, vol, spot);
+                            if (std::abs(d - spec_.strike_value) < best)
+                            {
+                                best = std::abs(d - spec_.strike_value);
+                                pick = i;
+                                deltaChosen = d;
+                            }
+                        }
+                        if (pick && best > spec_.delta_within)
+                            throw Error("no strike expiring " + format_date(expiry) + " has a delta within " + number(spec_.delta_within) +
+                                        " of " + number(spec_.strike_value) + " on " + format_date(day) + " (the nearest is " +
+                                        number(deltaChosen) + ")");
+                        break;
+                    }
+                }
+                if (!pick)
+                    throw Error("the strike rule finds no strike expiring " + format_date(expiry) + " on " + format_date(day));
+                const Contract contract{expiry, spec_.is_call, candidates[*pick].strike};
+                if (!is_missing(spec_.max_abs_log_moneyness) && (*pick == 0 || *pick + 1 == candidates.size()))
+                    throw Error("the " + describe(contract) + " chosen on " + format_date(day) +
+                                " is at the edge of the strikes of the filtered chain: the right strike may have been left out");
+                checkParity(contract);
+                return {contract, deltaChosen};
+            }
+
+            void record()
+            {
+                result_.dates.push_back(today());
+                result_.cash.push_back(cash_);
+                result_.options_value.push_back(optionsValue());
+                result_.equity.push_back(cash_ + optionsValue());
+                result_.collateral.push_back(collateral());
+            }
+        };
+
+    } // namespace
+
+    std::string option_event_name(OptionEvent event)
+    {
+        switch (event)
+        {
+            case OptionEvent::Opened:
+                return "opened";
+            case OptionEvent::Closed:
+                return "closed";
+            case OptionEvent::RejectedNoQuote:
+                return "rejected_no_quote";
+            case OptionEvent::Settled:
+                return "settled";
+        }
+        return "unknown";
+    }
+
+    OptionStrategyResult run_option_strategy(const OptionUnderlying &underlying, const OptionChain &chain,
+                                             const ExpiryTerms &terms, const FinalSettlements &settlements,
+                                             const OptionStrategySpec &spec, const RunControl &control)
+    {
+        validate(underlying, chain, terms, settlements, spec);
+        return Run(underlying, chain, terms, settlements, spec, control).run();
+    }
+
+} // namespace quantBacktest

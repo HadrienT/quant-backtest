@@ -98,7 +98,11 @@ short held is bought back, `recalled`). The fees on real data wait for HadrienT/
 Available optimization constraints: per-asset bounds and budget, nothing else (ADR-010).
 
 The hedging backtest runs in a **simulated world** only (Black-Scholes or Heston); the version on
-historical surfaces awaits data (issue #15).
+historical surfaces awaits data (issue #15). **B18 is in progress** (ADR-017,
+[`blueprint/wp/B18-option-strategies.md`](blueprint/wp/B18-option-strategies.md) §5): lot 1 gives
+`option_strategy()` in `hedging/`, an option book on one root of European, cash-settled index
+options over a historical chain (marks at the mid or at the model, fills at a declared fraction of
+the half-spread, collateral, cash settlement, parity checks); the script lines are lot 2.
 
 The accounting engine can sell short (`allow_short`, with a provided borrow rate), round to whole
 lots (`whole_shares`) and charge a square-root market impact. What it does **not** do yet (issue #9):

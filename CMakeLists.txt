@@ -115,6 +115,7 @@ qb_set_warnings(quantBacktest)
 if(QB_BUILD_HEDGING)
   add_library(quantBacktest_hedging
     src/hedging/hedging_backtest.cpp
+    src/hedging/option_strategy.cpp
   )
   set_target_properties(quantBacktest_hedging PROPERTIES
     POSITION_INDEPENDENT_CODE ON

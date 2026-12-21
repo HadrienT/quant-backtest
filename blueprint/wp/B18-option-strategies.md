@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | In progress: design accepted on 2026-12-21 (section 5); lot 1 next |
+| **Status** | In progress: design accepted on 2026-12-21 (section 5); lot 1 delivered (`option_strategy()`, a C++ specification, no script yet); lot 2 next |
 | **Depends on** | B6 (delivered), B10 (expiries, multipliers); option chains in Postgres (`data-ingest`); references of AgenticEnv#118 |
 | **Decision** | [ADR-017](../decisions.md#adr-017--listed-option-strategies-live-in-hedging) |
 | **Continues** | #15 ("Hedging backtest: what B6 leaves out", historical surfaces) |
@@ -81,6 +81,10 @@ refuses to guess.
 - `run_strategy` refuses a script that holds option lines, with a message that names
   `run_option_strategy`. The two runs share the accounting of the core (cash at `cash_rate`, costs,
   columnar journal, conventions, quality report), not a second copy of it.
+- **As delivered in lot 1**: `run_option_strategy` keeps its own small ledger (one option position at
+  a time, cash at `cash_rate`, the half-spread cost, its journal), with the conventions of the core
+  but not its code. Joining the core's accounting comes with the underlying leg (the buy-write of
+  lot 3, the delta hedge of lot 4), and two positions at once with the straddles of lot 4.
 
 ### 5.3 Inputs
 
