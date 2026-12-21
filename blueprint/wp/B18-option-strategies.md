@@ -64,7 +64,7 @@ Checked in `data-ingest` on 2026-12-21:
 | Forward and discount of each (date, expiry), from parity | `options.chain_iv_expiries` | **2026-09 onwards only**: the history is part 2 of data-ingest#51 | implied vols and deltas over the history: **blocking for lots 3 and 4** |
 | Final settlement value (SET of the AM-settled SPX monthlies) | `refdata.final_settlements` | SPX 1998-07 to 2026-11; SPXW and XSP from 2022-05 | cash settlement at expiry |
 | Contract terms (multiplier, exercise style, settlement type and time) | `refdata.contracts` | the listed contracts | the declaration of each contract |
-| Cboe PUT and BXM index levels | **nowhere** | none | the benchmark of lot 3: a data-ingest issue to open |
+| Cboe PUT and BXM index levels | **nowhere** | none | the benchmark of lot 3: data-ingest#110 |
 
 The engine does not clean or infer any of these. The forward and the discount are inputs, as the
 `cash_rate` already is; an unusable quote is marked as such by the caller's data and the engine
@@ -175,7 +175,7 @@ violations, refused fills.
 |---|---|---|
 | 1 | `OptionChain`, the book, marks, fills, collateral, cash settlement, status `settled`, conservation and parity checks; `run_option_strategy` from a C++ spec; Python binding. Tests on a synthetic Black-Scholes chain (parity holds to rounding, a held put settles to its payoff, conservation every day) | nothing: can start after this review |
 | 2 | Script lines of §5.6, checker, read back, catalogue, golden report | lot 1 |
-| 3 | Put-write and buy-write against PUT and BXM: tracking error measured, then a threshold set | data-ingest#51 part 2 (forwards), PUT and BXM levels (issue to open), the Cboe methodologies and Whaley (2002) in the knowledge base (AgenticEnv#118) |
+| 3 | Put-write and buy-write against PUT and BXM: tracking error measured, then a threshold set | data-ingest#51 part 2 (forwards), PUT and BXM levels (data-ingest#110), the Cboe methodologies and Whaley (2002) in the knowledge base (AgenticEnv#118) |
 | 4 | Delta-hedged options, straddles; the sign test in the simulated world of B6; the real-data figure in the report | lot 2; data-ingest#51 part 2; Coval & Shumway (2001) in the knowledge base for the zero-beta straddle |
 | 5 | ETF options: American exercise, physical delivery, the declared assignment rule | lot 4; a decision on early assignment |
 
