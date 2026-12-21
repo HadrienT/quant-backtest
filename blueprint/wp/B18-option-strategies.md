@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Design proposed (section 5), awaiting the maintainer's review; no code yet |
+| **Status** | In progress: design accepted on 2026-12-21 (section 5); lot 1 next |
 | **Depends on** | B6 (delivered), B10 (expiries, multipliers); option chains in Postgres (`data-ingest`); references of AgenticEnv#118 |
 | **Decision** | [ADR-017](../decisions.md#adr-017--listed-option-strategies-live-in-hedging) |
 | **Continues** | #15 ("Hedging backtest: what B6 leaves out", historical surfaces) |
@@ -50,9 +50,9 @@ AgenticEnv#118; this work package cites them only once they are ingested.
   short option is the sign of implied minus realized variance (§16). The same test runs on real
   data as a report figure, not as an assertion.
 
-## 5. Design (proposed, 2026-12-21)
+## 5. Design (accepted, 2026-12-21)
 
-This section is for review before any B18 code. The open decisions are listed in §5.10.
+The decisions are in §5.10.
 
 ### 5.1 What the data gives, and what it lacks
 
@@ -102,7 +102,7 @@ the right contract may lie outside what was passed.
 - **Mark of the day**: the mid when the quote is usable (bid > 0, ask ≥ bid, both present);
   otherwise Black-76 at the contract's last usable implied vol, with the day's forward and
   discount. Each mark records its source (`mid` or `model`) and its age in days. A model mark older
-  than a declared limit is an error, not a stale value carried on (§5.10, question 4).
+  than a declared limit is an error, not a stale value carried on (§5.10, decision 4).
 - **Fill**: a purchase at mid + f × half-spread, a sale at mid − f × half-spread, where f is the
   declared fraction (§2, Costs). No fill on a model mark: the order is refused with
   `rejected_no_quote`, as for equities.
@@ -158,7 +158,7 @@ costs fill(half_spread=50%), proportional(1bp) on underlying
   of equity) or `contracts(n)`; quantities are rounded down to whole contracts and the rounding is
   in the journal.
 - `hedge` is `none` or `delta(daily | weekly)`, executed in the underlying at its close.
-- `costs fill(half_spread=x%)` has **no default** (§5.10, question 2).
+- `costs fill(half_spread=x%)` has **no default** (§5.10, decision 2).
 - `describe_strategy` reads these lines back, `strategy_grammar()` lists them, so the strategy
   assistant of quant-modeling picks them up after a pin bump.
 
@@ -190,10 +190,10 @@ methodology once it is ingested, and it is a known source of tracking error, rep
 Early assignment, portfolio margin, and model marks from a fitted surface (the last usable implied
 vol is enough while the book holds a few liquid contracts) are out as well.
 
-### 5.10 Decisions asked of the maintainer
+### 5.10 Decisions (taken by the maintainer on 2026-12-21)
 
-1. Accept ADR-017 with the split of §5.2 (core parses, `hedging/` executes).
-2. The fill fraction: no default, the script must declare it (proposed, since Muravyev & Pearson
-   2020 is not yet in the knowledge base), or a default once that paper is ingested.
-3. Lots 1 to 4 on European cash-settled index options only, ETFs in lot 5.
-4. The age limit of a model mark: 5 trading days proposed, declared and printed.
+1. ADR-017 is accepted with the split of §5.2 (core parses, `hedging/` executes).
+2. The fill fraction has no default: the script declares it, while Muravyev & Pearson (2020) is not
+   in the knowledge base.
+3. Lots 1 to 4 cover European cash-settled index options only; ETFs come in lot 5.
+4. A model mark may be at most 5 trading days old by default; the limit is declared and printed.
