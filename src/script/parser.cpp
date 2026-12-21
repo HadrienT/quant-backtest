@@ -3,8 +3,8 @@
 #include "lexer.hpp"
 
 #include <array>
-#include <initializer_list>
 #include <optional>
+#include <span>
 #include <utility>
 
 namespace quantBacktest::script
@@ -171,11 +171,14 @@ namespace quantBacktest::script
                         recover();
                     }
                 }
-                const std::initializer_list<DeclarationKind> required =
-                    kind_ == Kind::Options
-                        ? std::initializer_list<DeclarationKind>{DeclarationKind::Underlying, DeclarationKind::Schedule, DeclarationKind::Options,
-                                                                 DeclarationKind::Size}
-                        : std::initializer_list<DeclarationKind>{DeclarationKind::Universe, DeclarationKind::Schedule, DeclarationKind::Portfolio};
+                // Two arrays that outlive the loop: an initializer_list chosen by
+                // a conditional would point at temporaries already destroyed.
+                static constexpr std::array<DeclarationKind, 4> kOptionRequired{DeclarationKind::Underlying, DeclarationKind::Schedule,
+                                                                                DeclarationKind::Options, DeclarationKind::Size};
+                static constexpr std::array<DeclarationKind, 3> kAssetRequired{DeclarationKind::Universe, DeclarationKind::Schedule,
+                                                                               DeclarationKind::Portfolio};
+                const std::span<const DeclarationKind> required =
+                    kind_ == Kind::Options ? std::span<const DeclarationKind>(kOptionRequired) : std::span<const DeclarationKind>(kAssetRequired);
                 for (const DeclarationKind kind : required)
                 {
                     if (!seen[static_cast<std::size_t>(kind)])
