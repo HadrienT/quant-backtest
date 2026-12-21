@@ -80,6 +80,7 @@ namespace quantBacktest
                 for (Index t = 0; t < start; ++t)
                 {
                     settleExpiries(t);
+                    settleDelistings(t);
                     applySplits(t);
                     markToClose(t);
                 }
@@ -94,6 +95,7 @@ namespace quantBacktest
                         payBorrowFee(t);
                     }
                     settleExpiries(t);
+                    settleDelistings(t);
                     applySplits(t);
                     payDividends(t);
                     if (atOpen_)
@@ -327,6 +329,33 @@ namespace quantBacktest
                     reprice(i, final);
                     shares_[i] = 0.0;
                     result_.journal.push_back({market_.dates[t], market_.dates[t], i, -held, -held, final, 0.0, OrderStatus::Expired});
+                }
+            }
+
+            // A position still held on its asset's delisting day is closed in
+            // cash at the last close times one plus the delisting return,
+            // before any execution of the day (B17). Its quotes end the day
+            // before, so no order on it can fill afterwards.
+            void settleDelistings(Index t)
+            {
+                for (const Delisting &d : events_.delistings_on(t))
+                {
+                    const Index i = d.asset;
+                    if (shares_[i] == 0.0)
+                    {
+                        continue;
+                    }
+                    if (is_missing(price_[i]))
+                    {
+                        throw Error("asset " + std::to_string(i) + " is held on its delisting day " + format_date(market_.dates[t]) +
+                                    " and was never quoted");
+                    }
+                    const Real held = shares_[i];
+                    const Real paid = price_[i] * (1.0 + delisting_return(d.kind));
+                    reprice(i, paid);
+                    cash_ += held * paid;
+                    shares_[i] = 0.0;
+                    result_.journal.push_back({market_.dates[t], market_.dates[t], i, -held, -held, paid, 0.0, OrderStatus::Delisted});
                 }
             }
 
@@ -1058,6 +1087,10 @@ namespace quantBacktest
                 c.execution += "; orders are rounded towards zero to whole shares";
             }
             c.corporate_actions = "splits multiply the shares and dividends are credited in cash, both on their effective date and before any execution of that day";
+            c.corporate_actions += market.delistings.empty()
+                                       ? "; no delisting given: a position in an asset that stops quoting keeps its last price"
+                                       : "; a position held on its delisting day is closed in cash before any execution, at the last close times one plus "
+                                         "the delisting return: -30% for a delisting for performance (Shumway 1997), zero for a merger or any other end";
             c.turnover = "half the amount traded over the portfolio value at execution; cash is not counted as an asset";
             if (market.has_futures())
             {

@@ -17,6 +17,7 @@ add_executable(quantBacktest_tests
   testConstruction.cpp
   testRebalancing.cpp
   testFutures.cpp
+  testDelisting.cpp
   testRiskModels.cpp
   testValidation.cpp
   testMultipleTesting.cpp

@@ -98,6 +98,7 @@ namespace quantBacktest
         std::vector<Index> source_;
         std::vector<Dividend> dividends_;
         std::vector<Split> splits_;
+        std::vector<Delisting> delistings_;
         MarketData data_;
         std::unique_ptr<EventIndex> events_;
     };

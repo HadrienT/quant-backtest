@@ -686,3 +686,37 @@ shapes `quant-modeling` sends today are read as before, bit for bit.
 - *Groups as events* (asset, date, group), as fundamentals are given: smaller, but the caller already
   builds dates × assets tables for the universes, and a table has no rule to state for the days before
   the first event.
+
+---
+
+## ADR-021 — A delisting is a dated event with its kind; the engine applies Shumway's rule
+
+**Status.** Accepted (B17, issue #9), decided by the maintainer on 2026-12-21.
+
+**Context.** An asset that stops trading kept its last price for ever, flagged `SeriesEnds` in the
+quality report. Shumway (1997) shows that the delisting returns missing from CRSP average about
+−30 % for delistings for performance (table V), and recommends replacing the missing ones with −0.3
+(section IV); Jensen, Kelly and Pedersen (2023, section C) apply the same rule. `data-ingest` now
+knows why each S&P 500 member stopped trading (`prices.sp500_delistings`, the reason of its Form 25
+under Rule 12d2-2), but no free source gives what a holder received.
+
+**Decision.**
+- The calls that take `dividends` also take `delistings`: (asset indices, dates, kinds). Its date
+  is the first day the asset no longer trades. Its kind is `performance`, `merger` or `other`.
+- On that day, before any execution, a position still held is closed in cash at the last close
+  times one plus the delisting return. The return is −30 % for `performance` and zero for the
+  others (the last price, for want of the deal's terms). The journal records it with status
+  `delisted`, and the conventions print the rule.
+- A quote on or after the delisting day is a quality error: the date is not the last trading day.
+  A delisted future is an error, since a future expires.
+- The mapping from a Form 25 to a kind belongs to the caller, `quant-modeling`. The exchange's
+  removal (12d2-2(b)) is `performance`; a substitution or an extinguishment (12d2-2(a)(3), (a)(4))
+  is `merger`; anything else is `other`.
+
+**Set aside.**
+- *A return given by the caller*: the rule would then live outside the engine, unprinted, and
+  differ from one caller to the next.
+- *Shumway and Warther's (1999) −55 % for Nasdaq*: the maintainer did not adopt it. Our universe
+  is the S&P 500, mostly NYSE.
+- *The offer price of a merger*: no source gives it.
+

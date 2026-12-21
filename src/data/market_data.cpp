@@ -58,9 +58,10 @@ namespace quantBacktest
         const auto outOfRange = [&](const auto &event)
         { return event.asset >= market.assets; };
         if (std::any_of(market.dividends.begin(), market.dividends.end(), outOfRange) ||
-            std::any_of(market.splits.begin(), market.splits.end(), outOfRange))
+            std::any_of(market.splits.begin(), market.splits.end(), outOfRange) ||
+            std::any_of(market.delistings.begin(), market.delistings.end(), outOfRange))
         {
-            throw Error("a dividend or a split refers to an asset that does not exist");
+            throw Error("a dividend, a split or a delisting refers to an asset that does not exist");
         }
         indexEvents(
             market.dividends, market.dates, [](const Dividend &d)
@@ -70,6 +71,20 @@ namespace quantBacktest
             market.splits, market.dates, [](const Split &s)
             { return s.date; },
             splits_, split_offsets_);
+        indexEvents(
+            market.delistings, market.dates, [](const Delisting &d)
+            { return d.date; },
+            delistings_, delisting_offsets_);
+    }
+
+    Real delisting_return(DelistingKind kind) noexcept
+    {
+        return kind == DelistingKind::Performance ? -0.30 : 0.0;
+    }
+
+    std::span<const Delisting> EventIndex::delistings_on(Index day) const noexcept
+    {
+        return {delistings_.data() + delisting_offsets_[day], delisting_offsets_[day + 1] - delisting_offsets_[day]};
     }
 
     std::span<const Dividend> EventIndex::dividends_on(Index day) const noexcept
@@ -276,6 +291,13 @@ namespace quantBacktest
             if (sp.asset < assets && market.is_future(sp.asset))
             {
                 throw Error("asset " + std::to_string(sp.asset) + " is a future: it has no split");
+            }
+        }
+        for (const Delisting &d : market.delistings)
+        {
+            if (d.asset < assets && market.is_future(d.asset))
+            {
+                throw Error("asset " + std::to_string(d.asset) + " is a future: it expires, it is not delisted");
             }
         }
     }

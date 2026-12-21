@@ -191,6 +191,14 @@ namespace quantBacktest
                 splits_.push_back({static_cast<Index>(j - equities_.begin()), sp.date, sp.ratio});
             }
         }
+        for (const Delisting &dl : market.delistings)
+        {
+            const auto j = std::find(equities_.begin(), equities_.end(), dl.asset);
+            if (j != equities_.end())
+            {
+                delistings_.push_back({static_cast<Index>(j - equities_.begin()), dl.date, dl.kind});
+            }
+        }
         // The curve of each product: its active contract and the next one
         // by expiry, as closed that day.
         curve_.assign(days * width, CurvePoint{});
@@ -226,6 +234,7 @@ namespace quantBacktest
         data_.cash_rate = market.cash_rate;
         data_.dividends = dividends_;
         data_.splits = splits_;
+        data_.delistings = delistings_;
         events_ = std::make_unique<EventIndex>(data_);
     }
 
