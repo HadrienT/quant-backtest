@@ -85,6 +85,10 @@ namespace quantBacktest::script
             {
                 std::vector<std::string> lines;
                 lines.push_back("Strategy \"" + program_.title + "\".");
+                if (program_.options)
+                {
+                    return join(optionLines(*program_.options, std::move(lines)));
+                }
                 lines.push_back(program_.universe == "all" ? "Universe: every asset of the data, as the universe table says on each day."
                                                            : "Universe: the members of \"" + program_.universe + "\" on each day.");
                 for (const Declared &d : program_.signals)
@@ -110,12 +114,7 @@ namespace quantBacktest::script
                                                   : "the run stops with an error") +
                                 " (on_undefined " + rule + ")" + (rule == "fail" ? "." : "; the result lists those days."));
                 lines.push_back("The first decision needs " + describe(program_.warm_up) + " of data before it.");
-                std::string out;
-                for (const std::string &line : lines)
-                {
-                    out += line + "\n";
-                }
-                return out;
+                return join(lines);
             }
 
           private:
@@ -583,6 +582,84 @@ namespace quantBacktest::script
                     }
                 }
                 return text + ".";
+            }
+
+            static std::string join(const std::vector<std::string> &lines)
+            {
+                std::string out;
+                for (const std::string &line : lines)
+                {
+                    out += line + "\n";
+                }
+                return out;
+            }
+
+            // A script over listed options (B18).
+            std::vector<std::string> optionLines(const OptionLines &o, std::vector<std::string> lines)
+            {
+                lines.push_back("Underlying: the listed options of the root \"" + o.underlying +
+                                "\", European and settled in cash at expiry, held in whole contracts.");
+                const Node &c = o.contract;
+                const std::string contract = c.text == "straddle" ? "a straddle (a put and a call of the same expiry and strike)" : "a " + c.text;
+                const std::string days = plain(c.argument("days").number) + " calendar day" + (c.argument("days").number == 1.0 ? "" : "s");
+                const std::string expiry = c.argument("expiry").text == "nearest" ? "the listed expiry nearest to " + days + " ahead (ties to the later)"
+                                                                                  : "the first listed expiry later than " + days + " ahead";
+                const std::string &rule = c.argument("strike").text;
+                std::string strike;
+                if (rule == "atm")
+                {
+                    strike = "the strike nearest to the close of the underlying (ties to the lower)";
+                }
+                else if (rule == "atm_below")
+                {
+                    strike = "the highest strike at most the close of the underlying";
+                }
+                else if (rule == "atm_above")
+                {
+                    strike = "the lowest strike at least the close of the underlying";
+                }
+                else if (rule == "moneyness")
+                {
+                    strike = "the strike nearest to " + words(c.argument("value")) + " of the close of the underlying (ties to the lower)";
+                }
+                else
+                {
+                    strike = "the strike whose delta is nearest to " + words(c.argument("value")) + " (ties to the lower strike), within " +
+                             words(c.argument("within")) + ", or no trade";
+                }
+                lines.push_back(std::string(o.side == "short" ? "Sell " : "Buy ") + contract + " at " + expiry + " and " + strike +
+                                ", among the contracts with a usable quote.");
+                const Node &z = o.size;
+                if (z.text == "collateral")
+                {
+                    lines.push_back("Size: as many puts as keep strike x multiplier x contracts at most " + words(z.argument("share")) +
+                                    " of equity, rounded down; that amount stays in cash as collateral.");
+                }
+                else if (z.text == "notional")
+                {
+                    lines.push_back("Size: as many contracts as keep the close of the underlying x multiplier x contracts at most " +
+                                    words(z.argument("share")) + " of equity, rounded down.");
+                }
+                else
+                {
+                    lines.push_back("Size: " + words(z.argument("count")) + " contracts.");
+                }
+                const Node &roll = o.schedule.argument("roll");
+                lines.push_back(roll.kind == Node::Kind::Call
+                                    ? "The position is renewed every " + w(roll, "days") + ", the contract held being sold back first, at the close."
+                                    : "The position is held to expiry and renewed at the close of the day it settles.");
+                lines.push_back(o.hedge.is_none() ? "No hedge: the options are held alone."
+                                                  : "The delta of the options is hedged in the underlying at its close, " + o.hedge.argument("frequency").text + ".");
+                for (const Node &cost : program_.costs)
+                {
+                    if (cost.text == "fill")
+                    {
+                        lines.push_back("Fills at the close: the mid plus " + w(cost, "half_spread") +
+                                        " of the quoted half-spread on a purchase, minus it on a sale; no fill without a usable quote.");
+                    }
+                }
+                lines.push_back("Marks: the mid of a usable quote, otherwise the model at the contract's last implied volatility.");
+                return lines;
             }
 
             const Program &program_;

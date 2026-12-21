@@ -5,10 +5,16 @@ namespace quantBacktest::script
 
     const std::string &grammar_ebnf()
     {
-        static const std::string text = R"ebnf(script     = { NL } , header , universe , schedule , { signal } , { score } , portfolio ,
+        static const std::string text = R"ebnf(script     = { NL } , header , ( assets | options ) ;
+assets     = universe , schedule , { signal } , { score } , portfolio ,
              { overlay } , [ costs ] , [ undefined ] ;
+options    = underlying , schedule , contract , size , [ hedge ] , costs ;
 header     = "strategy" , STRING , NL ;
 universe   = "universe" , IDENT , NL ;
+underlying = "underlying" , IDENT , NL ;
+contract   = "options" , ( "long" | "short" ) , call , NL ;
+size       = "size" , call , NL ;
+hedge      = "hedge" , call , NL ;
 schedule   = "schedule" , item , { "," , item } , NL ;
 signal     = "signal" , IDENT , "=" , expr , NL ;
 score      = "score" , IDENT , "=" , expr , NL ;

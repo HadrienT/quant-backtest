@@ -4,6 +4,7 @@
 
 #include <array>
 #include <optional>
+#include <span>
 #include <utility>
 
 namespace quantBacktest::script
@@ -20,6 +21,8 @@ namespace quantBacktest::script
         {
             case DeclarationKind::Universe:
                 return "universe";
+            case DeclarationKind::Underlying:
+                return "underlying";
             case DeclarationKind::Schedule:
                 return "schedule";
             case DeclarationKind::Signal:
@@ -28,6 +31,12 @@ namespace quantBacktest::script
                 return "score";
             case DeclarationKind::Portfolio:
                 return "portfolio";
+            case DeclarationKind::Options:
+                return "options";
+            case DeclarationKind::Size:
+                return "size";
+            case DeclarationKind::Hedge:
+                return "hedge";
             case DeclarationKind::Overlay:
                 return "overlay";
             case DeclarationKind::Costs:
@@ -41,11 +50,27 @@ namespace quantBacktest::script
     namespace
     {
 
-        constexpr std::array<DeclarationKind, 8> kOrder{DeclarationKind::Universe, DeclarationKind::Schedule, DeclarationKind::Signal,
-                                                        DeclarationKind::Score, DeclarationKind::Portfolio, DeclarationKind::Overlay,
-                                                        DeclarationKind::Costs, DeclarationKind::OnUndefined};
+        constexpr std::array<DeclarationKind, 12> kOrder{DeclarationKind::Universe, DeclarationKind::Underlying, DeclarationKind::Schedule,
+                                                         DeclarationKind::Signal, DeclarationKind::Score, DeclarationKind::Portfolio,
+                                                         DeclarationKind::Options, DeclarationKind::Size, DeclarationKind::Hedge,
+                                                         DeclarationKind::Overlay, DeclarationKind::Costs, DeclarationKind::OnUndefined};
 
         const char *const kOrderText = "universe, schedule, signal, score, portfolio, overlay, costs, on_undefined";
+        const char *const kOptionOrderText = "underlying, schedule, options, size, hedge, costs";
+
+        // The declarations of a script over listed options (B18), and those of
+        // a script over a universe of assets: a script is one or the other.
+        bool ofOptions(DeclarationKind kind)
+        {
+            return kind == DeclarationKind::Underlying || kind == DeclarationKind::Options || kind == DeclarationKind::Size ||
+                   kind == DeclarationKind::Hedge;
+        }
+
+        bool ofAssets(DeclarationKind kind)
+        {
+            return kind == DeclarationKind::Universe || kind == DeclarationKind::Signal || kind == DeclarationKind::Score ||
+                   kind == DeclarationKind::Portfolio || kind == DeclarationKind::Overlay || kind == DeclarationKind::OnUndefined;
+        }
 
         std::optional<DeclarationKind> declarationOf(const Token &token)
         {
@@ -100,14 +125,28 @@ namespace quantBacktest::script
                         Declaration d = declaration();
                         const std::size_t rank = static_cast<std::size_t>(d.kind);
                         const bool repeatable = d.kind == DeclarationKind::Signal || d.kind == DeclarationKind::Score || d.kind == DeclarationKind::Overlay;
+                        if (!kind_ && (ofOptions(d.kind) || ofAssets(d.kind)))
+                        {
+                            kind_ = ofOptions(d.kind) ? Kind::Options : Kind::Assets;
+                        }
                         if (seen[rank] && !repeatable)
                         {
                             report({d.at, std::string("a script has one '") + keyword(d.kind) + "' declaration"});
                         }
+                        else if (kind_ == Kind::Options && ofAssets(d.kind))
+                        {
+                            report({d.at, std::string("a script over options (it names its 'underlying') has no '") + keyword(d.kind) +
+                                              "': its declarations are " + kOptionOrderText});
+                        }
+                        else if (kind_ == Kind::Assets && ofOptions(d.kind))
+                        {
+                            report({d.at, std::string("'") + keyword(d.kind) +
+                                              "' belongs to a script over options, which names its 'underlying' instead of a 'universe'"});
+                        }
                         else if (rank < last)
                         {
                             report({d.at, std::string("'") + keyword(d.kind) + "' comes after '" + keyword(kOrder[last]) +
-                                              "': the declarations follow the order " + kOrderText});
+                                              "': the declarations follow the order " + (kind_ == Kind::Options ? kOptionOrderText : kOrderText)});
                         }
                         else
                         {
@@ -123,12 +162,24 @@ namespace quantBacktest::script
                         if (started_)
                         {
                             seen[static_cast<std::size_t>(*started_)] = true;
+                            if (!kind_ && (ofOptions(*started_) || ofAssets(*started_)))
+                            {
+                                kind_ = ofOptions(*started_) ? Kind::Options : Kind::Assets;
+                            }
                         }
                         report(error.diagnostic);
                         recover();
                     }
                 }
-                for (const DeclarationKind kind : {DeclarationKind::Universe, DeclarationKind::Schedule, DeclarationKind::Portfolio})
+                // Two arrays that outlive the loop: an initializer_list chosen by
+                // a conditional would point at temporaries already destroyed.
+                static constexpr std::array<DeclarationKind, 4> kOptionRequired{DeclarationKind::Underlying, DeclarationKind::Schedule,
+                                                                                DeclarationKind::Options, DeclarationKind::Size};
+                static constexpr std::array<DeclarationKind, 3> kAssetRequired{DeclarationKind::Universe, DeclarationKind::Schedule,
+                                                                               DeclarationKind::Portfolio};
+                const std::span<const DeclarationKind> required =
+                    kind_ == Kind::Options ? std::span<const DeclarationKind>(kOptionRequired) : std::span<const DeclarationKind>(kAssetRequired);
+                for (const DeclarationKind kind : required)
                 {
                     if (!seen[static_cast<std::size_t>(kind)])
                     {
@@ -280,9 +331,23 @@ namespace quantBacktest::script
                 switch (d.kind)
                 {
                     case DeclarationKind::Universe:
+                    case DeclarationKind::Underlying:
                     case DeclarationKind::OnUndefined:
                         d.name_at = current().at;
-                        d.name = identifier(d.kind == DeclarationKind::Universe ? "the name of the universe" : "fail, hold or cash");
+                        d.name = identifier(d.kind == DeclarationKind::Universe     ? "the name of the universe"
+                                            : d.kind == DeclarationKind::Underlying ? "the root of the options, such as SPX"
+                                                                                    : "fail, hold or cash");
+                        break;
+                    case DeclarationKind::Options:
+                        d.name_at = current().at;
+                        d.name = identifier("long or short");
+                        d.items.push_back(call("a contract, such as put(expiry=nearest, days=30, strike=atm)"));
+                        break;
+                    case DeclarationKind::Size:
+                        d.items.push_back(call("a size, such as collateral(100%)"));
+                        break;
+                    case DeclarationKind::Hedge:
+                        d.items.push_back(call("a hedge, such as delta(daily)"));
                         break;
                     case DeclarationKind::Signal:
                     case DeclarationKind::Score:
@@ -670,6 +735,14 @@ namespace quantBacktest::script
             std::vector<Position> open_;
             std::vector<Diagnostic> errors_;
             std::optional<DeclarationKind> started_;
+            // Whether the script is over a universe of assets or over options,
+            // from its first declaration that says it.
+            enum class Kind
+            {
+                Assets,
+                Options,
+            };
+            std::optional<Kind> kind_;
         };
 
         const char *unitText(Unit unit)

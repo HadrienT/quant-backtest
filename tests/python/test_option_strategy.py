@@ -1,0 +1,175 @@
+"""option_strategy (B18, lot 1) on a synthetic chain whose mids are Black-76 prices."""
+
+import math
+
+import numpy as np
+import pytest
+
+import quantbacktest as qb
+
+START = np.datetime64("2024-01-01", "D")
+VOL = 0.2
+RATE = 0.03
+
+
+def _call(forward, strike, ttm, discount):
+    d1 = (math.log(forward / strike) + 0.5 * VOL**2 * ttm) / (VOL * math.sqrt(ttm))
+    d2 = d1 - VOL * math.sqrt(ttm)
+    n = lambda x: 0.5 * math.erfc(-x / math.sqrt(2.0))  # noqa: E731
+    return discount * (forward * n(d1) - strike * n(d2))
+
+
+def _market(days=70):
+    dates = START + np.arange(days).astype("timedelta64[D]")
+    close = 100.0 * (1.0 + 0.08 * np.sin(np.arange(days) / 9.0))
+    expiries = [START + np.timedelta64(n, "D") for n in (30, 60, 90)]
+    chain = {k: [] for k in ("date", "expiry", "is_call", "strike", "bid", "ask")}
+    terms = {k: [] for k in ("date", "expiry", "forward", "discount")}
+    for t, day in enumerate(dates):
+        for expiry in expiries:
+            if expiry <= day:
+                continue
+            ttm = (expiry - day).astype(int) / 365.0
+            discount = math.exp(-RATE * ttm)
+            forward = close[t] / discount
+            for key, value in zip(terms, (day, expiry, forward, discount)):
+                terms[key].append(value)
+            for strike in range(70, 131):
+                call = _call(forward, strike, ttm, discount)
+                put = call - discount * (forward - strike)
+                for is_call, price in ((1, call), (0, put)):
+                    price = max(price, 1e-9)
+                    half = min(0.02 + 0.01 * price, 0.4 * price)
+                    row = (day, expiry, is_call, strike, price - half, price + half)
+                    for key, value in zip(chain, row):
+                        chain[key].append(value)
+    chain = {k: np.array(v) for k, v in chain.items()}
+    terms = {k: np.array(v) for k, v in terms.items()}
+    settle = [e for e in expiries if e < dates[-1]]
+    settlements = {
+        "expiry": np.array(settle, dtype="datetime64[D]"),
+        "value": np.array(
+            [close[(e - START).astype(int)] for e in settle], dtype=float
+        ),
+    }
+    underlying = {
+        "dates": dates,
+        "close": close,
+        "cash_rate": np.full(days, RATE / 365.0),
+    }
+    return underlying, chain, terms, settlements
+
+
+PUT_WRITE = {
+    "side": "short",
+    "type": "put",
+    "expiry": {"rule": "first_after", "days": 0},
+    "strike": {"rule": "atm_below"},
+    "size": {"rule": "collateral", "value": 1.0},
+    "roll": {"rule": "at_expiry"},
+    "half_spread_fraction": 0.5,
+}
+
+
+def test_a_put_write_adds_up_and_settles_each_expiry():
+    underlying, chain, terms, settlements = _market()
+    result = qb.option_strategy(underlying, chain, terms, settlements, spec=PUT_WRITE)
+    parts = result["pnl_parts"]
+    total = (
+        parts["premiums"]
+        + parts["settlements"]
+        + parts["interest"]
+        + parts["open_value"]
+        - parts["costs"]
+    )
+    assert result["equity"][-1] - 1e6 == pytest.approx(total, abs=1e-6)
+    np.testing.assert_allclose(
+        result["equity"], result["cash"] + result["options_value"], atol=1e-6
+    )
+    events = result["journal"]["event"]
+    assert events.count("settled") == 2
+    assert events.count("opened") == 3
+    assert result["marks"]["model"] == 0
+    assert result["parity_checks"] > 0
+    assert "50% of the quoted half-spread" in result["conventions"]
+    assert result["dates"].dtype == np.dtype("datetime64[D]")
+
+
+def test_the_fill_fraction_has_no_default():
+    underlying, chain, terms, settlements = _market(10)
+    spec = dict(PUT_WRITE)
+    del spec["half_spread_fraction"]
+    with pytest.raises(ValueError, match="has no default"):
+        qb.option_strategy(underlying, chain, terms, settlements, spec=spec)
+
+
+def test_an_unknown_rule_is_refused_by_name():
+    underlying, chain, terms, settlements = _market(10)
+    spec = dict(PUT_WRITE, strike={"rule": "closest"})
+    with pytest.raises(ValueError, match="strike rule"):
+        qb.option_strategy(underlying, chain, terms, settlements, spec=spec)
+
+
+PUT_WRITE_SCRIPT = """strategy "Put-write"
+underlying SPX
+schedule roll at_expiry
+options short put(expiry=first_after, days=0, strike=atm_below)
+size collateral(100%)
+costs fill(half_spread=50%)
+"""
+
+
+def test_a_script_runs_as_its_spec_does():
+    underlying, chain, terms, settlements = _market()
+    by_spec = qb.option_strategy(underlying, chain, terms, settlements, spec=PUT_WRITE)
+    by_script = qb.option_strategy(
+        underlying,
+        chain,
+        terms,
+        settlements,
+        script=PUT_WRITE_SCRIPT,
+        facts={"multiplier": 100},
+    )
+    np.testing.assert_array_equal(by_script["equity"], by_spec["equity"])
+    assert by_script["journal"]["event"] == by_spec["journal"]["event"]
+
+
+def test_the_script_tools_read_a_script_over_options():
+    checked = qb.validate_strategy(PUT_WRITE_SCRIPT)
+    assert checked["ok"], checked
+    assert "Sell a put" in qb.describe_strategy(PUT_WRITE_SCRIPT)
+    contexts = {o["name"]: o["context"] for o in qb.strategy_grammar()["operators"]}
+    assert contexts["put"] == "option contract"
+    assert contexts["fill"] == "cost"
+
+
+def test_scripts_and_engines_do_not_cross():
+    underlying, chain, terms, settlements = _market(10)
+    with pytest.raises(ValueError, match="runs with option_strategy"):
+        qb.run_strategy(
+            PUT_WRITE_SCRIPT,
+            underlying["dates"],
+            np.ones((10, 1)),
+            initial_capital=1e6,
+        )
+    assets = 'strategy "t"\nuniverse all\nschedule rebalance monthly\nportfolio equal_weight()\n'
+    with pytest.raises(ValueError, match="not over options"):
+        qb.option_strategy(underlying, chain, terms, settlements, script=assets)
+    with pytest.raises(ValueError, match="has no key 'side'"):
+        qb.option_strategy(
+            underlying,
+            chain,
+            terms,
+            settlements,
+            script=PUT_WRITE_SCRIPT,
+            facts={"side": "long"},
+        )
+    with pytest.raises(ValueError, match="not both"):
+        qb.option_strategy(
+            underlying,
+            chain,
+            terms,
+            settlements,
+            spec=PUT_WRITE,
+            script=PUT_WRITE_SCRIPT,
+        )

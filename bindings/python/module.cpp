@@ -33,6 +33,7 @@
 
 #ifdef QB_HAS_HEDGING
 #include "quantBacktest/hedging/hedging_backtest.hpp"
+#include "quantBacktest/hedging/option_strategy.hpp"
 #endif
 
 #include <atomic>
@@ -1802,6 +1803,261 @@ namespace
         return out;
     }
 
+    // ---- Option strategies on historical chains (B18, lot 1) ----
+
+    py::object item(const py::dict &values, const char *key, const char *where)
+    {
+        if (!values.contains(key))
+        {
+            throw qb::Error(std::string("'") + where + "' needs the key '" + key + "'");
+        }
+        return values[key];
+    }
+
+    std::vector<double> reals(const py::object &values, const char *name, std::size_t size)
+    {
+        const Array array = Array::ensure(values);
+        if (!array || array.ndim() != 1 || static_cast<std::size_t>(array.size()) != size)
+        {
+            throw qb::Error(std::string("'") + name + "' must be a one-dimensional array of " + std::to_string(size) + " numbers");
+        }
+        return {array.data(), array.data() + array.size()};
+    }
+
+    double optionalNumber(const py::dict &values, const char *key, double fallback)
+    {
+        return values.contains(key) && !values[key].is_none() ? py::cast<double>(values[key]) : fallback;
+    }
+
+    // spec: {"side": "long" | "short", "type": "call" | "put",
+    //        "expiry": {"rule": "nearest" | "first_after", "days"},
+    //        "strike": {"rule": "atm" | "atm_below" | "atm_above" | "moneyness" | "delta", "value", "within"},
+    //        "size": {"rule": "collateral" | "notional" | "contracts", "value"},
+    //        "roll": {"rule": "at_expiry"} | {"rule": "every", "days"},
+    //        "half_spread_fraction", "multiplier", "settlement": "cash_am" | "cash_pm",
+    //        "max_model_mark_age", "max_expiry_days", "max_abs_log_moneyness", "initial_equity", "name"}
+    qb::OptionStrategySpec optionSpec(const py::dict &spec)
+    {
+        qb::OptionStrategySpec s;
+        if (spec.contains("name"))
+        {
+            s.name = py::cast<std::string>(spec["name"]);
+        }
+        s.side = choose<qb::OptionSide>(py::cast<std::string>(item(spec, "side", "spec")), "side",
+                                        {{"long", qb::OptionSide::Long}, {"short", qb::OptionSide::Short}});
+        s.is_call = choose<bool>(py::cast<std::string>(item(spec, "type", "spec")), "type", {{"call", true}, {"put", false}});
+
+        const py::dict expiry = py::dict(item(spec, "expiry", "spec"));
+        s.expiry_rule = choose<qb::ExpiryRule>(py::cast<std::string>(item(expiry, "rule", "expiry")), "expiry rule",
+                                               {{"nearest", qb::ExpiryRule::Nearest}, {"first_after", qb::ExpiryRule::FirstAfter}});
+        s.expiry_days = number(expiry, "days", "expiry");
+
+        const py::dict strike = py::dict(item(spec, "strike", "spec"));
+        s.strike_rule = choose<qb::StrikeRule>(py::cast<std::string>(item(strike, "rule", "strike")), "strike rule",
+                                               {{"atm", qb::StrikeRule::Atm},
+                                                {"atm_below", qb::StrikeRule::AtmBelow},
+                                                {"atm_above", qb::StrikeRule::AtmAbove},
+                                                {"moneyness", qb::StrikeRule::Moneyness},
+                                                {"delta", qb::StrikeRule::Delta}});
+        if (s.strike_rule == qb::StrikeRule::Moneyness || s.strike_rule == qb::StrikeRule::Delta)
+        {
+            s.strike_value = number(strike, "value", "strike");
+        }
+        if (s.strike_rule == qb::StrikeRule::Delta)
+        {
+            s.delta_within = number(strike, "within", "strike");
+        }
+
+        const py::dict size = py::dict(item(spec, "size", "spec"));
+        s.size_rule = choose<qb::SizeRule>(py::cast<std::string>(item(size, "rule", "size")), "size rule",
+                                           {{"collateral", qb::SizeRule::Collateral},
+                                            {"notional", qb::SizeRule::Notional},
+                                            {"contracts", qb::SizeRule::Contracts}});
+        s.size_value = number(size, "value", "size");
+
+        const py::dict roll = py::dict(item(spec, "roll", "spec"));
+        s.roll_rule = choose<qb::RollRule>(py::cast<std::string>(item(roll, "rule", "roll")), "roll rule",
+                                           {{"at_expiry", qb::RollRule::AtExpiry}, {"every", qb::RollRule::EveryTradingDays}});
+        if (s.roll_rule == qb::RollRule::EveryTradingDays)
+        {
+            s.roll_every = py::cast<std::size_t>(item(roll, "days", "roll"));
+        }
+
+        // No default: a missing fraction reaches the engine as NaN and is refused there.
+        s.half_spread_fraction = optionalNumber(spec, "half_spread_fraction", std::numeric_limits<double>::quiet_NaN());
+        s.multiplier = optionalNumber(spec, "multiplier", s.multiplier);
+        if (spec.contains("settlement"))
+        {
+            s.settlement = choose<qb::OptionSettlement>(py::cast<std::string>(spec["settlement"]), "settlement",
+                                                        {{"cash_am", qb::OptionSettlement::CashAm}, {"cash_pm", qb::OptionSettlement::CashPm}});
+        }
+        if (spec.contains("max_model_mark_age"))
+        {
+            s.max_model_mark_age = py::cast<std::size_t>(spec["max_model_mark_age"]);
+        }
+        s.max_expiry_days = optionalNumber(spec, "max_expiry_days", s.max_expiry_days);
+        s.max_abs_log_moneyness = optionalNumber(spec, "max_abs_log_moneyness", s.max_abs_log_moneyness);
+        s.initial_equity = optionalNumber(spec, "initial_equity", s.initial_equity);
+        return s;
+    }
+
+    // Defined with the other script functions, below.
+    quantBacktest::script::Program checkedOptionScript(const std::string &script);
+
+    // The keys of `spec` that are facts of the data, which a script leaves to it.
+    const char *const kOptionFacts[] = {"multiplier", "settlement", "max_model_mark_age", "max_expiry_days", "max_abs_log_moneyness",
+                                        "initial_equity"};
+
+    // The facts of the data a script leaves out, from `facts`.
+    qb::OptionStrategySpec optionFacts(const py::object &factsObject)
+    {
+        qb::OptionStrategySpec s;
+        if (factsObject.is_none())
+        {
+            return s;
+        }
+        const py::dict facts = py::dict(factsObject);
+        for (const auto &[key, value] : facts)
+        {
+            const std::string name = py::cast<std::string>(key);
+            if (std::find(std::begin(kOptionFacts), std::end(kOptionFacts), name) == std::end(kOptionFacts))
+            {
+                throw qb::Error("'facts' has no key '" + name + "': it holds the facts of the data a script leaves out (multiplier, "
+                                                                "settlement, max_model_mark_age, max_expiry_days, max_abs_log_moneyness, initial_equity)");
+            }
+        }
+        s.multiplier = optionalNumber(facts, "multiplier", s.multiplier);
+        if (facts.contains("settlement"))
+        {
+            s.settlement = choose<qb::OptionSettlement>(py::cast<std::string>(facts["settlement"]), "settlement",
+                                                        {{"cash_am", qb::OptionSettlement::CashAm}, {"cash_pm", qb::OptionSettlement::CashPm}});
+        }
+        if (facts.contains("max_model_mark_age"))
+        {
+            s.max_model_mark_age = py::cast<std::size_t>(facts["max_model_mark_age"]);
+        }
+        s.max_expiry_days = optionalNumber(facts, "max_expiry_days", s.max_expiry_days);
+        s.max_abs_log_moneyness = optionalNumber(facts, "max_abs_log_moneyness", s.max_abs_log_moneyness);
+        s.initial_equity = optionalNumber(facts, "initial_equity", s.initial_equity);
+        return s;
+    }
+
+    py::dict optionStrategy(const py::dict &underlying, const py::dict &chain, const py::dict &terms, const py::object &settlements,
+                            const py::object &specObject, const py::object &script, const py::object &facts, const Callback &progress,
+                            const Callback &cancel)
+    {
+        if (specObject.is_none() == script.is_none())
+        {
+            throw qb::Error("give either a script over options or a spec, not both and not neither");
+        }
+        if (!specObject.is_none() && !facts.is_none())
+        {
+            throw qb::Error("'facts' goes with a script; a spec holds its facts itself");
+        }
+        const std::vector<qb::Date> days = toDates(item(underlying, "dates", "underlying"), "underlying dates");
+        const std::vector<double> close = reals(item(underlying, "close", "underlying"), "close", days.size());
+        const std::vector<double> rate = underlying.contains("cash_rate") && !underlying["cash_rate"].is_none()
+                                             ? reals(underlying["cash_rate"], "cash_rate", days.size())
+                                             : std::vector<double>{};
+
+        const std::vector<qb::Date> qdate = toDates(item(chain, "date", "chain"), "chain date");
+        const std::vector<qb::Date> qexpiry = toDates(item(chain, "expiry", "chain"), "chain expiry");
+        const std::vector<double> callFlag = reals(item(chain, "is_call", "chain"), "is_call", qdate.size());
+        std::vector<std::uint8_t> qcall(callFlag.size());
+        for (std::size_t r = 0; r < callFlag.size(); ++r)
+        {
+            qcall[r] = callFlag[r] != 0.0 ? 1 : 0;
+        }
+        const std::vector<double> qstrike = reals(item(chain, "strike", "chain"), "strike", qdate.size());
+        const std::vector<double> qbid = reals(item(chain, "bid", "chain"), "bid", qdate.size());
+        const std::vector<double> qask = reals(item(chain, "ask", "chain"), "ask", qdate.size());
+
+        const std::vector<qb::Date> tdate = toDates(item(terms, "date", "terms"), "terms date");
+        const std::vector<qb::Date> texpiry = toDates(item(terms, "expiry", "terms"), "terms expiry");
+        const std::vector<double> forward = reals(item(terms, "forward", "terms"), "forward", tdate.size());
+        const std::vector<double> discount = reals(item(terms, "discount", "terms"), "discount", tdate.size());
+
+        std::vector<qb::Date> sexpiry;
+        std::vector<double> svalue;
+        if (!settlements.is_none())
+        {
+            const py::dict s = py::dict(settlements);
+            sexpiry = toDates(item(s, "expiry", "settlements"), "settlement expiry");
+            svalue = reals(item(s, "value", "settlements"), "settlement value", sexpiry.size());
+        }
+
+        qb::OptionStrategySpec config;
+        if (script.is_none())
+        {
+            config = optionSpec(py::dict(specObject));
+        }
+        else
+        {
+            const quantBacktest::script::Program program = checkedOptionScript(py::cast<std::string>(script));
+            config = qb::option_strategy_spec(program, optionFacts(facts));
+        }
+        const Control control(progress, cancel);
+        qb::OptionStrategyResult r;
+        {
+            const py::gil_scoped_release release;
+            r = qb::run_option_strategy({days, close, rate}, {qdate, qexpiry, qcall, qstrike, qbid, qask},
+                                        {tdate, texpiry, forward, discount}, {sexpiry, svalue}, config, control.get());
+        }
+
+        py::dict journal;
+        std::vector<qb::Date> jdate, jexpiry;
+        std::vector<double> jstrike, jquantity, jprice, jmid, jcost, jdelta;
+        py::list jtype, jevent;
+        for (const auto &e : r.journal)
+        {
+            jdate.push_back(e.date);
+            jexpiry.push_back(e.expiry);
+            jtype.append(e.is_call ? "call" : "put");
+            jstrike.push_back(e.strike);
+            jquantity.push_back(e.quantity);
+            jprice.push_back(e.price);
+            jmid.push_back(e.mid);
+            jcost.push_back(e.cost);
+            jdelta.push_back(e.delta);
+            jevent.append(qb::option_event_name(e.event));
+        }
+        journal["date"] = fromDates(jdate);
+        journal["expiry"] = fromDates(jexpiry);
+        journal["type"] = jtype;
+        journal["strike"] = toArray(jstrike);
+        journal["quantity"] = toArray(jquantity);
+        journal["price"] = toArray(jprice);
+        journal["mid"] = toArray(jmid);
+        journal["cost"] = toArray(jcost);
+        journal["delta"] = toArray(jdelta);
+        journal["event"] = jevent;
+
+        py::dict parts;
+        parts["premiums"] = r.premiums;
+        parts["settlements"] = r.settlements;
+        parts["interest"] = r.interest;
+        parts["open_value"] = r.open_value;
+        parts["costs"] = r.costs;
+
+        py::dict marks;
+        marks["mid"] = r.mid_marks;
+        marks["model"] = r.model_marks;
+        marks["oldest_model_mark"] = r.oldest_model_mark;
+
+        py::dict out;
+        out["dates"] = fromDates(r.dates);
+        out["equity"] = toArray(r.equity);
+        out["cash"] = toArray(r.cash);
+        out["options_value"] = toArray(r.options_value);
+        out["collateral"] = toArray(r.collateral);
+        out["journal"] = journal;
+        out["pnl_parts"] = parts;
+        out["marks"] = marks;
+        out["parity_checks"] = r.parity_checks;
+        out["conventions"] = r.conventions;
+        return out;
+    }
+
     py::dict hedgingBacktest(const py::dict &world, double strike, double maturity, const std::string &hedge, std::size_t rebalances,
                              std::size_t paths, std::uint64_t seed, bool isCall, const py::object &hedgeVolatility, const py::object &coefficients,
                              double costRate, double confidence, std::size_t threads, const Callback &progress, const Callback &cancel)
@@ -2458,6 +2714,22 @@ namespace
         }
         throw qb::Error(message);
     }
+
+#ifdef QB_HAS_HEDGING
+    quantBacktest::script::Program checkedOptionScript(const std::string &script)
+    {
+        qs::Validation v = qs::validate(script, {});
+        if (!v.ok)
+        {
+            refuse(v.errors);
+        }
+        if (!v.program->options)
+        {
+            throw qb::Error("the script is over a universe of assets, not over options: run it with run_strategy()");
+        }
+        return std::move(*v.program);
+    }
+#endif
 
     std::string describeStrategy(const std::string &script)
     {
@@ -3460,6 +3732,34 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("is_call") = true, py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
           "Coefficients a, b, c of the minimum-variance delta of Hull and White (2017),\n"
           "estimated on simulated paths of the world. Estimate on one seed, hedge on another.");
+
+    m.def("option_strategy", &optionStrategy,
+          py::arg("underlying"), py::arg("chain"), py::arg("terms"), py::arg("settlements") = py::none(),
+          py::kw_only(),
+          py::arg("spec") = py::none(), py::arg("script") = py::none(), py::arg("facts") = py::none(),
+          py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
+          "A strategy on one root of European, cash-settled index options (B18).\n\n"
+          "Give either `script`, a strategy script over options (underlying, schedule roll ...,\n"
+          "options long|short put|call(...), size ..., costs fill(...)), with `facts` for what the\n"
+          "data says (multiplier, settlement, max_model_mark_age, max_expiry_days,\n"
+          "max_abs_log_moneyness, initial_equity), or `spec`, the same as a dict.\n\n"
+          "underlying: {'dates': datetime64, 'close', 'cash_rate' (simple rate of each period, optional)}.\n"
+          "chain: {'date', 'expiry' (datetime64), 'is_call' (0/1), 'strike', 'bid', 'ask'}, one row per\n"
+          "    (date, contract), sorted by date; a missing quote is NaN.\n"
+          "terms: {'date', 'expiry', 'forward', 'discount'}, one row per (date, expiry).\n"
+          "settlements: {'expiry', 'value'}: final settlement values, for settlement 'cash_am'.\n"
+          "spec: {'side': 'long' | 'short', 'type': 'call' | 'put',\n"
+          "    'expiry': {'rule': 'nearest' | 'first_after', 'days'},\n"
+          "    'strike': {'rule': 'atm' | 'atm_below' | 'atm_above' | 'moneyness' | 'delta', 'value', 'within'},\n"
+          "    'size': {'rule': 'collateral' | 'notional' | 'contracts', 'value'},\n"
+          "    'roll': {'rule': 'at_expiry'} | {'rule': 'every', 'days'},\n"
+          "    'half_spread_fraction' (no default), 'multiplier' (100), 'settlement' ('cash_am'),\n"
+          "    'max_model_mark_age' (5), 'max_expiry_days', 'max_abs_log_moneyness', 'initial_equity'}.\n\n"
+          "Returns a dict: dates, equity, cash, options_value, collateral; journal (columnar: date,\n"
+          "expiry, type, strike, quantity, price, mid, cost, delta, event in opened, closed,\n"
+          "rejected_no_quote, settled); pnl_parts (premiums, settlements, interest, open_value, costs:\n"
+          "equity - initial equity = premiums + settlements + interest + open_value - costs); marks\n"
+          "(mid, model, oldest_model_mark); parity_checks; conventions.");
 
     m.def("hedging_backtest", &hedgingBacktest,
           py::arg("world"),

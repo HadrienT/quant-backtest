@@ -198,8 +198,41 @@ namespace quantBacktest::script
             out += ']';
         }
 
+        // A script over options (B18): its own keys, so that the canonical form
+        // of a script over assets is the one it always had.
+        std::string optionText(const Program &program, bool title)
+        {
+            const OptionLines &o = *program.options;
+            std::string out = "{\"contract\":";
+            write(out, o.contract);
+            out += ",\"costs\":";
+            nodes(out, program.costs);
+            out += ",\"hedge\":";
+            write(out, o.hedge);
+            out += ",\"language\":" + std::to_string(kLanguageVersion);
+            out += ",\"schedule\":";
+            write(out, o.schedule);
+            out += ",\"side\":";
+            quote(out, o.side);
+            out += ",\"size\":";
+            write(out, o.size);
+            if (title)
+            {
+                out += ",\"title\":";
+                quote(out, program.title);
+            }
+            out += ",\"underlying\":";
+            quote(out, o.underlying);
+            out += '}';
+            return out;
+        }
+
         std::string canonicalText(const Program &program, bool title)
         {
+            if (program.options)
+            {
+                return optionText(program, title);
+            }
             std::string out = "{\"costs\":";
             nodes(out, program.costs);
             out += ",\"language\":" + std::to_string(kLanguageVersion);

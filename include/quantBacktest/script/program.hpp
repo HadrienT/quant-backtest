@@ -135,6 +135,25 @@ namespace quantBacktest::script
         Node expression;
     };
 
+    /// The lines of a script over listed options (B18): the root traded, when
+    /// the position is renewed, the contract chosen, its size and its hedge.
+    /// The engine that runs them is `run_option_strategy` in `hedging/`.
+    struct OptionLines
+    {
+        std::string underlying;
+        Position underlying_at;
+        /// The call `option_schedule(roll, execute)`.
+        Node schedule;
+        /// "long" or "short".
+        std::string side;
+        /// The call `put(...)`, `call(...)` or `straddle(...)`.
+        Node contract;
+        /// The call `collateral(...)`, `notional(...)` or `contracts(...)`.
+        Node size;
+        /// The call of the hedge, or the keyword `none`.
+        Node hedge;
+    };
+
     /// A script that parsed and passed the type and domain checks.
     struct Program
     {
@@ -154,6 +173,9 @@ namespace quantBacktest::script
         std::vector<Node> costs;
         std::string on_undefined = "fail";
         Lookback warm_up;
+        /// Present for a script over listed options, which has no universe,
+        /// signal, score, portfolio or overlay; `costs` then holds its fill.
+        std::optional<OptionLines> options;
     };
 
     /// What the run allows, for the domain checks that depend on it.

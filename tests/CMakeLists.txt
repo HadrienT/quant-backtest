@@ -27,6 +27,7 @@ add_executable(quantBacktest_tests
   testScriptCanonical.cpp
   testScriptInterpreter.cpp
   testScriptFuzz.cpp
+  testScriptOptions.cpp
 )
 target_link_libraries(quantBacktest_tests
   PRIVATE
@@ -40,6 +41,7 @@ if(QB_BUILD_HEDGING)
   add_executable(quantBacktest_hedging_tests
     testHedgingPricing.cpp
     testHedging.cpp
+    testOptionStrategy.cpp
   )
   # testHedgingPricing.cpp prices with quantModeling directly.
   target_link_libraries(quantBacktest_hedging_tests
