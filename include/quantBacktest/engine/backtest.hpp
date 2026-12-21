@@ -111,6 +111,10 @@ namespace quantBacktest
         /// the lender recalls the shares, bought back at the execution price
         /// before any order of the day. Not an order of the strategy.
         Recalled,
+        /// A position in an asset on its delisting day (B17), closed in cash
+        /// at the last close times one plus the delisting return of the
+        /// declared rule, before any execution. Not an order of the strategy.
+        Delisted,
     };
 
     /// One line of the order journal (companion, section 4.3).

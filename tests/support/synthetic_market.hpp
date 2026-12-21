@@ -29,6 +29,7 @@ namespace quantBacktest::testing
         std::vector<std::uint8_t> universe;
         std::vector<Dividend> dividends;
         std::vector<Split> splits;
+        std::vector<Delisting> delistings;
 
         MarketData data() const
         {
@@ -53,6 +54,7 @@ namespace quantBacktest::testing
             m.universe = universe;
             m.dividends = dividends;
             m.splits = splits;
+            m.delistings = delistings;
             return m;
         }
 

@@ -101,9 +101,10 @@ The hedging backtest runs in a **simulated world** only (Black-Scholes or Heston
 historical surfaces awaits data (issue #15).
 
 The accounting engine can sell short (`allow_short`, with a provided borrow rate), round to whole
-lots (`whole_shares`) and charge a square-root market impact. What it does **not** do yet (issue #9):
-the delisting return of an asset that stops trading (the position stays at its last price, flagged in
-the quality report), for lack of data.
+lots (`whole_shares`) and charge a square-root market impact. **B17 is delivered** (ADR-021): with
+`delistings` (asset, first day out, kind), a position held on its delisting day is closed at the last
+close less 30 % for a delisting for performance (Shumway 1997), at the last close otherwise, journal
+status `delisted`; without it, the position keeps its last price, and the conventions say so.
 
 To know before using the estimated spread cost: on liquid assets the Corwin-Schultz and Abdi-Ranaldo
 estimators overestimate the spread by an order of magnitude (§5.1 of the companion).

@@ -32,6 +32,42 @@ namespace quantBacktest
         Real ratio = 1.0;
     };
 
+    /// Why an asset stopped trading, in the categories of the delisting
+    /// return rule (Shumway 1997, "The Delisting Bias in CRSP Data", Journal
+    /// of Finance 52(1)).
+    enum class DelistingKind
+    {
+        /// Delisted by the exchange for failing its listing standards (low
+        /// price, insufficient capital, bankruptcy): the delisting codes 500
+        /// and 520 to 584 of CRSP that Shumway studies.
+        Performance,
+        /// Acquired: the holder receives the deal's terms.
+        Merger,
+        /// Any other end of trading (voluntary withdrawal, redemption).
+        Other,
+    };
+
+    /// An asset that stops trading. `date` is the first day it no longer
+    /// trades: on that day (or the first date of the calendar after it), a
+    /// position still held is closed in cash at the last close times one plus
+    /// `delisting_return(kind)`, before any execution. The asset must have no
+    /// quote from that day on.
+    struct Delisting
+    {
+        Index asset = 0;
+        Date date = 0;
+        DelistingKind kind = DelistingKind::Other;
+    };
+
+    /// The delisting return of the engine's declared rule: -30 % for a
+    /// delisting for performance, the average of the delisting returns CRSP
+    /// misses (Shumway 1997, table V), which section IV recommends "replacing
+    /// the missing performance delisting returns"; the same rule as Jensen,
+    /// Kelly and Pedersen (2023, section C). Zero, the last price, for a merger
+    /// or any other end, for want of the deal's terms. The rule is printed in
+    /// the conventions of every run.
+    Real delisting_return(DelistingKind kind) noexcept;
+
     enum class InstrumentKind
     {
         /// A share, an ETF: bought for its price, valued at its close.
@@ -127,6 +163,9 @@ namespace quantBacktest
 
         std::span<const Dividend> dividends;
         std::span<const Split> splits;
+        /// Optional: the assets that stop trading (B17). Without it, a
+        /// position in an asset that stops quoting keeps its last price.
+        std::span<const Delisting> delistings;
 
         /// Optional, one per asset; empty means every column is an equity.
         std::span<const InstrumentSpec> instruments;
@@ -174,6 +213,7 @@ namespace quantBacktest
 
         std::span<const Dividend> dividends_on(Index day) const noexcept;
         std::span<const Split> splits_on(Index day) const noexcept;
+        std::span<const Delisting> delistings_on(Index day) const noexcept;
 
         /// Everything that took effect on or before `day`.
         std::span<const Dividend> dividends_through(Index day) const noexcept;
@@ -189,6 +229,8 @@ namespace quantBacktest
         std::vector<Index> dividend_offsets_;
         std::vector<Split> splits_;
         std::vector<Index> split_offsets_;
+        std::vector<Delisting> delistings_;
+        std::vector<Index> delisting_offsets_;
     };
 
     /// What was known at the close of one day: every accessor refuses a row

@@ -211,6 +211,32 @@ namespace quantBacktest
                             "a split date is not in the calendar; the split is applied on the next date");
                 }
             }
+            // A delisted asset has no quote from its delisting day on: the
+            // engine closes the position that day at the last close (B17).
+            for (const Delisting &d : market.delistings)
+            {
+                if (d.asset >= market.assets)
+                {
+                    out.add(QualityCode::InvalidEvent, Severity::Error, npos, d.date, "a delisting refers to an asset that does not exist");
+                    continue;
+                }
+                if (!onCalendar(d.date))
+                {
+                    out.add(QualityCode::EventOffCalendar, Severity::Warning, d.asset, d.date,
+                            "a delisting date is not in the calendar; the position is closed on the next date");
+                }
+                const auto from = std::lower_bound(market.dates.begin(), market.dates.end(), d.date) - market.dates.begin();
+                for (Index t = static_cast<Index>(from); t < market.dates.size(); ++t)
+                {
+                    const bool quoted = !is_missing(market.close(t, d.asset)) || (!market.open.empty() && !is_missing(market.open(t, d.asset)));
+                    if (quoted)
+                    {
+                        out.add(QualityCode::InvalidEvent, Severity::Error, d.asset, market.dates[t],
+                                "a delisted asset is quoted on or after its delisting day: the delisting date is the first day it no longer trades");
+                        break;
+                    }
+                }
+            }
         }
 
         void checkBars(const MarketData &market, const QualityThresholds &thresholds, Collector &out)
@@ -331,8 +357,11 @@ namespace quantBacktest
                 }
                 if (h.last + 1 < days)
                 {
+                    const bool delisted = std::any_of(market.delistings.begin(), market.delistings.end(), [&](const Delisting &d)
+                                                      { return d.asset == i; });
                     out.add(QualityCode::SeriesEnds, Severity::Warning, i, market.dates[h.last + 1],
-                            "the series stops before the end: no quote from that date on, the position is kept at its last price");
+                            delisted ? "the series stops before the end: the asset is delisted, the position is closed on its delisting day"
+                                     : "the series stops before the end: no quote from that date on, the position is kept at its last price");
                 }
                 const Index gaps = h.last - h.first + 1 - h.quoted;
                 if (gaps > 0)

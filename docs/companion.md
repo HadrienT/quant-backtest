@@ -1113,6 +1113,11 @@ every trial. See [`../blueprint/README.md`](../blueprint/README.md) §5 and the 
   vraie ; signe du P&L donné par le signe de $\sigma_t^2 - \sigma_i^2$.
 - **Tests statistiques** : taille empirique des tests (Kupiec, différence de
   Sharpe) conforme à leur niveau sur données simulées sous l'hypothèse nulle.
+- **Delisting (B17)**: a position held on its delisting day is closed at the
+  last close times one plus the declared delisting return, with conservation
+  that day (the change of value is the P&L of the position); a short gains it;
+  the run before the delisting day is the same, bit for bit, with or without
+  it; a quote on or after the delisting day is a quality error.
 - **Futures (B10)**: conservation with the variation margin paid into cash
   each day (a futures position counts nothing else in the value); a futures
   position tailed by the growth of cash to the next day replicates the
