@@ -314,6 +314,15 @@ namespace quantBacktest::script
                 program.title = script.title;
                 bool hasSchedule = false;
                 bool hasPortfolio = false;
+                const bool overOptions = std::any_of(script.declarations.begin(), script.declarations.end(), [](const Declaration &d)
+                                                     { return d.kind == DeclarationKind::Underlying || d.kind == DeclarationKind::Options ||
+                                                              d.kind == DeclarationKind::Size || d.kind == DeclarationKind::Hedge; });
+                OptionLines lines;
+                lines.hedge.kind = Node::Kind::Keyword;
+                lines.hedge.type = Type::Keyword;
+                lines.hedge.text = "none";
+                bool hasContract = false;
+                bool hasSize = false;
                 for (const Declaration &d : script.declarations)
                 {
                     switch (d.kind)
@@ -322,11 +331,40 @@ namespace quantBacktest::script
                             program.universe = d.name;
                             program.universe_at = d.name_at;
                             break;
+                        case DeclarationKind::Underlying:
+                            lines.underlying = d.name;
+                            lines.underlying_at = d.name_at;
+                            break;
                         case DeclarationKind::Schedule:
-                            if (std::optional<Node> s = schedule(d))
+                            if (std::optional<Node> s = schedule(d, overOptions))
                             {
-                                program.schedule = std::move(*s);
+                                (overOptions ? lines.schedule : program.schedule) = std::move(*s);
                                 hasSchedule = true;
+                            }
+                            break;
+                        case DeclarationKind::Options:
+                            if (d.name != "long" && d.name != "short")
+                            {
+                                error(d.name_at, "options takes long or short before its contract" + suggestion(d.name, {"long", "short"}));
+                            }
+                            lines.side = d.name;
+                            if (std::optional<Node> c = call(*d.items[0], Context::Options))
+                            {
+                                lines.contract = std::move(*c);
+                                hasContract = true;
+                            }
+                            break;
+                        case DeclarationKind::Size:
+                            if (std::optional<Node> z = call(*d.items[0], Context::Size))
+                            {
+                                lines.size = std::move(*z);
+                                hasSize = true;
+                            }
+                            break;
+                        case DeclarationKind::Hedge:
+                            if (std::optional<Node> h = call(*d.items[0], Context::Hedge))
+                            {
+                                lines.hedge = std::move(*h);
                             }
                             break;
                         case DeclarationKind::Signal:
@@ -350,6 +388,11 @@ namespace quantBacktest::script
                                 std::optional<Node> n = call(*item, overlay ? Context::Overlay : Context::Cost);
                                 if (!n)
                                 {
+                                    continue;
+                                }
+                                if (!overOptions && n->text == "fill")
+                                {
+                                    error(item->at, "fill is the cost of a script over options, which names its 'underlying'");
                                     continue;
                                 }
                                 // neutral may be given once for each of its kinds.
@@ -393,14 +436,26 @@ namespace quantBacktest::script
                                              "' is not used: neither the portfolio, an overlay nor another declaration refers to it");
                     }
                 }
-                if (hasSchedule && hasPortfolio)
+                if (overOptions)
+                {
+                    optionDomain(lines, program.costs, script);
+                }
+                else if (hasSchedule && hasPortfolio)
                 {
                     domain(program);
                 }
                 std::sort(errors_.begin(), errors_.end(), [](const Diagnostic &a, const Diagnostic &b)
                           { return a.at.line != b.at.line ? a.at.line < b.at.line : a.at.column < b.at.column; });
                 CheckResult result;
-                if (errors_.empty() && hasSchedule && hasPortfolio && !program.universe.empty())
+                if (overOptions)
+                {
+                    if (errors_.empty() && hasSchedule && hasContract && hasSize && !lines.underlying.empty())
+                    {
+                        program.options = std::move(lines);
+                        result.program = std::move(program);
+                    }
+                }
+                else if (errors_.empty() && hasSchedule && hasPortfolio && !program.universe.empty())
                 {
                     const Lookback portfolioWarm = walk(program.portfolio, program);
                     Lookback warm = portfolioWarm;
@@ -464,9 +519,9 @@ namespace quantBacktest::script
                 (score ? program.scores : program.signals).push_back({d.name, d.name_at, std::move(*e)});
             }
 
-            std::optional<Node> schedule(const Declaration &d)
+            std::optional<Node> schedule(const Declaration &d, bool options = false)
             {
-                const OperatorSpec &spec = *find_operator("schedule", Context::Schedule);
+                const OperatorSpec &spec = *find_operator(options ? "option_schedule" : "schedule", Context::Schedule);
                 std::map<std::string, Node> given;
                 std::map<std::string, Position> where;
                 bool ok = true;
@@ -520,7 +575,7 @@ namespace quantBacktest::script
                 Node node;
                 node.kind = Node::Kind::Call;
                 node.type = Type::Schedule;
-                node.text = "schedule";
+                node.text = spec.name;
                 node.at = d.at;
                 for (const Parameter &p : spec.parameters)
                 {
@@ -532,7 +587,8 @@ namespace quantBacktest::script
                     }
                     if (!p.default_value)
                     {
-                        error(d.at, "the schedule says when to rebalance: add rebalance monthly (or weekly, quarterly, every(21d), none)");
+                        error(d.at, options ? "the schedule says when the options are renewed: add roll at_expiry (or roll every(21d))"
+                                            : "the schedule says when to rebalance: add rebalance monthly (or weekly, quarterly, every(21d), none)");
                         return std::nullopt;
                     }
                     std::optional<Node> fallback = defaulted(p, spec, d.at);
@@ -1375,6 +1431,103 @@ namespace quantBacktest::script
                 {
                     error(hold.at, "with a short leg, buy and hold together take at most 100% of the ranking: otherwise an asset held in one leg "
                                    "could be bought into the other");
+                }
+            }
+
+            // The checks of a script over options that its operators' signatures
+            // cannot say (blueprint/wp/B18-option-strategies.md, section 5.6).
+            void optionDomain(const OptionLines &lines, const std::vector<Node> &costs, const Script &script)
+            {
+                const Position costsAt = [&] {
+                    for (const Declaration &d : script.declarations)
+                    {
+                        if (d.kind == DeclarationKind::Costs)
+                        {
+                            return d.at;
+                        }
+                    }
+                    return Position{};
+                }();
+                bool fill = false;
+                for (const Node &c : costs)
+                {
+                    if (c.text == "fill")
+                    {
+                        fill = true;
+                    }
+                    else
+                    {
+                        error(c.at, "'" + c.text + "' is a cost of a script over assets; the options of this script pay fill(half_spread=...)");
+                    }
+                }
+                if (!fill)
+                {
+                    error(costsAt.line == 0 ? lines.underlying_at : costsAt,
+                          "a script over options declares its fill: costs fill(half_spread=50%) pays half of the quoted half-spread; there is no default");
+                }
+                if (lines.contract.kind != Node::Kind::Call)
+                {
+                    return;
+                }
+                const Node &contract = lines.contract;
+                const std::string &rule = contract.argument("strike").text;
+                const Node &value = contract.argument("value");
+                const Node &within = contract.argument("within");
+                if (rule == "moneyness")
+                {
+                    if (value.is_none() || value.type != Type::Fraction || !(value.number > 0.0))
+                    {
+                        error(value.is_none() ? contract.at : value.at, "strike=moneyness takes the moneyness as a positive fraction: value=95%");
+                    }
+                }
+                else if (rule == "delta")
+                {
+                    const bool isCall = contract.text == "call";
+                    if (value.is_none() || value.type != Type::Number)
+                    {
+                        error(value.is_none() ? contract.at : value.at, std::string("strike=delta takes the target delta as a number: value=") +
+                                                                            (isCall ? "0.25" : "-0.25"));
+                    }
+                    else if (contract.text != "straddle" &&
+                             !(isCall ? value.number > 0.0 && value.number < 1.0 : value.number < 0.0 && value.number > -1.0))
+                    {
+                        error(value.at, std::string("the delta of a ") + contract.text + " lies in " + (isCall ? "(0, 1)" : "(-1, 0)"));
+                    }
+                    if (within.is_none())
+                    {
+                        error(contract.at, "strike=delta needs the largest gap to the target it accepts: within=0.05");
+                    }
+                }
+                else
+                {
+                    if (!value.is_none())
+                    {
+                        error(value.at, "strike=" + rule + " takes no value");
+                    }
+                }
+                if (rule != "delta" && !within.is_none())
+                {
+                    error(within.at, "within is for strike=delta");
+                }
+                if (lines.size.kind == Node::Kind::Call)
+                {
+                    if (lines.size.text == "collateral" && !(lines.side == "short" && contract.text == "put"))
+                    {
+                        error(lines.size.at, "collateral sizes short puts only; use notional(...) or contracts(...)");
+                    }
+                }
+                if (lines.schedule.kind == Node::Kind::Call)
+                {
+                    const Node &roll = lines.schedule.argument("roll");
+                    if (roll.kind == Node::Kind::Call && !roll.argument("anchor").is_none())
+                    {
+                        error(roll.argument("anchor").at, "the roll of options counts its days from each opening: every() takes no anchor here");
+                    }
+                }
+                if (lines.side == "short" && contract.text == "call")
+                {
+                    error(contract.at, "a short call is refused: it would be uncovered, and covering it with the underlying (the buy-write) comes "
+                                       "with B18, lot 3 (issue #15)");
                 }
             }
 

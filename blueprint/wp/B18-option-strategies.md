@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | In progress: design accepted on 2026-12-21 (section 5); lot 1 delivered (`option_strategy()`, a C++ specification, no script yet); lot 2 next |
+| **Status** | In progress: design accepted on 2026-12-21 (section 5); lots 1 and 2 delivered (`option_strategy()` from a specification or a script); lots 3 and 4 wait for data (§5.8) |
 | **Depends on** | B6 (delivered), B10 (expiries, multipliers); option chains in Postgres (`data-ingest`); references of AgenticEnv#118 |
 | **Decision** | [ADR-017](../decisions.md#adr-017--listed-option-strategies-live-in-hedging) |
 | **Continues** | #15 ("Hedging backtest: what B6 leaves out", historical surfaces) |
@@ -130,13 +130,13 @@ the right contract may lie outside what was passed.
   without its final settlement value: errors.
 - Counts in the report: marks by source, model marks by age, fills refused for lack of a quote.
 
-### 5.6 Script syntax (B11 grammar, new lines)
+### 5.6 Script syntax (B11 grammar, new lines; delivered in lot 2)
 
 ```
 strategy "Put-write, SPX monthly"
 underlying SPX
-schedule roll at_expiry, execute close
-options short put(expiry=next_monthly, strike=atm_below)
+schedule roll at_expiry
+options short put(expiry=first_after, days=0, strike=atm_below)
 size collateral(100%)
 costs fill(half_spread=50%)
 ```
@@ -144,27 +144,36 @@ costs fill(half_spread=50%)
 ```
 strategy "Delta-hedged short 25-delta put"
 underlying SPX
-schedule roll monthly, execute close
-options short put(expiry=30d, delta=-0.25, within=0.05)
+schedule roll every(21d)
+options short put(expiry=nearest, days=30, strike=delta, value=-0.25, within=0.05)
 size notional(100%)
 hedge delta(daily)
-costs fill(half_spread=50%), proportional(1bp) on underlying
+costs fill(half_spread=50%)
 ```
 
-- `underlying` names the root of the chain; `options` takes `long` or `short`, then `put`, `call`
-  or `straddle`, then the selection.
-- **Selection**: `expiry=` is either `next_monthly` / `next_weekly` or a number of calendar days
-  (the nearest listed expiry, ties to the later); `strike=` is `atm`, `atm_below`, `atm_above`,
-  a moneyness (`strike=95%`) or `delta=` with a `within=` tolerance (the nearest listed strike by
-  |delta − target|, ties to the lower strike; none within the tolerance is an error, never a
-  silent widening).
-- `size` is `collateral(x%)` (shorts fully covered), `notional(x%)` (underlying notional as a share
-  of equity) or `contracts(n)`; quantities are rounded down to whole contracts and the rounding is
-  in the journal.
-- `hedge` is `none` or `delta(daily | weekly)`, executed in the underlying at its close.
-- `costs fill(half_spread=x%)` has **no default** (§5.10, decision 2).
-- `describe_strategy` reads these lines back, `strategy_grammar()` lists them, so the strategy
-  assistant of quant-modeling picks them up after a pin bump.
+- A script names either a `universe` (a portfolio of assets) or an `underlying` (options); the
+  declarations of one kind are refused in the other. A script over options gives, in order,
+  `underlying`, `schedule`, `options`, `size`, an optional `hedge`, and `costs`.
+- `schedule` takes `roll at_expiry` or `roll every(Nd)` (trading days, no anchor) and
+  `execute same_close`, the only execution of this version.
+- `options` takes `long` or `short`, then `put(...)` or `call(...)` (`straddle(...)` parses and is
+  refused until lot 4). **Expiry**: `expiry=nearest` or `first_after` with `days=`, a whole number of
+  **calendar** days (the `d` unit of the language counts trading days, so the design's `30d` was
+  replaced). **Strike**: `strike=atm`, `atm_below`, `atm_above`, `moneyness` with `value=95%`, or
+  `delta` with `value=-0.25` and `within=0.05`; a value given to a rule that takes none is an error.
+- `size` is `collateral(x%)` (short puts only), `notional(x%)` or `contracts(n)`.
+- `hedge delta(daily | weekly)` parses and is refused until lot 4.
+- `costs` is exactly one `fill(half_spread=x%)`, which has **no default** (§5.10, decision 2); the
+  costs of a script over assets are refused there, and `fill` is refused in a script over assets.
+- A short call is refused until the buy-write of lot 3.
+- The canonical form of a script over options has its own keys (`contract`, `costs`, `hedge`,
+  `language`, `schedule`, `side`, `size`, `title`, `underlying`): the canonical forms and fingerprints
+  of the scripts over assets are unchanged, so the language version stays 2.
+- `validate_strategy`, `describe_strategy` and `strategy_grammar()` read these lines;
+  `run_strategy` refuses a script over options, and `option_strategy(script=..., facts=...)` runs it,
+  `facts` holding what the data says (multiplier, settlement, age limit of a model mark, band of the
+  filtered chain, initial equity). The evaluation corpus of the assistant has no option script yet:
+  it is added when quant-modeling runs them.
 
 ### 5.7 Report
 

@@ -108,3 +108,47 @@ def test_an_unknown_rule_is_refused_by_name():
     spec = dict(PUT_WRITE, strike={"rule": "closest"})
     with pytest.raises(ValueError, match="strike rule"):
         qb.option_strategy(underlying, chain, terms, settlements, spec=spec)
+
+
+PUT_WRITE_SCRIPT = """strategy "Put-write"
+underlying SPX
+schedule roll at_expiry
+options short put(expiry=first_after, days=0, strike=atm_below)
+size collateral(100%)
+costs fill(half_spread=50%)
+"""
+
+
+def test_a_script_runs_as_its_spec_does():
+    underlying, chain, terms, settlements = _market()
+    by_spec = qb.option_strategy(underlying, chain, terms, settlements, spec=PUT_WRITE)
+    by_script = qb.option_strategy(underlying, chain, terms, settlements, script=PUT_WRITE_SCRIPT, facts={"multiplier": 100})
+    np.testing.assert_array_equal(by_script["equity"], by_spec["equity"])
+    assert by_script["journal"]["event"] == by_spec["journal"]["event"]
+
+
+def test_the_script_tools_read_a_script_over_options():
+    checked = qb.validate_strategy(PUT_WRITE_SCRIPT)
+    assert checked["ok"], checked
+    assert "Sell a put" in qb.describe_strategy(PUT_WRITE_SCRIPT)
+    contexts = {o["name"]: o["context"] for o in qb.strategy_grammar()["operators"]}
+    assert contexts["put"] == "option contract"
+    assert contexts["fill"] == "cost"
+
+
+def test_scripts_and_engines_do_not_cross():
+    underlying, chain, terms, settlements = _market(10)
+    with pytest.raises(ValueError, match="runs with option_strategy"):
+        qb.run_strategy(
+            PUT_WRITE_SCRIPT,
+            underlying["dates"],
+            np.ones((10, 1)),
+            initial_capital=1e6,
+        )
+    assets = 'strategy "t"\nuniverse all\nschedule rebalance monthly\nportfolio equal_weight()\n'
+    with pytest.raises(ValueError, match="not over options"):
+        qb.option_strategy(underlying, chain, terms, settlements, script=assets)
+    with pytest.raises(ValueError, match="has no key 'side'"):
+        qb.option_strategy(underlying, chain, terms, settlements, script=PUT_WRITE_SCRIPT, facts={"side": "long"})
+    with pytest.raises(ValueError, match="not both"):
+        qb.option_strategy(underlying, chain, terms, settlements, spec=PUT_WRITE, script=PUT_WRITE_SCRIPT)

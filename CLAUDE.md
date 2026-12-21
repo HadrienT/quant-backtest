@@ -102,7 +102,9 @@ historical surfaces awaits data (issue #15). **B18 is in progress** (ADR-017,
 [`blueprint/wp/B18-option-strategies.md`](blueprint/wp/B18-option-strategies.md) §5): lot 1 gives
 `option_strategy()` in `hedging/`, an option book on one root of European, cash-settled index
 options over a historical chain (marks at the mid or at the model, fills at a declared fraction of
-the half-spread, collateral, cash settlement, parity checks); the script lines are lot 2.
+the half-spread, collateral, cash settlement, parity checks); lot 2 gives the script lines
+(`underlying`, `options`, `size`, `hedge`, `costs fill`), which `run_strategy` refuses and
+`option_strategy(script=...)` runs.
 
 The accounting engine can sell short (`allow_short`, with a provided borrow rate), round to whole
 lots (`whole_shares`) and charge a square-root market impact. What it does **not** do yet (issue #9):

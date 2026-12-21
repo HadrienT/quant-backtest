@@ -25,6 +25,12 @@ namespace quantBacktest::script
                 return "drift";
             case Context::Schedule:
                 return "schedule";
+            case Context::Options:
+                return "option contract";
+            case Context::Size:
+                return "size";
+            case Context::Hedge:
+                return "hedge";
         }
         return "";
     }
@@ -166,6 +172,22 @@ namespace quantBacktest::script
         P where()
         {
             return std::move(P("where", Type::Mask, "the assets that may be held, besides the universe; none for all").otherwise("none").choices({"none"}));
+        }
+
+        // A put, a call or a straddle: which expiry and which strike.
+        O optionContract(const char *name, const char *summary)
+        {
+            return std::move(O(name, Context::Options, "options", Type::Number, summary)
+                                 .with(params({std::move(P("expiry", 0, "nearest: the listed expiry nearest to `days` calendar days ahead (ties to the later); "
+                                                                        "first_after: the first one later than `days`")
+                                                             .choices({"nearest", "first_after"})),
+                                               std::move(P("days", Type::Number, "calendar days ahead").atLeast(0).whole()),
+                                               std::move(P("strike", 0, "atm, atm_below, atm_above (against the underlying close), moneyness or delta")
+                                                             .choices({"atm", "atm_below", "atm_above", "moneyness", "delta"})),
+                                               std::move(P("value", Type::Number | Type::Fraction, "the moneyness (95%) or the delta (-0.25) of the strike rule")
+                                                             .choices({"none"})
+                                                             .otherwise("none")),
+                                               std::move(P("within", Type::Number, "for strike=delta: the largest gap to the target delta").choices({"none"}).otherwise("none").above(0.0))})));
         }
 
         P window(const char *otherwise, const char *description)
@@ -539,6 +561,33 @@ namespace quantBacktest::script
                                   std::move(P("cooldown", Type::Days, "days after a rebalancing during which no trigger fires").otherwise("0d").atLeast(0).whole()),
                                   std::move(P("min_trade", Type::Fraction, "the smallest change of weight that is traded").otherwise("0%").atLeast(0.0).below(1.0)),
                                   std::move(P("drift", Type::Drift, "a tolerance band, such as drift(absolute=5%)").choices({"none"}).otherwise("none"))})),
+
+                // ---- Listed options (B18; blueprint/wp/B18-option-strategies.md, section 5) ----
+                O("option_schedule", Context::Schedule, "options", Type::Schedule, "when the option position is renewed, for a script over options")
+                    .with(params({std::move(P("roll", Type::Calendar, "at_expiry (held to expiry, renewed at the close of the day it settles) or every(21d)")
+                                                .choices({"at_expiry"})),
+                                  std::move(P("execute", 0, "fills at the close of the decision").choices({"same_close"}).otherwise("same_close"))}))
+                    .delivered("B18"),
+                optionContract("put", "a listed put of the underlying").delivered("B18"),
+                optionContract("call", "a listed call of the underlying").delivered("B18"),
+                optionContract("straddle", "a put and a call of the same expiry and strike").later("B18, lot 4", "#15"),
+                O("collateral", Context::Size, "options", Type::Number, "short puts whose strike x multiplier x contracts is a share of equity, held in cash")
+                    .with(params({std::move(P("share", Type::Fraction, "the share of equity held as collateral, 100% for the Cboe PutWrite rule").above(0.0).atMost(1.0))}))
+                    .delivered("B18"),
+                O("notional", Context::Size, "options", Type::Number, "contracts whose underlying close x multiplier x contracts is a share of equity")
+                    .with(params({std::move(P("share", Type::Fraction, "the share of equity").above(0.0))}))
+                    .delivered("B18"),
+                O("contracts", Context::Size, "options", Type::Number, "a fixed number of contracts")
+                    .with(params({std::move(P("count", Type::Number, "the number of contracts").atLeast(1).whole())}))
+                    .delivered("B18"),
+                O("delta", Context::Hedge, "options", Type::Number, "the delta of the options held, hedged in the underlying at its close")
+                    .with(params({std::move(P("frequency", 0, "how often the hedge is set back to the delta").choices({"daily", "weekly"}))}))
+                    .later("B18, lot 4", "#15"),
+                O("fill", Context::Cost, "costs", Type::Cost, "options filled at the mid plus a share of the quoted half-spread on a purchase, minus it on a sale")
+                    .with(params({std::move(P("half_spread", Type::Fraction, "the share of the quoted half-spread paid: 0% at the mid, 100% at the bid or the ask; no default")
+                                                .atLeast(0.0)
+                                                .atMost(1.0))}))
+                    .delivered("B18"),
             };
             return all;
         }

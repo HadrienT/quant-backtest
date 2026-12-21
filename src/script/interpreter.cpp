@@ -1830,6 +1830,11 @@ namespace quantBacktest::script
 
     ScriptPlan plan(const Program &program, const ScriptData &data, Index assets, std::span<const Date> dates, Real periodsPerYear)
     {
+        if (program.options)
+        {
+            throw Error("a script over options (underlying " + program.options->underlying +
+                        ") runs with option_strategy(), not with the engine of a portfolio of assets");
+        }
         Prepared prepared = prepare(data, assets, dates, true);
         if (program.universe != "all" && prepared.universes.count(program.universe) == 0)
         {

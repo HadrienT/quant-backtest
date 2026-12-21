@@ -233,7 +233,8 @@ namespace quantBacktest::script
 
     TEST(ScriptCanonical, TheGrammarNamesEveryDeclaration)
     {
-        for (const char *word : {"strategy", "universe", "schedule", "signal", "score", "portfolio", "overlay", "costs", "on_undefined", "within", "top", "bottom"})
+        for (const char *word : {"strategy", "universe", "schedule", "signal", "score", "portfolio", "overlay", "costs", "on_undefined", "within", "top",
+                                 "bottom", "underlying", "options", "long", "short", "size", "hedge"})
         {
             EXPECT_NE(grammar_ebnf().find(std::string("\"") + word + "\""), std::string::npos) << word;
         }

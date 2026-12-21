@@ -3,6 +3,7 @@
 
 #include "quantBacktest/core/run_control.hpp"
 #include "quantBacktest/core/types.hpp"
+#include "quantBacktest/script/program.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -250,6 +251,15 @@ namespace quantBacktest
                                              const OptionStrategySpec &spec, const RunControl &control = {});
 
     std::string option_event_name(OptionEvent event);
+
+    /// The specification a checked script over options says (B18, lot 2): the
+    /// side, the contract, the size, the roll and the fill. What the script
+    /// does not say, being a fact of the data and not of the strategy, keeps
+    /// the value of `facts`: the multiplier, the settlement, the age limit of a
+    /// model mark, the band of the filtered chain and the initial equity.
+    /// Throws `Error` for a program that is not over options or that holds an
+    /// operator this version does not run.
+    OptionStrategySpec option_strategy_spec(const script::Program &program, const OptionStrategySpec &facts = {});
 
 } // namespace quantBacktest
 

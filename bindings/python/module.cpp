@@ -1865,9 +1865,59 @@ namespace
         return s;
     }
 
-    py::dict optionStrategy(const py::dict &underlying, const py::dict &chain, const py::dict &terms, const py::object &settlements,
-                            const py::dict &spec, const Callback &progress, const Callback &cancel)
+    // Defined with the other script functions, below.
+    quantBacktest::script::Program checkedOptionScript(const std::string &script);
+
+    // The keys of `spec` that are facts of the data, which a script leaves to it.
+    const char *const kOptionFacts[] = {"multiplier", "settlement", "max_model_mark_age", "max_expiry_days", "max_abs_log_moneyness",
+                                        "initial_equity"};
+
+    // The facts of the data a script leaves out, from `facts`.
+    qb::OptionStrategySpec optionFacts(const py::object &factsObject)
     {
+        qb::OptionStrategySpec s;
+        if (factsObject.is_none())
+        {
+            return s;
+        }
+        const py::dict facts = py::dict(factsObject);
+        for (const auto &[key, value] : facts)
+        {
+            const std::string name = py::cast<std::string>(key);
+            if (std::find(std::begin(kOptionFacts), std::end(kOptionFacts), name) == std::end(kOptionFacts))
+            {
+                throw qb::Error("'facts' has no key '" + name + "': it holds the facts of the data a script leaves out (multiplier, "
+                                "settlement, max_model_mark_age, max_expiry_days, max_abs_log_moneyness, initial_equity)");
+            }
+        }
+        s.multiplier = optionalNumber(facts, "multiplier", s.multiplier);
+        if (facts.contains("settlement"))
+        {
+            s.settlement = choose<qb::OptionSettlement>(py::cast<std::string>(facts["settlement"]), "settlement",
+                                                        {{"cash_am", qb::OptionSettlement::CashAm}, {"cash_pm", qb::OptionSettlement::CashPm}});
+        }
+        if (facts.contains("max_model_mark_age"))
+        {
+            s.max_model_mark_age = py::cast<std::size_t>(facts["max_model_mark_age"]);
+        }
+        s.max_expiry_days = optionalNumber(facts, "max_expiry_days", s.max_expiry_days);
+        s.max_abs_log_moneyness = optionalNumber(facts, "max_abs_log_moneyness", s.max_abs_log_moneyness);
+        s.initial_equity = optionalNumber(facts, "initial_equity", s.initial_equity);
+        return s;
+    }
+
+    py::dict optionStrategy(const py::dict &underlying, const py::dict &chain, const py::dict &terms, const py::object &settlements,
+                            const py::object &specObject, const py::object &script, const py::object &facts, const Callback &progress,
+                            const Callback &cancel)
+    {
+        if (specObject.is_none() == script.is_none())
+        {
+            throw qb::Error("give either a script over options or a spec, not both and not neither");
+        }
+        if (!specObject.is_none() && !facts.is_none())
+        {
+            throw qb::Error("'facts' goes with a script; a spec holds its facts itself");
+        }
         const std::vector<qb::Date> days = toDates(item(underlying, "dates", "underlying"), "underlying dates");
         const std::vector<double> close = reals(item(underlying, "close", "underlying"), "close", days.size());
         const std::vector<double> rate = underlying.contains("cash_rate") && !underlying["cash_rate"].is_none()
@@ -1900,7 +1950,16 @@ namespace
             svalue = reals(item(s, "value", "settlements"), "settlement value", sexpiry.size());
         }
 
-        const qb::OptionStrategySpec config = optionSpec(spec);
+        qb::OptionStrategySpec config;
+        if (script.is_none())
+        {
+            config = optionSpec(py::dict(specObject));
+        }
+        else
+        {
+            const quantBacktest::script::Program program = checkedOptionScript(py::cast<std::string>(script));
+            config = qb::option_strategy_spec(program, optionFacts(facts));
+        }
         const Control control(progress, cancel);
         qb::OptionStrategyResult r;
         {
@@ -2619,6 +2678,22 @@ namespace
         }
         throw qb::Error(message);
     }
+
+#ifdef QB_HAS_HEDGING
+    quantBacktest::script::Program checkedOptionScript(const std::string &script)
+    {
+        qs::Validation v = qs::validate(script, {});
+        if (!v.ok)
+        {
+            refuse(v.errors);
+        }
+        if (!v.program->options)
+        {
+            throw qb::Error("the script is over a universe of assets, not over options: run it with run_strategy()");
+        }
+        return std::move(*v.program);
+    }
+#endif
 
     std::string describeStrategy(const std::string &script)
     {
@@ -3622,8 +3697,13 @@ PYBIND11_MODULE(quantbacktest, m)
     m.def("option_strategy", &optionStrategy,
           py::arg("underlying"), py::arg("chain"), py::arg("terms"), py::arg("settlements") = py::none(),
           py::kw_only(),
-          py::arg("spec"), py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
-          "A strategy on one root of European, cash-settled index options (B18, lot 1).\n\n"
+          py::arg("spec") = py::none(), py::arg("script") = py::none(), py::arg("facts") = py::none(),
+          py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
+          "A strategy on one root of European, cash-settled index options (B18).\n\n"
+          "Give either `script`, a strategy script over options (underlying, schedule roll ...,\n"
+          "options long|short put|call(...), size ..., costs fill(...)), with `facts` for what the\n"
+          "data says (multiplier, settlement, max_model_mark_age, max_expiry_days,\n"
+          "max_abs_log_moneyness, initial_equity), or `spec`, the same as a dict.\n\n"
           "underlying: {'dates': datetime64, 'close', 'cash_rate' (simple rate of each period, optional)}.\n"
           "chain: {'date', 'expiry' (datetime64), 'is_call' (0/1), 'strike', 'bid', 'ask'}, one row per\n"
           "    (date, contract), sorted by date; a missing quote is NaN.\n"

@@ -33,6 +33,12 @@ namespace quantBacktest::script
         Drift,
         /// The `schedule` line itself, whose items are its arguments.
         Schedule,
+        /// The contract of an `options` line (B18).
+        Options,
+        /// The `size` line of a script over options.
+        Size,
+        /// The `hedge` line of a script over options.
+        Hedge,
     };
 
     const char *context_name(Context context) noexcept;

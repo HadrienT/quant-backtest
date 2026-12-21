@@ -5,6 +5,7 @@
 
 #include "quantBacktest/core/error.hpp"
 #include "quantBacktest/hedging/option_strategy.hpp"
+#include "quantBacktest/script/program.hpp"
 
 #include "quantModeling/models/equity/sabr.hpp"
 
@@ -378,4 +379,56 @@ TEST(OptionStrategy, ALongCallPaysItsPremiumAndKeepsItsValue)
     EXPECT_NEAR(first.price, first.mid + 0.5 * halfSpread(first.mid), 1e-12);
     EXPECT_LT(r.premiums, 0.0);
     EXPECT_NEAR(r.equity.back() - spec.initial_equity, r.premiums + r.settlements + r.interest + r.open_value - r.costs, 1e-6);
+}
+
+TEST(OptionStrategy, AScriptSaysTheSameSpecificationAsTheCode)
+{
+    const std::string text = "strategy \"put-write\"\n"
+                             "underlying SPX\n"
+                             "schedule roll at_expiry\n"
+                             "options short put(expiry=first_after, days=0, strike=atm_below)\n"
+                             "size collateral(100%)\n"
+                             "costs fill(half_spread=50%)\n";
+    const script::CheckResult checked = script::compile(text);
+    ASSERT_TRUE(checked.program);
+    OptionStrategySpec facts;
+    facts.multiplier = 100.0;
+    const OptionStrategySpec fromScript = option_strategy_spec(*checked.program, facts);
+    const OptionStrategySpec byHand = putWrite();
+    EXPECT_EQ(fromScript.side, byHand.side);
+    EXPECT_EQ(fromScript.is_call, byHand.is_call);
+    EXPECT_EQ(fromScript.expiry_rule, byHand.expiry_rule);
+    EXPECT_EQ(fromScript.expiry_days, byHand.expiry_days);
+    EXPECT_EQ(fromScript.strike_rule, byHand.strike_rule);
+    EXPECT_EQ(fromScript.size_rule, byHand.size_rule);
+    EXPECT_EQ(fromScript.size_value, byHand.size_value);
+    EXPECT_EQ(fromScript.roll_rule, byHand.roll_rule);
+    EXPECT_EQ(fromScript.half_spread_fraction, byHand.half_spread_fraction);
+
+    const SyntheticChain m = makeChain();
+    const OptionStrategyResult a = runOn(m, fromScript);
+    const OptionStrategyResult b = runOn(m, byHand);
+    EXPECT_EQ(a.equity, b.equity);
+    EXPECT_EQ(a.journal.size(), b.journal.size());
+
+    // A delta rule and a roll every N days carry their numbers.
+    const script::CheckResult delta = script::compile(
+        "strategy \"d\"\nunderlying SPX\nschedule roll every(10d)\noptions long call(expiry=nearest, days=30, strike=delta, value=0.25, within=0.05)\n"
+        "size contracts(3)\ncosts fill(0%)\n");
+    ASSERT_TRUE(delta.program);
+    const OptionStrategySpec d = option_strategy_spec(*delta.program);
+    EXPECT_EQ(d.side, OptionSide::Long);
+    EXPECT_TRUE(d.is_call);
+    EXPECT_EQ(d.strike_rule, StrikeRule::Delta);
+    EXPECT_DOUBLE_EQ(d.strike_value, 0.25);
+    EXPECT_DOUBLE_EQ(d.delta_within, 0.05);
+    EXPECT_EQ(d.roll_rule, RollRule::EveryTradingDays);
+    EXPECT_EQ(d.roll_every, 10u);
+    EXPECT_EQ(d.size_rule, SizeRule::Contracts);
+    EXPECT_DOUBLE_EQ(d.size_value, 3.0);
+    EXPECT_DOUBLE_EQ(d.half_spread_fraction, 0.0);
+
+    const script::CheckResult assets = script::compile("strategy \"t\"\nuniverse all\nschedule rebalance monthly\nportfolio equal_weight()\n");
+    ASSERT_TRUE(assets.program);
+    EXPECT_THROW(option_strategy_spec(*assets.program), Error);
 }

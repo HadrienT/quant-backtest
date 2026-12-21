@@ -86,14 +86,21 @@ namespace quantBacktest::script
         std::unique_ptr<Expr> right;
     };
 
-    /// The declarations, in the order a script must give them.
+    /// The declarations, in the order a script must give them. A script over
+    /// listed options (B18) names its `underlying` instead of a `universe`
+    /// and gives `options`, `size` and `hedge` instead of signals, scores,
+    /// a portfolio and overlays.
     enum class DeclarationKind
     {
         Universe,
+        Underlying,
         Schedule,
         Signal,
         Score,
         Portfolio,
+        Options,
+        Size,
+        Hedge,
         Overlay,
         Costs,
         OnUndefined,
@@ -101,10 +108,12 @@ namespace quantBacktest::script
 
     const char *keyword(DeclarationKind kind) noexcept;
 
-    /// One line of a script. `name` is the universe, the signal or score
-    /// declared, or the choice of `on_undefined`. `items` holds the
+    /// One line of a script. `name` is the universe or the underlying, the
+    /// signal or score declared, the side of `options` (long or short), or
+    /// the choice of `on_undefined`. `items` holds the
     /// expression of a signal or score, the call of the portfolio, the calls
-    /// of the overlays and costs, and the items of the schedule, each as a
+    /// of the overlays and costs, the contract of `options`, the call of
+    /// `size` and of `hedge`, and the items of the schedule, each as a
     /// call (`rebalance monthly` is the call `rebalance(monthly)`).
     struct Declaration
     {

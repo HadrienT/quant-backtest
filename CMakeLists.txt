@@ -116,6 +116,7 @@ if(QB_BUILD_HEDGING)
   add_library(quantBacktest_hedging
     src/hedging/hedging_backtest.cpp
     src/hedging/option_strategy.cpp
+    src/hedging/option_script.cpp
   )
   set_target_properties(quantBacktest_hedging PROPERTIES
     POSITION_INDEPENDENT_CODE ON

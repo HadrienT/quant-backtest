@@ -26,6 +26,7 @@ add_executable(quantBacktest_tests
   testScriptCanonical.cpp
   testScriptInterpreter.cpp
   testScriptFuzz.cpp
+  testScriptOptions.cpp
 )
 target_link_libraries(quantBacktest_tests
   PRIVATE
