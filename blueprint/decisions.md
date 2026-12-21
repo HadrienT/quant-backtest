@@ -489,6 +489,11 @@ that issue #15 leaves for later.
 **Set aside.** *A third target `options/`* that also links `quantModeling`. That would mean two
 targets to keep apart from the rest instead of one, for no gain.
 
+**Made precise by the B18 design (2026-12-21, proposed).** The core parses the option lines of a
+script into a plain specification that needs no model; `hedging/` executes it in
+`run_option_strategy` and is the only code that computes implied vols and greeks. `run_strategy`
+refuses a script with option lines. See `wp/B18-option-strategies.md`, section 5.2.
+
 ---
 
 ## ADR-018 — Rebalancing is a declared policy: a dated calendar, triggers with bands, caps on every target
