@@ -46,7 +46,9 @@ namespace quantBacktest::script
         void expectError(const std::string &text, const std::string &part)
         {
             const std::string errors = errorsOf(text);
-            EXPECT_NE(errors.find(part), std::string::npos) << "expected \"" << part << "\" in:\n" << errors << "for:\n" << text;
+            EXPECT_NE(errors.find(part), std::string::npos) << "expected \"" << part << "\" in:\n"
+                                                            << errors << "for:\n"
+                                                            << text;
         }
 
     } // namespace
@@ -103,7 +105,8 @@ namespace quantBacktest::script
                                  "the highest strike at most the close", "at most 100% of equity", "held to expiry",
                                  "the mid plus 50% of the quoted half-spread", "No hedge"})
         {
-            EXPECT_NE(v.read_back.find(part), std::string::npos) << part << "\n" << v.read_back;
+            EXPECT_NE(v.read_back.find(part), std::string::npos) << part << "\n"
+                                                                 << v.read_back;
         }
         const Validation delta = validate(with("strike=atm_below", "strike=delta, value=-0.25, within=0.05"));
         ASSERT_TRUE(delta.ok) << delta.read_back;

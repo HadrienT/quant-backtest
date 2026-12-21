@@ -122,7 +122,14 @@ costs fill(half_spread=50%)
 def test_a_script_runs_as_its_spec_does():
     underlying, chain, terms, settlements = _market()
     by_spec = qb.option_strategy(underlying, chain, terms, settlements, spec=PUT_WRITE)
-    by_script = qb.option_strategy(underlying, chain, terms, settlements, script=PUT_WRITE_SCRIPT, facts={"multiplier": 100})
+    by_script = qb.option_strategy(
+        underlying,
+        chain,
+        terms,
+        settlements,
+        script=PUT_WRITE_SCRIPT,
+        facts={"multiplier": 100},
+    )
     np.testing.assert_array_equal(by_script["equity"], by_spec["equity"])
     assert by_script["journal"]["event"] == by_spec["journal"]["event"]
 
@@ -149,6 +156,20 @@ def test_scripts_and_engines_do_not_cross():
     with pytest.raises(ValueError, match="not over options"):
         qb.option_strategy(underlying, chain, terms, settlements, script=assets)
     with pytest.raises(ValueError, match="has no key 'side'"):
-        qb.option_strategy(underlying, chain, terms, settlements, script=PUT_WRITE_SCRIPT, facts={"side": "long"})
+        qb.option_strategy(
+            underlying,
+            chain,
+            terms,
+            settlements,
+            script=PUT_WRITE_SCRIPT,
+            facts={"side": "long"},
+        )
     with pytest.raises(ValueError, match="not both"):
-        qb.option_strategy(underlying, chain, terms, settlements, spec=PUT_WRITE, script=PUT_WRITE_SCRIPT)
+        qb.option_strategy(
+            underlying,
+            chain,
+            terms,
+            settlements,
+            spec=PUT_WRITE,
+            script=PUT_WRITE_SCRIPT,
+        )

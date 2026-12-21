@@ -1887,7 +1887,7 @@ namespace
             if (std::find(std::begin(kOptionFacts), std::end(kOptionFacts), name) == std::end(kOptionFacts))
             {
                 throw qb::Error("'facts' has no key '" + name + "': it holds the facts of the data a script leaves out (multiplier, "
-                                "settlement, max_model_mark_age, max_expiry_days, max_abs_log_moneyness, initial_equity)");
+                                                                "settlement, max_model_mark_age, max_expiry_days, max_abs_log_moneyness, initial_equity)");
             }
         }
         s.multiplier = optionalNumber(facts, "multiplier", s.multiplier);

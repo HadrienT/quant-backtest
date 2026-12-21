@@ -51,9 +51,9 @@ namespace quantBacktest::script
     {
 
         constexpr std::array<DeclarationKind, 12> kOrder{DeclarationKind::Universe, DeclarationKind::Underlying, DeclarationKind::Schedule,
-                                                         DeclarationKind::Signal,   DeclarationKind::Score,      DeclarationKind::Portfolio,
-                                                         DeclarationKind::Options,  DeclarationKind::Size,       DeclarationKind::Hedge,
-                                                         DeclarationKind::Overlay,  DeclarationKind::Costs,      DeclarationKind::OnUndefined};
+                                                         DeclarationKind::Signal, DeclarationKind::Score, DeclarationKind::Portfolio,
+                                                         DeclarationKind::Options, DeclarationKind::Size, DeclarationKind::Hedge,
+                                                         DeclarationKind::Overlay, DeclarationKind::Costs, DeclarationKind::OnUndefined};
 
         const char *const kOrderText = "universe, schedule, signal, score, portfolio, overlay, costs, on_undefined";
         const char *const kOptionOrderText = "underlying, schedule, options, size, hedge, costs";

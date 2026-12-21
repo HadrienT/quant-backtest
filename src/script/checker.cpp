@@ -1438,7 +1438,8 @@ namespace quantBacktest::script
             // cannot say (blueprint/wp/B18-option-strategies.md, section 5.6).
             void optionDomain(const OptionLines &lines, const std::vector<Node> &costs, const Script &script)
             {
-                const Position costsAt = [&] {
+                const Position costsAt = [&]
+                {
                     for (const Declaration &d : script.declarations)
                     {
                         if (d.kind == DeclarationKind::Costs)
