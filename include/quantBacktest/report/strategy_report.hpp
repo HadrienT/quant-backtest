@@ -201,10 +201,17 @@ namespace quantBacktest
 
     // ---- Building blocks, exposed for their tests ----
 
+    /// Relative tolerance under which two values of a chart count as one
+    /// extreme: about 4500 ulps of 1, far above what a change of compiler or
+    /// flags moves (#84: 3e-16 on a gross exposure of 1), far below a
+    /// difference a reader of the chart could see.
+    inline constexpr Real kChartExtremeTolerance = 1e-12;
+
     /// The indices a chart over time keeps: the last period of every bucket
     /// of ceil(periods_per_year / points_per_year) periods, the first and
-    /// the last period, and those of the minimum and the maximum of `y`
-    /// (NaN ignored). Increasing.
+    /// the last period, and for the minimum and the maximum of `y` (NaN
+    /// ignored) the first period within kChartExtremeTolerance of each
+    /// (relative, or absolute below 1). Increasing.
     std::vector<Index> sample_indices(std::span<const Real> y, Real periods_per_year, Real points_per_year);
 
     struct DrawdownEpisode
