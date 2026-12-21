@@ -111,6 +111,25 @@ namespace quantBacktest
         EXPECT_GE(keep.size(), 10u * 50u);
     }
 
+    TEST(ChartSampling, AnExtremeTiedToRoundingKeepsItsFirstPeriod)
+    {
+        // A fully invested book: gross exposure 1 to the last bits, whose
+        // largest value is a matter of rounding (#84). Two builds that round
+        // differently keep the same dates.
+        std::vector<Real> a(400, 0.6), b(400, 0.6);
+        a[100] = b[100] = 1.0;
+        a[150] = 1.0 + 2.0 * std::numeric_limits<Real>::epsilon();
+        b[260] = 1.0 + 3.0 * std::numeric_limits<Real>::epsilon();
+        a[30] = b[30] = 0.1;
+        a[31] = b[31] = 0.1 - 1e-16;
+        const std::vector<Index> ka = sample_indices(a, 252.0, 12.0);
+        const std::vector<Index> kb = sample_indices(b, 252.0, 12.0);
+        EXPECT_EQ(ka, kb);
+        EXPECT_NE(std::find(ka.begin(), ka.end(), 100u), ka.end());
+        EXPECT_NE(std::find(ka.begin(), ka.end(), 30u), ka.end());
+        EXPECT_EQ(std::find(ka.begin(), ka.end(), 150u), ka.end());
+    }
+
     TEST(DrawdownEpisodes, DeepestIsTheMaxDrawdownAndEpisodesDoNotOverlap)
     {
         const Path p = path(1500, 0.0, 0.012, 1);

@@ -1678,8 +1678,25 @@ namespace quantBacktest
         }
         if (low != npos)
         {
-            keep.push_back(low);
-            keep.push_back(high);
+            // The first period within kChartExtremeTolerance of each extreme,
+            // not the exact argmin / argmax: a series that sits on one level
+            // (the gross exposure of a fully invested book, 1 to the last
+            // bits) has its extreme chosen by rounding, which two builds of
+            // the same code do not share (#84).
+            const auto first_near = [&](Real extreme)
+            {
+                const Real band = kChartExtremeTolerance * std::max<Real>(1.0, std::abs(extreme));
+                for (Index t = 0; t < n; ++t)
+                {
+                    if (!std::isnan(y[t]) && std::abs(y[t] - extreme) <= band)
+                    {
+                        return t;
+                    }
+                }
+                return npos;
+            };
+            keep.push_back(first_near(y[low]));
+            keep.push_back(first_near(y[high]));
         }
         std::sort(keep.begin(), keep.end());
         keep.erase(std::unique(keep.begin(), keep.end()), keep.end());
