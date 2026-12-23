@@ -812,10 +812,11 @@ dynamique.
 >   21, 42, 55 and 62: +40, +31, +17, +7 and +1 for the delta hedge; −21, −26,
 >   −33, −36 and −38 for the delta-gamma hedge.
 > - *A vega hedge is also part of a gamma hedge.* At one volatility the vega is
->   $S^2\sigma\tau$ times the gamma, so an option that expires in $\tau_h$ and
->   cancels the vega leaves a gamma of $\Gamma\,(1-\tau/\tau_h)$. For an option
->   at the money, summing the squared gammas over the 63 dates gives 0.81 of the
->   error of the delta hedge (derived here); the table has 0.78.
+>   $S^2\sigma\tau$ times the gamma, so an option that has $\tau_h$ left on the
+>   same date and cancels the vega leaves a gamma of $\Gamma\,(1-\tau/\tau_h)$,
+>   here $0.25\,\Gamma/(0.5-t)$. At the money, $E[S^4\Gamma^2]$ is proportional to
+>   $1/\sqrt{T^2-t^2}$: the error is 0.79 of that of the delta hedge in continuous
+>   time, 0.76 summed over the 63 dates (derived here). The table has 0.78.
 > - *The error converges only when the instruments span the risks.* The
 >   delta-gamma error in the Black-Scholes world falls as $N^{-3/4}$ in the limit
 >   (derived in `testOptionHedge.cpp`); from 8 to 256 dates the slope is a little

@@ -115,7 +115,9 @@ namespace quantBacktest
         HedgeKind hedge = HedgeKind::BlackScholesImplied;
         /// For BlackScholesFixed only.
         Real hedge_volatility = 0.0;
-        /// For MinimumVariance only.
+        /// For MinimumVariance only, estimated on options of the type (call or
+        /// put) of the hedged one. A hedging option of the other type is
+        /// corrected at the delta of its counterpart by put-call parity.
         MinimumVarianceCoefficients coefficients;
         /// Number of rebalancings over the life of the option, equally
         /// spaced: 252 a year is daily.

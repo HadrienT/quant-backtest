@@ -406,6 +406,29 @@ namespace quantBacktest
         }
     }
 
+    // A call less the put of the same strike and maturity is a forward, in any
+    // model: hedged with its counterpart, an option leaves nothing, whatever the
+    // delta of the hedge, provided that both options get the same correction.
+    // The dividend makes the two deltas differ by e^{-q tau} and not by one.
+    TEST(OptionHedge, ACallAndItsPutLeaveNothing)
+    {
+        for (const HedgeKind hedge : {HedgeKind::BlackScholesImplied, HedgeKind::SkewAdjusted, HedgeKind::MinimumVariance, HedgeKind::TrueModel})
+        {
+            for (const bool isCall : {true, false})
+            {
+                HedgingConfig c = hestonWorld(hedge, 63, 100);
+                c.world.dividend_yield = 0.05;
+                c.option.is_call = isCall;
+                c.coefficients = {-0.2, 0.1, 0.05};
+                const Real alone = run_hedging_backtest(c).standard_deviation.value;
+                const HedgingResult r = run_hedging_backtest(with(c, NeutralGreeks::Vega, {{c.option.strike, c.option.maturity, !isCall}}, 1.5));
+                EXPECT_LT(largestGap(r.pnl, std::vector<Real>(c.paths, 0.0)), 1e-9) << r.convention;
+                // Without the counterpart there is something to remove.
+                EXPECT_GT(alone, 0.5);
+            }
+        }
+    }
+
     // The hedging options trade at the price of the world, not at the hedger's.
     // Bought at the hedger's volatility and sold at the world's price, the
     // option leaves the difference, at once and for certain; priced by the

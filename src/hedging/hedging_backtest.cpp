@@ -384,12 +384,26 @@ namespace quantBacktest
                         view.delta += std::isfinite(state.smileSlope) ? value.vega * state.smileSlope : 0.0;
                         break;
                     case HedgeKind::MinimumVariance:
-                        // One set of coefficients for every option: Hull and
-                        // White (2017) estimate them over all strikes and
-                        // maturities (table 2).
+                    {
+                        // Hull and White (2017, section 5) fit one set of
+                        // coefficients to all strikes and maturities, but
+                        // separately for puts and calls: these are those of the
+                        // hedged option's type. By put-call parity, a put and
+                        // the call of the same strike and maturity have the same
+                        // vega and deltas that differ by e^{-q tau}, in any
+                        // model, hence the same correction. So an option of the
+                        // other type is corrected at the delta of its
+                        // counterpart (derived here, not in the article).
+                        Real delta = value.delta;
+                        if (option.is_call != config.option.is_call)
+                        {
+                            const Real shift = std::exp(-world.dividend_yield * ttm);
+                            delta += option.is_call ? -shift : shift;
+                        }
                         view.delta += value.vega / (spot * std::sqrt(ttm)) *
-                                      (config.coefficients.a + config.coefficients.b * value.delta + config.coefficients.c * value.delta * value.delta);
+                                      (config.coefficients.a + config.coefficients.b * delta + config.coefficients.c * delta * delta);
                         break;
+                    }
                     case HedgeKind::TrueModel:
                         view.gamma = state.trueGamma;
                         view.vega = state.trueVega;

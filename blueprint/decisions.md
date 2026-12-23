@@ -744,6 +744,12 @@ for the vega and the gamma.
   and never invents a gain. A Black-Scholes hedger uses the implied volatility of each option on the
   date: its vega is neutral only if they all move by the same amount (Hull, section 19.8), which a
   Heston world does not do.
+- **Minimum-variance delta: the coefficients are those of the hedged option's type.** Hull and White
+  (2017, section 5, p. 4) fit one set to all strikes and maturities, separately for puts and calls.
+  A hedging option of the same type uses them as they are. One of the other type is corrected at the
+  delta of its counterpart, the option of the same strike and maturity and of the hedged type: its
+  own delta plus or minus `e^(-q tau)`. By put-call parity the two have the same vega and the same
+  correction in any model. This last step is our derivation, not Hull and White's.
 - **No roll.** A hedging option must not expire before the hedged one. It is rebalanced on the same
   dates, sold back at the world's price at the last one, or settled in cash if it expires on it.
 - **A hedge that cannot be built is not built in silence.** The caller gives the largest quantity of
@@ -765,4 +771,8 @@ for the vega and the gamma.
   the next date.
 - *Pricing the hedging options with the hedger's model*: when that model is wrong, trading at its
   prices creates a P&L that no market would pay.
+- *Refusing a hedging option of the other type with the minimum-variance delta*: safe, but it forbids
+  the put that a desk would use against a call, for a correction that parity gives exactly.
+- *One set of coefficients per type, given by the caller*: closer to the article, and more to
+  estimate; in a simulated world the two sets describe the same volatility and would agree by parity.
 - *Least squares over many options*: no longer a hedge that a formula of the literature defines.
