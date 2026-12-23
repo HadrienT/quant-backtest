@@ -81,6 +81,16 @@ namespace quantBacktest
                 return "portfolio_volatility";
             case RebalanceCause::Undefined:
                 return "undefined";
+            case RebalanceCause::PairOpened:
+                return "pair_opened";
+            case RebalanceCause::PairClosed:
+                return "pair_closed";
+            case RebalanceCause::PairEnded:
+                return "pair_ended";
+            case RebalanceCause::PairBroken:
+                return "pair_broken";
+            case RebalanceCause::Resent:
+                return "resent";
         }
         return "";
     }
@@ -305,6 +315,19 @@ namespace quantBacktest
                 return day > 0 && quarterOf(today) != quarterOf(dates[day - 1]);
         }
         return false;
+    }
+
+    Index months_before(std::span<const Date> dates, Index day, Index months)
+    {
+        using namespace std::chrono;
+        const year_month_day ymd = civil(dates[day]);
+        const year_month target = year_month{ymd.year(), ymd.month()} - std::chrono::months{static_cast<std::int64_t>(months)};
+        const year_month_day_last last{target.year(), month_day_last{target.month()}};
+        const std::chrono::day d = std::min(ymd.day(), last.day());
+        const Date limit = static_cast<Date>(sys_days{target.year() / target.month() / d}.time_since_epoch().count());
+        const std::span<const Date> known = dates.first(day + 1);
+        const auto it = std::upper_bound(known.begin(), known.end(), limit);
+        return it == known.begin() ? npos : static_cast<Index>(it - known.begin()) - 1;
     }
 
     std::vector<Real> ex_ante_covariance(const MarketView &market, std::span<const Index> assets, const VolatilityModel &model, bool ledoit_wolf)

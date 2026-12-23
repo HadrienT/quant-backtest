@@ -772,15 +772,8 @@ namespace quantBacktest::script
                 {
                     return static_cast<std::int64_t>(s) - n;
                 }
-                using namespace std::chrono;
-                const year_month_day ymd{sys_days{days{market_.date(s)}}};
-                const year_month target = year_month{ymd.year(), ymd.month()} - months{n};
-                const year_month_day_last last{target.year(), month_day_last{target.month()}};
-                const day d = std::min(ymd.day(), last.day());
-                const Date limit = static_cast<Date>(sys_days{target.year() / target.month() / d}.time_since_epoch().count());
-                const std::span<const Date> dates = market_.dates().first(s + 1);
-                const auto it = std::upper_bound(dates.begin(), dates.end(), limit);
-                return it == dates.begin() ? kBefore : static_cast<std::int64_t>(it - dates.begin()) - 1;
+                const Index before = months_before(market_.dates(), s, static_cast<Index>(n));
+                return before == npos ? kBefore : static_cast<std::int64_t>(before);
             }
 
             // The first day of the window that ends on day s: `63d` holds 63
