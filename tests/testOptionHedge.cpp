@@ -1,0 +1,596 @@
+// Hedging gamma and vega with options, in the simulated world: companion,
+// section 11.3, step 3, and issue #15.
+//
+// The Monte-Carlo runs have a fixed seed. A tolerance is either a number of
+// standard errors, or a measured error, and its comment says which.
+#include <gtest/gtest.h>
+
+#include "quantBacktest/core/error.hpp"
+#include "quantBacktest/core/random.hpp"
+#include "quantBacktest/hedging/hedging_backtest.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <numbers>
+#include <string>
+#include <vector>
+
+namespace quantBacktest
+{
+
+    namespace
+    {
+
+        HedgingConfig blackScholesWorld(Index rebalances, Index paths)
+        {
+            HedgingConfig c;
+            c.world.kind = WorldKind::BlackScholes;
+            c.world.spot = 100.0;
+            c.world.rate = 0.02;
+            c.world.volatility = 0.2;
+            c.option = {100.0, 0.25, true};
+            c.hedge = HedgeKind::BlackScholesImplied;
+            c.rebalances = rebalances;
+            c.paths = paths;
+            c.seed = 7;
+            c.threads = 8;
+            return c;
+        }
+
+        // The Heston world of testHedging.cpp, whose figures section 11.5 of the
+        // companion quotes.
+        HedgingConfig hestonWorld(HedgeKind hedge, Index rebalances, Index paths)
+        {
+            HedgingConfig c;
+            c.world.kind = WorldKind::Heston;
+            c.world.spot = 100.0;
+            c.world.rate = 0.01;
+            c.world.heston = {0.04, 2.0, 0.04, 0.5, -0.7};
+            c.world.substeps = 4;
+            c.option = {100.0, 0.25, true};
+            c.hedge = hedge;
+            c.rebalances = rebalances;
+            c.paths = paths;
+            c.seed = 11;
+            c.threads = 8;
+            return c;
+        }
+
+        HedgingConfig with(HedgingConfig c, NeutralGreeks neutralize, std::vector<HedgedOption> options, Real limit = 1e6)
+        {
+            c.neutralize = neutralize;
+            c.hedging_options = std::move(options);
+            c.max_option_position = limit;
+            return c;
+        }
+
+        // Least-squares slope of log(y) against log(x).
+        Real logSlope(const std::vector<Index> &x, const std::vector<Real> &y)
+        {
+            const Real n = static_cast<Real>(x.size());
+            Real meanX = 0.0;
+            Real meanY = 0.0;
+            for (Index k = 0; k < x.size(); ++k)
+            {
+                meanX += std::log(static_cast<Real>(x[k])) / n;
+                meanY += std::log(y[k]) / n;
+            }
+            Real numerator = 0.0;
+            Real denominator = 0.0;
+            for (Index k = 0; k < x.size(); ++k)
+            {
+                const Real dx = std::log(static_cast<Real>(x[k])) - meanX;
+                numerator += dx * (std::log(y[k]) - meanY);
+                denominator += dx * dx;
+            }
+            return numerator / denominator;
+        }
+
+        struct Greeks
+        {
+            Real price = 0.0;
+            Real delta = 0.0;
+            Real gamma = 0.0;
+            Real vega = 0.0;
+        };
+
+        // Black and Scholes (1973) with a continuous dividend yield q (Hull, 11th
+        // edition, chapters 17 and 19), written here and not taken from the
+        // library.
+        Greeks closedForm(const HedgedOption &o, Real spot, Real rate, Real q, Real ttm, Real volatility)
+        {
+            const auto cdf = [](Real x)
+            { return 0.5 * std::erfc(-x / std::numbers::sqrt2); };
+            const Real root = volatility * std::sqrt(ttm);
+            const Real d1 = (std::log(spot / o.strike) + (rate - q + 0.5 * volatility * volatility) * ttm) / root;
+            const Real density = std::exp(-0.5 * d1 * d1) / std::sqrt(2.0 * std::numbers::pi);
+            const Real carry = std::exp(-q * ttm);
+            const Real discount = std::exp(-rate * ttm);
+            const Real sign = o.is_call ? 1.0 : -1.0;
+            Greeks out;
+            out.price = sign * (spot * carry * cdf(sign * d1) - o.strike * discount * cdf(sign * (d1 - root)));
+            out.delta = sign * carry * cdf(sign * d1);
+            out.gamma = carry * density / (spot * root);
+            out.vega = spot * carry * density * std::sqrt(ttm);
+            return out;
+        }
+
+        // The P&L of each path of a Black-Scholes world, by another accounting
+        // than the engine's: no cash account, but the gain of each position over
+        // each interval, less its financing, carried to the maturity, less the
+        // costs. The two agree if and only if the engine's book is self-financing,
+        // trades the hedging options at the price of the world, computes its
+        // quantities at the hedger's volatility and pays its costs.
+        std::vector<Real> ledger(const HedgingConfig &c)
+        {
+            const Real r = c.world.rate;
+            const Real q = c.world.dividend_yield;
+            const Real sigma = c.world.volatility;
+            const Real hedger = c.hedge == HedgeKind::BlackScholesFixed ? c.hedge_volatility : sigma;
+            const Real T = c.option.maturity;
+            const Real dt = T / static_cast<Real>(c.rebalances);
+            const Index n = c.hedging_options.size();
+            std::vector<Real> out;
+            for (Index p = 0; p < c.paths; ++p)
+            {
+                Random random(c.seed, p);
+                Real spot = c.world.spot;
+                // Value at maturity of an amount paid at date k.
+                const auto carried = [&](Index k, Real amount)
+                { return amount * std::exp(r * dt * static_cast<Real>(c.rebalances - k)); };
+                const auto worldPrice = [&](Index i, Index k)
+                {
+                    const HedgedOption &o = c.hedging_options[i];
+                    const Real ttm = o.maturity - static_cast<Real>(k) * dt;
+                    const Real payoff = std::max(o.is_call ? spot - o.strike : o.strike - spot, 0.0);
+                    return k == c.rebalances && o.maturity == T ? payoff : closedForm(o, spot, r, q, ttm, sigma).price;
+                };
+                Real pnl = -carried(0, closedForm(c.option, spot, r, q, T, hedger).price);
+                Real shares = 0.0;
+                std::vector<Real> sold(n, 0.0);
+                for (Index k = 0; k < c.rebalances; ++k)
+                {
+                    const Real elapsed = static_cast<Real>(k) * dt;
+                    const Greeks target = closedForm(c.option, spot, r, q, T - elapsed, hedger);
+                    std::vector<Greeks> g;
+                    std::vector<Real> price;
+                    for (Index i = 0; i < n; ++i)
+                    {
+                        g.push_back(closedForm(c.hedging_options[i], spot, r, q, c.hedging_options[i].maturity - elapsed, hedger));
+                        price.push_back(worldPrice(i, k));
+                    }
+                    std::vector<Real> wanted;
+                    if (c.neutralize == NeutralGreeks::Gamma)
+                    {
+                        wanted = {target.gamma / g[0].gamma};
+                    }
+                    else if (c.neutralize == NeutralGreeks::Vega)
+                    {
+                        wanted = {target.vega / g[0].vega};
+                    }
+                    else if (c.neutralize == NeutralGreeks::GammaVega)
+                    {
+                        // Elimination of the first quantity.
+                        const Real ratio = g[0].vega / g[0].gamma;
+                        const Real second = (target.vega - ratio * target.gamma) / (g[1].vega - ratio * g[1].gamma);
+                        wanted = {(target.gamma - g[1].gamma * second) / g[0].gamma, second};
+                    }
+                    // Beyond the limit, yesterday's quantities.
+                    if (std::any_of(wanted.begin(), wanted.end(), [&](Real w)
+                                    { return std::abs(w) > c.max_option_position; }))
+                    {
+                        wanted = sold;
+                    }
+                    Real wantedShares = target.delta;
+                    for (Index i = 0; i < n; ++i)
+                    {
+                        wantedShares -= wanted[i] * g[i].delta;
+                        pnl -= carried(k, c.option_cost_rate * std::abs(wanted[i] - sold[i]) * price[i]);
+                    }
+                    pnl -= carried(k, c.cost_rate * std::abs(wantedShares - shares) * spot);
+                    sold = wanted;
+                    shares = wantedShares;
+
+                    pnl += shares * carried(k, spot);
+                    spot *= std::exp((r - q - 0.5 * sigma * sigma) * dt + sigma * std::sqrt(dt) * random.normal());
+                    pnl -= shares * carried(k + 1, spot * std::exp(q * dt));
+                    for (Index i = 0; i < n; ++i)
+                    {
+                        pnl -= sold[i] * (carried(k + 1, worldPrice(i, k + 1)) - carried(k, price[i]));
+                    }
+                }
+                pnl += std::max(c.option.is_call ? spot - c.option.strike : c.option.strike - spot, 0.0);
+                pnl -= c.cost_rate * std::abs(shares) * spot;
+                for (Index i = 0; i < n; ++i)
+                {
+                    pnl -= c.hedging_options[i].maturity == T ? 0.0 : c.option_cost_rate * std::abs(sold[i]) * worldPrice(i, c.rebalances);
+                }
+                out.push_back(pnl);
+            }
+            return out;
+        }
+
+        Real largestGap(const std::vector<Real> &a, const std::vector<Real> &b)
+        {
+            Real gap = a.size() == b.size() ? 0.0 : 1e300;
+            for (Index p = 0; p < std::min(a.size(), b.size()); ++p)
+            {
+                gap = std::max(gap, std::abs(a[p] - b[p]));
+            }
+            return gap;
+        }
+
+    } // namespace
+
+    // Self-financing, prices of the world, quantities of the hedger, costs, and
+    // the rule of the limit: the P&L of every path is the one of a second
+    // accounting written in this file.
+    TEST(OptionHedge, EveryPathMatchesAnIndependentLedger)
+    {
+        HedgingConfig base = blackScholesWorld(32, 60);
+        base.world.dividend_yield = 0.03;
+        base.cost_rate = 0.001;
+        base.option.strike = 103.0;
+        const HedgedOption call = {95.0, 0.5, true};
+        const HedgedOption put = {105.0, 1.0, false};
+        // The hedger's volatility is the world's, then another one.
+        for (const HedgeKind hedge : {HedgeKind::BlackScholesImplied, HedgeKind::BlackScholesFixed})
+        {
+            base.hedge = hedge;
+            base.hedge_volatility = hedge == HedgeKind::BlackScholesFixed ? 0.27 : 0.0;
+            std::vector<HedgingConfig> cases = {base, with(base, NeutralGreeks::Gamma, {call}), with(base, NeutralGreeks::Vega, {put}),
+                                                with(base, NeutralGreeks::GammaVega, {call, put}),
+                                                // Expires with the hedged option, and hits the limit near expiry.
+                                                with(base, NeutralGreeks::Vega, {{108.0, 0.25, true}}, 3.0)};
+            for (HedgingConfig &c : cases)
+            {
+                const bool options = !c.hedging_options.empty();
+                c.option_cost_rate = options ? 0.01 : 0.0;
+                const HedgingResult r = run_hedging_backtest(c);
+                // Measured: at most ~3e-12 on prices of the order of 10. The two
+                // sides round differently, over 32 dates.
+                EXPECT_LT(largestGap(r.pnl, ledger(c)), 1e-10) << r.convention;
+                EXPECT_EQ(r.option_hedge.has_value(), options);
+                if (options)
+                {
+                    EXPECT_EQ(r.option_hedge->singular_steps, 0u);
+                    EXPECT_EQ(r.option_hedge->limited_steps > 0, c.max_option_position < 10.0);
+                    EXPECT_LE(r.option_hedge->largest_quantity, c.max_option_position);
+                }
+            }
+        }
+    }
+
+    // An option hedged with itself: one sold, no share, and nothing left at any
+    // date, whatever the world and the hedger's model.
+    TEST(OptionHedge, AnOptionHedgesItself)
+    {
+        for (const WorldKind kind : {WorldKind::BlackScholes, WorldKind::Heston})
+        {
+            for (const HedgeKind hedge : {HedgeKind::BlackScholesImplied, HedgeKind::SkewAdjusted, HedgeKind::MinimumVariance, HedgeKind::TrueModel})
+            {
+                for (const NeutralGreeks greek : {NeutralGreeks::Gamma, NeutralGreeks::Vega})
+                {
+                    HedgingConfig c = kind == WorldKind::Heston ? hestonWorld(hedge, 21, 30) : blackScholesWorld(21, 30);
+                    c.hedge = hedge;
+                    c.coefficients = {-0.2, 0.1, 0.05};
+                    c = with(c, greek, {c.option}, 1.5);
+                    const HedgingResult r = run_hedging_backtest(c);
+                    // Rounding: the quantity is a ratio of equal numbers.
+                    EXPECT_LT(largestGap(r.pnl, std::vector<Real>(c.paths, 0.0)), 1e-11) << r.convention;
+                    EXPECT_LT(r.option_hedge->step_error_deviation, 1e-12) << r.convention;
+                    EXPECT_EQ(r.option_hedge->initial_quantities, std::vector<Real>{-1.0});
+                    // The positions cancel, so do the terms of their explanation.
+                    const PnlExplanation &h = r.option_hedge->explanation;
+                    EXPECT_NEAR(h.delta.value, -r.explanation.delta.value, 1e-11);
+                    EXPECT_NEAR(h.gamma.value, -r.explanation.gamma.value, 1e-11);
+                    EXPECT_NEAR(h.theta.value, -r.explanation.theta.value, 1e-11);
+                    EXPECT_NEAR(h.vega.value, -r.explanation.vega.value, 1e-11);
+                    EXPECT_NEAR(h.unexplained.value, -r.explanation.unexplained.value, 1e-11);
+                }
+            }
+        }
+    }
+
+    // The hedging options trade at the price of the world, not at the hedger's.
+    // Bought at the hedger's volatility and sold at the world's price, the
+    // option leaves the difference, at once and for certain; priced by the
+    // hedger, it would leave nothing.
+    TEST(OptionHedge, HedgingOptionsTradeAtThePriceOfTheWorld)
+    {
+        for (HedgingConfig c : {blackScholesWorld(21, 30), hestonWorld(HedgeKind::BlackScholesFixed, 21, 30)})
+        {
+            c.hedge = HedgeKind::BlackScholesFixed;
+            c.hedge_volatility = 0.3;
+            const HedgingResult r = run_hedging_backtest(with(c, NeutralGreeks::Vega, {c.option}, 1.5));
+            const Real gap = (r.option_hedge->initial_prices[0] - r.premium) * std::exp(c.world.rate * c.option.maturity);
+            EXPECT_LT(gap, -1.0);
+            EXPECT_LT(largestGap(r.pnl, std::vector<Real>(c.paths, gap)), 1e-11);
+        }
+    }
+
+    // And trading at fair prices earns nothing on average: the mean P&L of an
+    // option bought at the wrong volatility is the integral of section 11.1,
+    // whatever options hedge it.
+    TEST(OptionHedge, HedgingOptionsDoNotChangeTheMeanPnl)
+    {
+        HedgingConfig c = blackScholesWorld(63, 2000);
+        c.hedge = HedgeKind::BlackScholesFixed;
+        c.hedge_volatility = 0.25;
+        for (const NeutralGreeks greek : {NeutralGreeks::Gamma, NeutralGreeks::Vega})
+        {
+            const HedgingResult r = run_hedging_backtest(with(c, greek, {{105.0, 0.5, true}}));
+            const Real expected = std::exp(c.world.rate * c.option.maturity) *
+                                  (closedForm(c.option, 100.0, 0.02, 0.0, 0.25, 0.2).price - closedForm(c.option, 100.0, 0.02, 0.0, 0.25, 0.25).price);
+            EXPECT_NEAR(r.mean.value, expected, 4.0 * r.mean.standard_error);
+            EXPECT_LT(r.mean.standard_error, 0.02 * std::abs(expected));
+        }
+    }
+
+    // Right after each rebalancing the book has no gamma or vega left. In a
+    // Black-Scholes world the vega is S^2 sigma tau times the gamma, so the
+    // quantities have a closed form: the ratio of the gammas (Hull 19.6), the
+    // ratio of the vegas (19.8), and the solution of the two equations of
+    // example 19.5.
+    TEST(OptionHedge, TheQuantitiesNeutraliseTheBook)
+    {
+        const HedgingConfig c = blackScholesWorld(63, 200);
+        const HedgedOption first = {95.0, 0.5, true};
+        const HedgedOption second = {110.0, 1.0, true};
+        const auto gamma = [&](const HedgedOption &o)
+        { return closedForm(o, 100.0, 0.02, 0.0, o.maturity, 0.2).gamma; };
+        const Real g = gamma(c.option);
+        const Real g1 = gamma(first);
+        const Real g2 = gamma(second);
+        const auto check = [&](NeutralGreeks greeks, const std::vector<HedgedOption> &options, const std::vector<Real> &expected)
+        {
+            const OptionHedge h = *run_hedging_backtest(with(c, greeks, options)).option_hedge;
+            for (Index i = 0; i < expected.size(); ++i)
+            {
+                EXPECT_NEAR(h.initial_quantities[i], expected[i], 1e-12);
+            }
+            // Rounding of a gamma of 0.2 at most, times quantities of a few
+            // units, and of a vega of 20.
+            if (greeks != NeutralGreeks::Vega)
+            {
+                EXPECT_LT(h.largest_net_gamma, 1e-14);
+            }
+            if (greeks != NeutralGreeks::Gamma)
+            {
+                EXPECT_LT(h.largest_net_vega, 1e-12);
+            }
+            EXPECT_EQ(std::isnan(h.largest_net_gamma), greeks == NeutralGreeks::Vega);
+            EXPECT_EQ(std::isnan(h.largest_net_vega), greeks == NeutralGreeks::Gamma);
+        };
+        check(NeutralGreeks::Gamma, {first}, {-g / g1});
+        check(NeutralGreeks::Vega, {first}, {-g * 0.25 / (g1 * 0.5)});
+        // g1 w1 + g2 w2 = g and g1 w1 tau1 + g2 w2 tau2 = g tau.
+        check(NeutralGreeks::GammaVega, {first, second}, {-g * (1.0 - 0.25) / (g1 * (1.0 - 0.5)), -g * (0.25 - 0.5) / (g2 * (1.0 - 0.5))});
+    }
+
+    // The Greeks of the true Heston model, against their limit when the
+    // volatility of variance goes to zero: the gamma of Black-Scholes, and the
+    // chain rule through the mean variance over the life of the option,
+    // theta + (v - theta) (1 - e^{-kappa tau}) / (kappa tau), for the derivative
+    // in the variance.
+    TEST(OptionHedge, TheTrueModelGreeksHaveTheirBlackScholesLimit)
+    {
+        HedgingConfig c = hestonWorld(HedgeKind::TrueModel, 2, 2);
+        c.world.heston = {0.04, 2.0, 0.04, 1e-3, -0.7};
+        const HedgedOption hedging = {110.0, 0.75, false};
+        const Greeks target = closedForm(c.option, 100.0, 0.01, 0.0, 0.25, 0.2);
+        const Greeks other = closedForm(hedging, 100.0, 0.01, 0.0, 0.75, 0.2);
+        const auto weight = [](Real ttm)
+        { return -std::expm1(-2.0 * ttm) / (2.0 * ttm); };
+        const Real gammaRatio = target.gamma / other.gamma;
+        const Real vegaRatio = target.vega * weight(0.25) / (other.vega * weight(0.75));
+        // The Greeks are central differences: the second one over a strike bump
+        // of up to 1 % has a relative error of the order of 1e-3 here.
+        EXPECT_NEAR(run_hedging_backtest(with(c, NeutralGreeks::Gamma, {hedging})).option_hedge->initial_quantities[0], -gammaRatio, 3e-3 * gammaRatio);
+        EXPECT_NEAR(run_hedging_backtest(with(c, NeutralGreeks::Vega, {hedging})).option_hedge->initial_quantities[0], -vegaRatio, 3e-3 * vegaRatio);
+    }
+
+    // Black-Scholes world, the hedger knows the volatility. A delta hedge leaves
+    // 1 / sqrt(N) (Derman and Kamal). A delta-gamma hedge converges faster:
+    // Gobet and Makhlouf, "The tracking error rate of the delta-gamma hedging
+    // strategy", Mathematical Finance 22(2), 2012, bound its error on equally
+    // spaced dates by N^{-1/2} for a Lipschitz payoff, and say that the rate may
+    // lie anywhere from N^{-1/2} to N^{-1} (slide 17 of their talk at the 2010
+    // Bachelier congress, read for this test; the article was not).
+    //
+    // For a call it is N^{-3/4}, derived here. The error of the interval that
+    // starts at time to maturity tau is of third order: its variance is about
+    // dt^3 E[(S^3 d3C/dS3)^2]. The third derivative is of order 1 / tau, on a
+    // region around the strike of probability of order sqrt(tau): the
+    // expectation is of order tau^{-3/2}, and the sum over tau = k dt of
+    // dt^3 tau^{-3/2} is of order dt^{3/2}, carried by the last intervals. The
+    // same count gives dt^2 sum tau^{-1/2} = dt for a delta hedge, its known
+    // rate.
+    TEST(OptionHedge, DeltaGammaConvergesFasterThanDelta)
+    {
+        const std::vector<Index> rebalances = {8, 16, 32, 64, 128, 256};
+        std::vector<Real> delta;
+        std::vector<Real> gamma;
+        for (const Index n : rebalances)
+        {
+            const HedgingConfig c = blackScholesWorld(n, 4000);
+            const HedgingResult one = run_hedging_backtest(c);
+            const HedgingResult two = run_hedging_backtest(with(c, NeutralGreeks::Gamma, {{100.0, 0.5, true}}));
+            delta.push_back(one.standard_deviation.value);
+            gamma.push_back(two.standard_deviation.value);
+            EXPECT_LT(gamma.back(), 0.5 * delta.back()) << n << " rebalancings";
+            EXPECT_NEAR(two.mean.value, 0.0, 4.0 * two.mean.standard_error) << n << " rebalancings";
+        }
+        EXPECT_NEAR(logSlope(rebalances, delta), -0.5, 0.1);
+        EXPECT_NEAR(logSlope(rebalances, gamma), -0.75, 0.1);
+    }
+
+    // Heston world, the hedger knows the model. The variance is a second source
+    // of risk that the underlying does not hedge: the error of a delta hedge
+    // stops falling with the rebalancing interval. The underlying and one option
+    // complete the market (Bakshi, Cao and Chen 1997, equations 24 and 25): the
+    // error of the delta-vega hedge goes to zero, as 1 / sqrt(N) like any hedge
+    // whose first unhedged term is of second order.
+    TEST(OptionHedge, OneOptionCompletesTheHestonMarket)
+    {
+        const std::vector<Index> rebalances = {8, 32, 128};
+        std::vector<Real> delta;
+        std::vector<Real> vega;
+        for (const Index n : rebalances)
+        {
+            const HedgingConfig c = hestonWorld(HedgeKind::TrueModel, n, 500);
+            delta.push_back(run_hedging_backtest(c).standard_deviation.value);
+            const HedgingResult r = run_hedging_backtest(with(c, NeutralGreeks::Vega, {{100.0, 0.5, true}}));
+            vega.push_back(r.standard_deviation.value);
+            EXPECT_NEAR(r.mean.value, 0.0, 4.0 * r.mean.standard_error) << n << " rebalancings";
+        }
+        EXPECT_GT(delta.back(), 0.7 * delta.front());
+        EXPECT_NEAR(logSlope(rebalances, vega), -0.5, 0.1);
+        EXPECT_LT(vega.back(), 0.15 * delta.back());
+    }
+
+    // The five terms explain the hedging options as they explain the option. At
+    // zero rate the P&L is what is left of both once the shares have removed the
+    // delta terms: gamma, theta, vega and the unexplained part, less the costs.
+    // With the gamma neutralised, the gamma terms cancel.
+    TEST(OptionHedge, TheExplanationsOfTheOptionAndOfItsHedgeAddUpToThePnl)
+    {
+        HedgingConfig c = blackScholesWorld(42, 300);
+        c.world.rate = 0.0;
+        c.cost_rate = 0.0005;
+        c = with(c, NeutralGreeks::Gamma, {{105.0, 0.5, true}});
+        c.option_cost_rate = 0.01;
+        const HedgingResult r = run_hedging_backtest(c);
+        const PnlExplanation &o = r.explanation;
+        const PnlExplanation &h = r.option_hedge->explanation;
+        const Real costs = r.option_hedge->share_costs.value + r.option_hedge->option_costs.value;
+        const Real left = o.gamma.value + o.theta.value + o.vega.value + o.unexplained.value + h.gamma.value + h.theta.value + h.vega.value + h.unexplained.value;
+        EXPECT_NEAR(left - costs, r.mean.value, 1e-10);
+        EXPECT_GT(o.gamma.value, 1.0);
+        EXPECT_NEAR(o.gamma.value + h.gamma.value, 0.0, 1e-12);
+    }
+
+    // The costs of the options are paid, and grow with the number of
+    // rebalancings. At zero rate they are exactly what the P&L loses.
+    TEST(OptionHedge, OptionCostsArePaidAndGrowWithTheHedgingFrequency)
+    {
+        Real previous = 0.0;
+        for (const Index n : {8, 32, 128})
+        {
+            HedgingConfig c = blackScholesWorld(n, 400);
+            c.world.rate = 0.0;
+            c = with(c, NeutralGreeks::Vega, {{105.0, 0.5, true}});
+            const HedgingResult free = run_hedging_backtest(c);
+            EXPECT_EQ(free.option_hedge->option_costs.value, 0.0);
+            c.option_cost_rate = 0.01;
+            const HedgingResult paid = run_hedging_backtest(c);
+            const Real costs = paid.option_hedge->option_costs.value;
+            EXPECT_NEAR(free.mean.value - paid.mean.value, costs, 1e-11);
+            EXPECT_EQ(paid.option_hedge->share_costs.value, 0.0);
+            EXPECT_GT(costs, 1.05 * previous) << n << " rebalancings";
+            previous = costs;
+        }
+        // Held to its own expiry, a hedging option is settled, not sold: an
+        // option hedged with itself pays the cost of its first trade only.
+        HedgingConfig c = blackScholesWorld(8, 10);
+        c = with(c, NeutralGreeks::Vega, {c.option});
+        c.option_cost_rate = 0.01;
+        const HedgingResult itself = run_hedging_backtest(c);
+        EXPECT_NEAR(itself.option_hedge->option_costs.value, 0.01 * itself.premium, 1e-13);
+    }
+
+    // Near expiry, an option of the same maturity and another strike has no vega
+    // left to hedge with: the quantities of the day before are kept, the dates
+    // are counted, and no position passes the limit.
+    TEST(OptionHedge, AHedgeThatCannotBeBuiltIsKeptAndCounted)
+    {
+        const HedgingConfig c = hestonWorld(HedgeKind::BlackScholesImplied, 42, 300);
+        const HedgingResult r = run_hedging_backtest(with(c, NeutralGreeks::Vega, {{112.0, 0.25, true}}, 5.0));
+        EXPECT_GT(r.option_hedge->singular_steps, 0u);
+        EXPECT_GT(r.option_hedge->limited_steps, 0u);
+        EXPECT_LE(r.option_hedge->largest_quantity, 5.0);
+        EXPECT_GT(r.option_hedge->largest_quantity, 1.0);
+        EXPECT_LT(r.option_hedge->largest_net_vega, 1e-12);
+        for (const Real pnl : r.pnl)
+        {
+            ASSERT_TRUE(std::isfinite(pnl));
+        }
+    }
+
+    TEST(OptionHedge, RefusesAHedgeThatCannotWork)
+    {
+        const HedgingConfig c = blackScholesWorld(8, 10);
+        const HedgedOption good = {105.0, 0.5, true};
+        const auto message = [](const HedgingConfig &config) -> std::string
+        {
+            try
+            {
+                run_hedging_backtest(config);
+            }
+            catch (const Error &error)
+            {
+                return error.what();
+            }
+            return "accepted";
+        };
+        const auto has = [&](const HedgingConfig &config, const std::string &part)
+        {
+            const std::string text = message(config);
+            EXPECT_NE(text.find(part), std::string::npos) << text;
+        };
+        EXPECT_EQ(message(with(c, NeutralGreeks::Gamma, {good})), "accepted");
+        // One option per Greek.
+        has(with(c, NeutralGreeks::GammaVega, {good}), "takes 2 hedging option");
+        has(with(c, NeutralGreeks::Gamma, {good, good}), "takes 1 hedging option");
+        has(with(c, NeutralGreeks::None, {good}), "takes 0 hedging option");
+        has(with(c, NeutralGreeks::Vega, {}), "takes 1 hedging option");
+        // Never rolled.
+        has(with(c, NeutralGreeks::Vega, {{105.0, 0.2, true}}), "must not expire before");
+        has(with(c, NeutralGreeks::Vega, {{-1.0, 0.5, true}}), "positive strike");
+        has(with(c, NeutralGreeks::Vega, {good}, 0.0), "max_option_position");
+        HedgingConfig cost = with(c, NeutralGreeks::Vega, {good});
+        cost.option_cost_rate = -0.01;
+        has(cost, "cost rate of the hedging options");
+        cost = c;
+        cost.option_cost_rate = 0.01;
+        has(cost, "without hedging options");
+        // At one volatility, the gammas and vegas of two options of one maturity
+        // are proportional.
+        has(with(c, NeutralGreeks::GammaVega, {{95.0, 0.5, true}, {105.0, 0.5, true}}), "collinear");
+        // No gamma to speak of: it would take thousands.
+        has(with(c, NeutralGreeks::Gamma, {{200.0, 0.5, true}}, 10.0), "needs more than 'max_option_position'");
+        // Under Heston, an option worth its intrinsic value.
+        has(with(hestonWorld(HedgeKind::TrueModel, 8, 10), NeutralGreeks::Vega, {{400.0, 0.25, true}}), "a hedging option has no implied volatility");
+    }
+
+    TEST(OptionHedge, DoesNotDependOnTheNumberOfThreads)
+    {
+        HedgingConfig c = with(hestonWorld(HedgeKind::TrueModel, 12, 60), NeutralGreeks::GammaVega, {{95.0, 0.5, false}, {105.0, 0.5, true}}, 20.0);
+        c.option_cost_rate = 0.01;
+        c.threads = 1;
+        const HedgingResult one = run_hedging_backtest(c);
+        c.threads = 7;
+        const HedgingResult seven = run_hedging_backtest(c);
+        EXPECT_EQ(one.pnl, seven.pnl);
+        EXPECT_EQ(one.standard_deviation.value, seven.standard_deviation.value);
+        EXPECT_EQ(one.option_hedge->option_costs.value, seven.option_hedge->option_costs.value);
+        EXPECT_EQ(one.option_hedge->largest_net_vega, seven.option_hedge->largest_net_vega);
+        EXPECT_EQ(one.option_hedge->explanation.vega.value, seven.option_hedge->explanation.vega.value);
+    }
+
+    TEST(OptionHedge, TheResultSaysWhatItIs)
+    {
+        HedgingConfig c = with(blackScholesWorld(8, 10), NeutralGreeks::Gamma, {{105.0, 0.5, false}}, 4.0);
+        c.option_cost_rate = 0.02;
+        const HedgingResult r = run_hedging_backtest(c);
+        for (const char *part : {"the gamma of the book", "put of strike 105 and maturity 0.5", "price of the simulated world", "cost of 0.02", "at most 4 of each"})
+        {
+            EXPECT_NE(r.convention.find(part), std::string::npos) << part << " in: " << r.convention;
+        }
+        EXPECT_NE(r.mean.convention.find("the gamma neutralised with options"), std::string::npos);
+        const HedgingResult alone = run_hedging_backtest(blackScholesWorld(8, 10));
+        EXPECT_EQ(alone.convention.find("hedging options"), std::string::npos);
+        EXPECT_FALSE(alone.option_hedge.has_value());
+    }
+
+} // namespace quantBacktest

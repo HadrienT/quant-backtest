@@ -13,6 +13,8 @@
 #include <cmath>
 #include <limits>
 #include <numbers>
+#include <sstream>
+#include <utility>
 
 namespace quantBacktest
 {
@@ -28,6 +30,14 @@ namespace quantBacktest
         constexpr Real kStrikeBump = 0.01;
         // Below this fraction of the spot, a time value is pricer noise.
         constexpr Real kMinimumTimeValue = 1e-6;
+        // Two hedging options are collinear when the determinant of their
+        // gammas and vegas is below this fraction of its terms: half of the
+        // digits of the quantities would be rounding (the square root of the
+        // machine epsilon).
+        constexpr Real kCollinear = 1.5e-8;
+        // Relative difference of maturity under which a hedging option expires
+        // with the hedged one: a rounding of the caller, not a later date.
+        constexpr Real kSameExpiry = 1e-9;
 
         // Price and Black-Scholes greeks of the option, by quantModeling.
         struct BlackScholesValue
@@ -69,6 +79,10 @@ namespace quantBacktest
             Real implied = kNaN;
             Real smileSlope = kNaN; // d(implied volatility) / d(strike)
             Real trueDelta = kNaN;
+            // Gamma, and derivative in the volatility (Black-Scholes) or in
+            // the variance (Heston), of the true model.
+            Real trueGamma = kNaN;
+            Real trueVega = kNaN;
         };
 
         class Market
@@ -117,6 +131,8 @@ namespace quantBacktest
                     state.implied = world_.volatility;
                     state.smileSlope = 0.0;
                     state.trueDelta = value.delta;
+                    state.trueGamma = value.gamma;
+                    state.trueVega = value.vega;
                     return state;
                 }
                 const Real discount = std::exp(-world_.rate * ttm);
@@ -158,6 +174,9 @@ namespace quantBacktest
                     const Real down = qm::heston_cos_price(forward, k, ttm, discount, hestonParams(world_.heston, std::max(variance - step, 0.0)), option_.is_call);
                     const Real dVariance = (up - down) / (variance + step - std::max(variance - step, 0.0));
                     state.trueDelta = dSpot + world_.heston.rho * world_.heston.xi / spot * dVariance;
+                    // By the same homogeneity, S^2 d2C/dS2 = K^2 d2C/dK2.
+                    state.trueGamma = k * k / (spot * spot) * (prices[2] - 2.0 * prices[1] + prices[0]) / (bump * bump);
+                    state.trueVega = dVariance;
                 }
                 return state;
             }
@@ -193,6 +212,37 @@ namespace quantBacktest
                 spot *= std::exp((drift - 0.5 * positive) * step + std::sqrt(positive) * root * z1);
                 variance += h.kappa * (h.theta - positive) * step + h.xi * std::sqrt(positive) * root * z2;
             }
+        }
+
+        Index neutralGreeks(NeutralGreeks neutralize)
+        {
+            switch (neutralize)
+            {
+                case NeutralGreeks::None:
+                    return 0;
+                case NeutralGreeks::Gamma:
+                case NeutralGreeks::Vega:
+                    return 1;
+                case NeutralGreeks::GammaVega:
+                    return 2;
+            }
+            return 0;
+        }
+
+        const char *neutralName(NeutralGreeks neutralize)
+        {
+            switch (neutralize)
+            {
+                case NeutralGreeks::None:
+                    return "the delta only";
+                case NeutralGreeks::Gamma:
+                    return "the gamma";
+                case NeutralGreeks::Vega:
+                    return "the vega";
+                case NeutralGreeks::GammaVega:
+                    return "the gamma and the vega";
+            }
+            return "";
         }
 
         void validate(const HedgingConfig &config)
@@ -240,24 +290,234 @@ namespace quantBacktest
             {
                 throw Error("the confidence level must be strictly between 0 and 1");
             }
+
+            const Index needed = neutralGreeks(config.neutralize);
+            if (config.hedging_options.size() != needed)
+            {
+                throw Error("neutralising " + std::string(neutralName(config.neutralize)) + " takes " + std::to_string(needed) +
+                            " hedging option(s), one per Greek next to the delta; " + std::to_string(config.hedging_options.size()) + " given");
+            }
+            if (needed == 0)
+            {
+                if (config.option_cost_rate != 0.0 || config.max_option_position != 0.0)
+                {
+                    throw Error("the cost and the largest quantity of the hedging options are given without hedging options");
+                }
+                return;
+            }
+            for (const HedgedOption &hedging : config.hedging_options)
+            {
+                if (!positive(hedging.strike) || !positive(hedging.maturity))
+                {
+                    throw Error("a hedging option needs a positive strike and a positive maturity");
+                }
+                if (hedging.maturity < config.option.maturity)
+                {
+                    throw Error("a hedging option must not expire before the option it hedges: it is held until then, never rolled");
+                }
+            }
+            if (!positive(config.max_option_position))
+            {
+                throw Error("hedging options need 'max_option_position', the largest quantity of one of them held per option hedged, positive");
+            }
+            if (!(std::isfinite(config.option_cost_rate) && config.option_cost_rate >= 0.0))
+            {
+                throw Error("the cost rate of the hedging options must be a non-negative number");
+            }
         }
+
+        // One option on one date, as the hedger sees it.
+        struct OptionView
+        {
+            Real price = kNaN;        // the price it is marked at, and trades at
+            Real volatility = kNaN;   // the volatility of that price
+            BlackScholesValue greeks; // at that volatility, for the P&L explanation
+            // The Greeks of the hedger's model, which set the hedge.
+            Real delta = 0.0;
+            Real gamma = 0.0;
+            Real vega = 0.0;
+            bool calibrated = false;
+        };
+
+        // Reads one option on the market. `atHedgeVolatility`: the hedged option
+        // of the fixed-volatility experiment is marked at the hedger's own
+        // volatility (section 11.1). Every other option is marked, and trades,
+        // at the price of the world. `lastVolatility` marks an option from whose
+        // price no volatility can be read; it is NaN at inception.
+        OptionView readOption(const HedgingConfig &config, const Market &market, const HedgedOption &option, bool atHedgeVolatility,
+                              Real spot, Real variance, Real ttm, Real lastVolatility, const char *name = "a hedging option")
+        {
+            const SimulatedWorld &world = config.world;
+            MarketState state;
+            Real volatility = config.hedge_volatility;
+            if (!atHedgeVolatility)
+            {
+                state = market.observe(spot, variance, ttm);
+                if (!std::isfinite(state.price))
+                {
+                    throw Error("the pricing library returned no price for the option");
+                }
+                volatility = state.implied;
+            }
+            OptionView view;
+            view.calibrated = volatility > 0.0;
+            if (!view.calibrated)
+            {
+                if (!(lastVolatility > 0.0))
+                {
+                    throw Error(std::string(name) + " has no implied volatility at inception: its price is its intrinsic value");
+                }
+                // Marked at the last volatility that could be read.
+                volatility = lastVolatility;
+            }
+            const BlackScholesValue value = blackScholes(world, option, spot, ttm, volatility);
+            view.delta = view.calibrated ? value.delta : market.intrinsicDelta(spot, ttm);
+            // An option worth its intrinsic value has neither gamma nor vega left.
+            view.gamma = view.calibrated ? value.gamma : 0.0;
+            view.vega = view.calibrated ? value.vega : 0.0;
+            if (view.calibrated)
+            {
+                switch (config.hedge)
+                {
+                    case HedgeKind::SkewAdjusted:
+                        view.delta += std::isfinite(state.smileSlope) ? value.vega * state.smileSlope : 0.0;
+                        break;
+                    case HedgeKind::MinimumVariance:
+                        // One set of coefficients for every option: Hull and
+                        // White (2017) estimate them over all strikes and
+                        // maturities (table 2).
+                        view.delta += value.vega / (spot * std::sqrt(ttm)) *
+                                      (config.coefficients.a + config.coefficients.b * value.delta + config.coefficients.c * value.delta * value.delta);
+                        break;
+                    case HedgeKind::TrueModel:
+                        view.gamma = state.trueGamma;
+                        view.vega = state.trueVega;
+                        break;
+                    default:
+                        break;
+                }
+            }
+            // The model's own delta needs no implied volatility.
+            if (config.hedge == HedgeKind::TrueModel && std::isfinite(state.trueDelta))
+            {
+                view.delta = state.trueDelta;
+            }
+            // A hedging option trades at the world's price, but the hedger
+            // computes its Greeks at the hedging volatility.
+            if (config.hedge == HedgeKind::BlackScholesFixed && !atHedgeVolatility)
+            {
+                const BlackScholesValue model = blackScholes(world, option, spot, ttm, config.hedge_volatility);
+                view.delta = model.delta;
+                view.gamma = model.gamma;
+                view.vega = model.vega;
+            }
+            view.volatility = volatility;
+            view.greeks = value;
+            view.price = atHedgeVolatility ? value.price : state.price;
+            return view;
+        }
+
+        enum class Ratios
+        {
+            Solved,
+            Singular,
+            TooLarge,
+        };
+
+        // Quantities of the hedging options to sell against one option held, so
+        // that the Greeks to neutralise add up to zero: Hull, 11th edition,
+        // section 19.6 (gamma, one option: minus the ratio of the gammas),
+        // section 19.8 and example 19.5 (gamma and vega, two options: a system
+        // of two equations). For the vega and the true model, it is equation
+        // (24) of Bakshi, Cao and Chen, "Empirical Performance of Alternative
+        // Option Pricing Models", Journal of Finance 52(5), 1997, and the shares
+        // that go with it are equation (25).
+        Ratios hedgeRatios(NeutralGreeks neutralize, const OptionView &option, const std::vector<OptionView> &hedging, Real limit, std::vector<Real> &sold)
+        {
+            std::vector<Real> out(hedging.size(), 0.0);
+            if (neutralize == NeutralGreeks::GammaVega)
+            {
+                const Real first = hedging[0].gamma * hedging[1].vega;
+                const Real second = hedging[1].gamma * hedging[0].vega;
+                const Real determinant = first - second;
+                // Relative to its terms, it depends neither on the units of the
+                // Greeks nor on the size of either option's.
+                if (!(std::abs(determinant) > kCollinear * (std::abs(first) + std::abs(second))))
+                {
+                    return Ratios::Singular;
+                }
+                out[0] = (option.gamma * hedging[1].vega - hedging[1].gamma * option.vega) / determinant;
+                out[1] = (hedging[0].gamma * option.vega - option.gamma * hedging[0].vega) / determinant;
+            }
+            else
+            {
+                const bool gamma = neutralize == NeutralGreeks::Gamma;
+                const Real greek = gamma ? hedging[0].gamma : hedging[0].vega;
+                if (!(std::abs(greek) > 0.0))
+                {
+                    return Ratios::Singular;
+                }
+                out[0] = (gamma ? option.gamma : option.vega) / greek;
+            }
+            for (const Real quantity : out)
+            {
+                if (!(std::abs(quantity) <= limit))
+                {
+                    return Ratios::TooLarge;
+                }
+            }
+            sold = std::move(out);
+            return Ratios::Solved;
+        }
+
+        // The five terms of section 11.7, summed over the intervals of a path,
+        // for one option or for several positions.
+        struct Explained
+        {
+            Real delta = 0.0;
+            Real gamma = 0.0;
+            Real theta = 0.0;
+            Real vega = 0.0;
+            Real unexplained = 0.0;
+            Real unexplainedSquares = 0.0;
+            Real changeSquares = 0.0;
+
+            // One interval: the change of value, and what the Greeks of the
+            // previous date say of it.
+            void add(Real change, Real deltaTerm, Real gammaTerm, Real thetaTerm, Real vegaTerm)
+            {
+                const Real rest = change - deltaTerm - gammaTerm - thetaTerm - vegaTerm;
+                delta += deltaTerm;
+                gamma += gammaTerm;
+                theta += thetaTerm;
+                vega += vegaTerm;
+                unexplained += rest;
+                unexplainedSquares += rest * rest;
+                changeSquares += change * change;
+            }
+        };
 
         // What one path leaves.
         struct PathResult
         {
             Real pnl = 0.0;
             Real gammaIntegral = 0.0;
-            Real delta = 0.0;
-            Real gamma = 0.0;
-            Real theta = 0.0;
-            Real vega = 0.0;
-            Real unexplained = 0.0;
+            Explained option;
+            Explained hedging;
             // Sums over the rebalancing intervals, for the pooled statistics.
             Real errorProducts = 0.0;
             Real errorSquares = 0.0;
-            Real unexplainedSquares = 0.0;
-            Real optionSquares = 0.0;
             Index uncalibrated = 0;
+            Real shareCosts = 0.0;
+            Real optionCosts = 0.0;
+            Real largestQuantity = 0.0;
+            Real largestNetGamma = 0.0;
+            Real largestNetVega = 0.0;
+            Index singular = 0;
+            Index limited = 0;
+            // The hedging options at inception.
+            std::vector<Real> initialQuantities;
+            std::vector<Real> initialPrices;
         };
 
         PathResult simulatePath(const HedgingConfig &config, Index path)
@@ -276,133 +536,196 @@ namespace quantBacktest
             Real spot = world.spot;
             Real variance = world.kind == WorldKind::Heston ? world.heston.v0 : world.volatility * world.volatility;
 
-            // The value the option is marked at, its Black-Scholes greeks at
-            // the marking volatility, and the delta sold against it.
-            Real markVolatility = kNaN;
-            BlackScholesValue greeks;
-            Real mark = kNaN;
+            // The option, the hedging options and the quantities of them sold
+            // against it, and the shares sold.
+            const Index hedges = config.hedging_options.size();
+            std::vector<Market> hedgeMarkets;
+            hedgeMarkets.reserve(hedges);
+            for (const HedgedOption &hedging : config.hedging_options)
+            {
+                hedgeMarkets.emplace_back(world, hedging, config.hedge);
+            }
+            OptionView view;
+            std::vector<OptionView> hedging(hedges);
+            std::vector<Real> sold(hedges, 0.0);
             Real hedge = 0.0;
 
             PathResult out;
-            // Reads the market on one date: marks the option, and sets the
-            // delta to hold until the next date.
-            const auto calibrate = [&](Real ttm, bool first)
+            const auto timeToMaturity = [dt](const HedgedOption &o, Index k)
+            { return o.maturity - static_cast<Real>(k) * dt; };
+            // A hedging option that expires with the hedged one is worth its
+            // payoff at the last date.
+            const auto settles = [&](Index i, Index k)
+            { return k == steps && config.hedging_options[i].maturity <= option.maturity * (1.0 + kSameExpiry); };
+            const auto readHedging = [&](Index k)
             {
-                MarketState state;
-                Real volatility = config.hedge_volatility;
-                if (!fixed)
+                for (Index i = 0; i < hedges; ++i)
                 {
-                    state = market.observe(spot, variance, ttm);
-                    if (!std::isfinite(state.price))
+                    const HedgedOption &o = config.hedging_options[i];
+                    if (settles(i, k))
                     {
-                        throw Error("the pricing library returned no price for the option");
+                        hedging[i].price = std::max(o.is_call ? spot - o.strike : o.strike - spot, 0.0);
+                        continue;
                     }
-                    volatility = state.implied;
+                    hedging[i] = readOption(config, hedgeMarkets[i], o, false, spot, variance, timeToMaturity(o, k), hedging[i].volatility);
                 }
-                const bool calibrated = volatility > 0.0;
-                if (!calibrated)
+            };
+            // Reads the market on date k: marks the option, and sets the
+            // quantities to hold until the next date.
+            const auto calibrate = [&](Index k)
+            {
+                view = readOption(config, market, option, fixed, spot, variance, timeToMaturity(option, k), view.volatility, "the option");
+                out.uncalibrated += view.calibrated ? 0 : 1;
+                hedge = view.delta;
+                if (hedges == 0)
                 {
-                    if (first)
-                    {
-                        throw Error("the option has no implied volatility at inception: its price is its intrinsic value");
-                    }
-                    // Marked at the last volatility that could be read.
-                    ++out.uncalibrated;
-                    volatility = markVolatility;
+                    return;
                 }
-                const BlackScholesValue value = blackScholes(world, option, spot, ttm, volatility);
-                Real delta = calibrated ? value.delta : market.intrinsicDelta(spot, ttm);
-                if (calibrated)
+                readHedging(k);
+                const Ratios ratios = hedgeRatios(config.neutralize, view, hedging, config.max_option_position, sold);
+                if (k == 0 && ratios == Ratios::Singular)
                 {
-                    switch (config.hedge)
-                    {
-                        case HedgeKind::SkewAdjusted:
-                            delta += std::isfinite(state.smileSlope) ? value.vega * state.smileSlope : 0.0;
-                            break;
-                        case HedgeKind::MinimumVariance:
-                            delta += value.vega / (spot * std::sqrt(ttm)) *
-                                     (config.coefficients.a + config.coefficients.b * value.delta + config.coefficients.c * value.delta * value.delta);
-                            break;
-                        default:
-                            break;
-                    }
+                    throw Error(std::string("the hedging options cannot neutralise ") + neutralName(config.neutralize) +
+                                " at inception: " + (hedges == 2 ? "their gammas and vegas are collinear (two options of one maturity are, at one volatility)" : "the hedging option has none"));
                 }
-                // The model's own delta needs no implied volatility.
-                if (config.hedge == HedgeKind::TrueModel && std::isfinite(state.trueDelta))
+                if (k == 0 && ratios == Ratios::TooLarge)
                 {
-                    delta = state.trueDelta;
+                    throw Error(std::string("neutralising ") + neutralName(config.neutralize) + " at inception needs more than 'max_option_position' = " +
+                                std::to_string(config.max_option_position) + " of a hedging option per option hedged");
                 }
-                markVolatility = volatility;
-                greeks = value;
-                mark = fixed ? value.price : state.price;
-                hedge = delta;
+                Real netGamma = view.gamma;
+                Real netVega = view.vega;
+                for (Index i = 0; i < hedges; ++i)
+                {
+                    // The delta of the whole book, whether the quantities are
+                    // new or kept.
+                    hedge -= sold[i] * hedging[i].delta;
+                    netGamma -= sold[i] * hedging[i].gamma;
+                    netVega -= sold[i] * hedging[i].vega;
+                    out.largestQuantity = std::max(out.largestQuantity, std::abs(sold[i]));
+                }
+                if (ratios == Ratios::Solved)
+                {
+                    out.largestNetGamma = std::max(out.largestNetGamma, std::abs(netGamma));
+                    out.largestNetVega = std::max(out.largestNetVega, std::abs(netVega));
+                }
+                out.singular += ratios == Ratios::Singular ? 1 : 0;
+                out.limited += ratios == Ratios::TooLarge ? 1 : 0;
             };
 
-            calibrate(option.maturity, true);
-            const Real premium = mark;
-            Real cash = -premium + hedge * spot - config.cost_rate * std::abs(hedge) * spot;
-            // Option - hedge + cash: zero at inception, but for the cost of the first trade.
-            Real value = mark - hedge * spot + cash;
+            calibrate(0);
+            const Real premium = view.price;
+            const Real firstCost = config.cost_rate * std::abs(hedge) * spot;
+            Real cash = -premium + hedge * spot - firstCost;
+            out.shareCosts += firstCost;
+            // Sells `quantity` of hedging option i at the world's price, or buys
+            // if it is negative.
+            const auto sell = [&](Index i, Real quantity, bool costs)
+            {
+                const Real cost = costs ? config.option_cost_rate * std::abs(quantity) * hedging[i].price : 0.0;
+                cash += quantity * hedging[i].price - cost;
+                out.optionCosts += cost;
+            };
+            for (Index i = 0; i < hedges; ++i)
+            {
+                sell(i, sold[i], true);
+                out.initialQuantities.push_back(-sold[i]);
+                out.initialPrices.push_back(hedging[i].price);
+            }
+            // Option - hedge + cash: zero at inception, but for the cost of the first trades.
+            Real value = view.price - hedge * spot + cash;
+            for (Index i = 0; i < hedges; ++i)
+            {
+                value -= sold[i] * hedging[i].price;
+            }
             Real previousError = 0.0;
 
+            std::vector<OptionView> hedgingBefore;
+            std::vector<Real> soldBefore;
             for (Index k = 1; k <= steps; ++k)
             {
-                const Real ttmBefore = option.maturity - static_cast<Real>(k - 1) * dt;
+                const Real ttmBefore = timeToMaturity(option, k - 1);
                 const Real spotBefore = spot;
                 const Real varianceBefore = variance;
-                const Real markBefore = mark;
-                const Real volatilityBefore = markVolatility;
-                const BlackScholesValue greeksBefore = greeks;
+                const OptionView before = view;
                 const Real hedgeBefore = hedge;
+                hedgingBefore = hedging;
+                soldBefore = sold;
 
                 // Section 11.1, for a hedge at a fixed volatility: realised
                 // variance against the hedging one, weighted by dollar gamma.
                 if (fixed)
                 {
                     const Real realised = world.kind == WorldKind::Heston ? std::max(varianceBefore, 0.0) : world.volatility * world.volatility;
-                    out.gammaIntegral += std::exp(world.rate * (ttmBefore - dt)) * 0.5 * greeksBefore.gamma * spotBefore * spotBefore *
+                    out.gammaIntegral += std::exp(world.rate * (ttmBefore - dt)) * 0.5 * before.greeks.gamma * spotBefore * spotBefore *
                                          (realised - config.hedge_volatility * config.hedge_volatility) * dt;
                 }
 
                 advance(world, random, dt, spot, variance);
                 // Financing of the cash, and the dividends owed on the shares sold.
                 cash = cash * growth - hedgeBefore * spot * carry;
-
-                const Real ttm = option.maturity - static_cast<Real>(k) * dt;
                 if (k < steps)
                 {
-                    calibrate(ttm, false);
+                    calibrate(k);
                     const Real traded = hedge - hedgeBefore;
-                    cash += traded * spot - config.cost_rate * std::abs(traded) * spot;
+                    const Real cost = config.cost_rate * std::abs(traded) * spot;
+                    cash += traded * spot - cost;
+                    out.shareCosts += cost;
+                    for (Index i = 0; i < hedges; ++i)
+                    {
+                        sell(i, sold[i] - soldBefore[i], true);
+                    }
                 }
                 else
                 {
-                    mark = std::max(option.is_call ? spot - option.strike : option.strike - spot, 0.0);
-                    cash -= config.cost_rate * std::abs(hedgeBefore) * spot;
+                    view.price = std::max(option.is_call ? spot - option.strike : option.strike - spot, 0.0);
+                    const Real cost = config.cost_rate * std::abs(hedgeBefore) * spot;
+                    cash -= cost;
+                    out.shareCosts += cost;
                     hedge = 0.0;
                     cash -= hedgeBefore * spot; // the shares sold are bought back
+                    readHedging(k);
+                    for (Index i = 0; i < hedges; ++i)
+                    {
+                        // Closed at the world's price, or settled in cash at no cost.
+                        sell(i, -soldBefore[i], !settles(i, k));
+                        sold[i] = 0.0;
+                    }
                 }
 
                 // Section 11.7: the change of the option's value, explained by
                 // the greeks of the previous date.
-                const Real change = mark - markBefore;
                 const Real move = spot - spotBefore;
-                const Real deltaTerm = greeksBefore.delta * move;
-                const Real gammaTerm = 0.5 * greeksBefore.gamma * move * move;
-                const Real thetaTerm = greeksBefore.theta * dt;
-                const Real vegaTerm = k < steps ? greeksBefore.vega * (markVolatility - volatilityBefore) : 0.0;
-                const Real unexplained = change - deltaTerm - gammaTerm - thetaTerm - vegaTerm;
-                out.delta += deltaTerm;
-                out.gamma += gammaTerm;
-                out.theta += thetaTerm;
-                out.vega += vegaTerm;
-                out.unexplained += unexplained;
-                out.unexplainedSquares += unexplained * unexplained;
-                out.optionSquares += change * change;
+                out.option.add(view.price - before.price, before.greeks.delta * move, 0.5 * before.greeks.gamma * move * move, before.greeks.theta * dt,
+                               k < steps ? before.greeks.vega * (view.volatility - before.volatility) : 0.0);
+                // The same for the hedging options held, all positions together.
+                if (hedges > 0)
+                {
+                    Real change = 0.0;
+                    Real deltaTerm = 0.0;
+                    Real gammaTerm = 0.0;
+                    Real thetaTerm = 0.0;
+                    Real vegaTerm = 0.0;
+                    for (Index i = 0; i < hedges; ++i)
+                    {
+                        const Real held = -soldBefore[i];
+                        const OptionView &previous = hedgingBefore[i];
+                        change += held * (hedging[i].price - previous.price);
+                        deltaTerm += held * previous.greeks.delta * move;
+                        gammaTerm += held * 0.5 * previous.greeks.gamma * move * move;
+                        thetaTerm += held * previous.greeks.theta * dt;
+                        vegaTerm += held * previous.greeks.vega * (hedging[i].volatility - previous.volatility);
+                    }
+                    out.hedging.add(change, deltaTerm, gammaTerm, thetaTerm, vegaTerm);
+                }
 
                 // Hedging error of the interval: growth of the hedged position
                 // beyond the risk-free rate.
-                const Real newValue = mark - hedge * spot + cash;
+                Real newValue = view.price - hedge * spot + cash;
+                for (Index i = 0; i < hedges; ++i)
+                {
+                    newValue -= sold[i] * hedging[i].price;
+                }
                 const Real error = newValue - value * growth;
                 out.errorSquares += error * error;
                 out.errorProducts += k > 1 ? error * previousError : 0.0;
@@ -425,6 +748,41 @@ namespace quantBacktest
             out.confidence = confidence;
             out.method = "mean over the simulated paths, Monte-Carlo standard error, normal interval";
             out.convention = convention;
+            return out;
+        }
+
+        // The means over the paths of the five terms of section 11.7.
+        PnlExplanation explain(const std::vector<PathResult> &paths, Explained PathResult::*part, const HedgingConfig &config, const std::string &change)
+        {
+            const Index count = paths.size();
+            std::vector<Real> delta(count);
+            std::vector<Real> gamma(count);
+            std::vector<Real> theta(count);
+            std::vector<Real> vega(count);
+            std::vector<Real> unexplained(count);
+            Real unexplainedSquares = 0.0;
+            Real changeSquares = 0.0;
+            for (Index p = 0; p < count; ++p)
+            {
+                const Explained &terms = paths[p].*part;
+                delta[p] = terms.delta;
+                gamma[p] = terms.gamma;
+                theta[p] = terms.theta;
+                vega[p] = terms.vega;
+                unexplained[p] = terms.unexplained;
+                unexplainedSquares += terms.unexplainedSquares;
+                changeSquares += terms.changeSquares;
+            }
+            const std::string explained = ", summed over the life of the option, in currency";
+            PnlExplanation out;
+            out.delta = meanEstimate(delta, config.confidence, "delta x change of the spot" + explained);
+            out.gamma = meanEstimate(gamma, config.confidence, "(1/2) gamma x squared change of the spot" + explained);
+            out.theta = meanEstimate(theta, config.confidence, "theta x time elapsed" + explained);
+            out.vega = meanEstimate(vega, config.confidence, "vega x change of the marking volatility" + explained);
+            out.unexplained = meanEstimate(unexplained, config.confidence, change + " not explained by the four terms" + explained);
+            const Real intervals = static_cast<Real>(count) * static_cast<Real>(config.rebalances);
+            out.unexplained_step_deviation = std::sqrt(unexplainedSquares / intervals);
+            out.option_step_deviation = std::sqrt(changeSquares / intervals);
             return out;
         }
 
@@ -487,29 +845,15 @@ namespace quantBacktest
         HedgingResult out;
         out.pnl.resize(config.paths);
         std::vector<Real> integral(config.paths);
-        std::vector<Real> delta(config.paths);
-        std::vector<Real> gamma(config.paths);
-        std::vector<Real> theta(config.paths);
-        std::vector<Real> vega(config.paths);
-        std::vector<Real> unexplained(config.paths);
         Real errorProducts = 0.0;
         Real errorSquares = 0.0;
-        Real unexplainedSquares = 0.0;
-        Real optionSquares = 0.0;
         for (Index p = 0; p < config.paths; ++p)
         {
             const PathResult &path = paths[p];
             out.pnl[p] = path.pnl;
             integral[p] = path.gammaIntegral;
-            delta[p] = path.delta;
-            gamma[p] = path.gamma;
-            theta[p] = path.theta;
-            vega[p] = path.vega;
-            unexplained[p] = path.unexplained;
             errorProducts += path.errorProducts;
             errorSquares += path.errorSquares;
-            unexplainedSquares += path.unexplainedSquares;
-            optionSquares += path.optionSquares;
             out.uncalibrated_steps += path.uncalibrated;
         }
 
@@ -529,7 +873,9 @@ namespace quantBacktest
                                     { return market.observe(world.spot, variance0, config.option.maturity).price; });
         out.discretisation_noise = std::sqrt(std::numbers::pi / 4.0) * inception.vega * volatility0 / std::sqrt(static_cast<Real>(config.rebalances));
 
-        const std::string unit = "in currency, at maturity, for one option bought and delta-hedged";
+        const bool withOptions = !config.hedging_options.empty();
+        const std::string unit = std::string("in currency, at maturity, for one option bought and delta-hedged") +
+                                 (withOptions ? std::string(", ") + neutralName(config.neutralize) + " neutralised with options" : "");
         out.mean = meanEstimate(out.pnl, config.confidence, "mean of the P&L " + unit);
 
         const Real n = static_cast<Real>(config.paths);
@@ -560,18 +906,52 @@ namespace quantBacktest
                                               "mean of the sum of e^{r(T-t)} (1/2) gamma S^2 (realised variance - hedging variance) dt " + unit);
         }
 
-        const std::string explained = ", summed over the life of the option, in currency";
-        out.explanation.delta = meanEstimate(delta, config.confidence, "delta x change of the spot" + explained);
-        out.explanation.gamma = meanEstimate(gamma, config.confidence, "(1/2) gamma x squared change of the spot" + explained);
-        out.explanation.theta = meanEstimate(theta, config.confidence, "theta x time elapsed" + explained);
-        out.explanation.vega = meanEstimate(vega, config.confidence, "vega x change of the marking volatility" + explained);
-        out.explanation.unexplained = meanEstimate(unexplained, config.confidence, "change of the option's value not explained by the four terms" + explained);
-        const Real intervals = n * static_cast<Real>(config.rebalances);
-        out.explanation.unexplained_step_deviation = std::sqrt(unexplainedSquares / intervals);
-        out.explanation.option_step_deviation = std::sqrt(optionSquares / intervals);
+        out.explanation = explain(paths, &PathResult::option, config, "change of the option's value");
+        if (withOptions)
+        {
+            OptionHedge hedge;
+            // The state at inception is the same on every path.
+            hedge.initial_quantities = paths.front().initialQuantities;
+            hedge.initial_prices = paths.front().initialPrices;
+            std::vector<Real> shareCosts(config.paths);
+            std::vector<Real> optionCosts(config.paths);
+            for (Index p = 0; p < config.paths; ++p)
+            {
+                const PathResult &path = paths[p];
+                hedge.largest_quantity = std::max(hedge.largest_quantity, path.largestQuantity);
+                hedge.largest_net_gamma = std::max(hedge.largest_net_gamma, path.largestNetGamma);
+                hedge.largest_net_vega = std::max(hedge.largest_net_vega, path.largestNetVega);
+                hedge.singular_steps += path.singular;
+                hedge.limited_steps += path.limited;
+                shareCosts[p] = path.shareCosts;
+                optionCosts[p] = path.optionCosts;
+            }
+            hedge.largest_net_gamma = config.neutralize == NeutralGreeks::Vega ? kNaN : hedge.largest_net_gamma;
+            hedge.largest_net_vega = config.neutralize == NeutralGreeks::Gamma ? kNaN : hedge.largest_net_vega;
+            const std::string paid = ", summed over the life of the option at the dates they are paid, in currency";
+            hedge.share_costs = meanEstimate(shareCosts, config.confidence, "costs of the trades in the underlying" + paid);
+            hedge.option_costs = meanEstimate(optionCosts, config.confidence, "costs of the trades in the hedging options" + paid);
+            hedge.explanation = explain(paths, &PathResult::hedging, config, "change of value of the hedging options held");
+            hedge.step_error_deviation = std::sqrt(errorSquares / (n * static_cast<Real>(config.rebalances)));
+            out.option_hedge = std::move(hedge);
+        }
 
         out.convention = std::string("simulated ") + (world.kind == WorldKind::Heston ? "Heston" : "Black-Scholes") + " world; hedge: " + hedgeName(config.hedge) +
                          "; " + std::to_string(config.rebalances) + " equally spaced rebalancings; the option is priced by the quantModeling library";
+        if (withOptions)
+        {
+            std::ostringstream text;
+            text << "; at each rebalancing " << neutralName(config.neutralize) << " of the book is brought to zero with";
+            for (const HedgedOption &hedging : config.hedging_options)
+            {
+                text << (&hedging == &config.hedging_options.front() ? " the " : " and the ") << (hedging.is_call ? "call" : "put") << " of strike " << hedging.strike
+                     << " and maturity " << hedging.maturity << " years";
+            }
+            text << ", at the Greeks of the hedge above, then the delta with the underlying; the hedging options trade at the price of the simulated world, at a cost of "
+                 << config.option_cost_rate << " of that price, and are held to the maturity of the hedged option; at most " << config.max_option_position
+                 << " of each per option hedged, beyond which the quantities are kept";
+            out.convention += text.str();
+        }
         return out;
     }
 
@@ -581,6 +961,10 @@ namespace quantBacktest
         observed.hedge = HedgeKind::BlackScholesImplied;
         observed.cost_rate = 0.0;
         observed.confidence = 0.95;
+        observed.hedging_options.clear();
+        observed.neutralize = NeutralGreeks::None;
+        observed.max_option_position = 0.0;
+        observed.option_cost_rate = 0.0;
         validate(observed);
 
         // Normal equations of the regression, one accumulator per path.

@@ -2058,9 +2058,90 @@ namespace
         return out;
     }
 
+    // The hedging options of hedging_backtest(): None, or a list of dicts
+    // {"strike", "maturity", "is_call"}, all three given.
+    void setHedgingOptions(qb::HedgingConfig &config, const py::object &hedgingOptions, const py::object &neutralize,
+                           const py::object &maxOptionPosition, const py::object &optionCostRate)
+    {
+        const bool given = !hedgingOptions.is_none() && py::len(hedgingOptions) > 0;
+        if (!given)
+        {
+            if (!neutralize.is_none() || !maxOptionPosition.is_none() || !optionCostRate.is_none())
+            {
+                throw qb::Error("'neutralize', 'max_option_position' and 'option_cost_rate' are for 'hedging_options', which are not given");
+            }
+            return;
+        }
+        if (neutralize.is_none() || maxOptionPosition.is_none() || optionCostRate.is_none())
+        {
+            throw qb::Error("'hedging_options' need 'neutralize', 'max_option_position' and 'option_cost_rate'");
+        }
+        for (const py::handle &entry : hedgingOptions)
+        {
+            const py::dict option = py::cast<py::dict>(entry);
+            for (const auto &[key, unused] : option)
+            {
+                const std::string name = py::cast<std::string>(key);
+                if (name != "strike" && name != "maturity" && name != "is_call")
+                {
+                    throw qb::Error("unknown key '" + name + "' in 'hedging_options': strike, maturity, is_call");
+                }
+            }
+            if (!option.contains("is_call"))
+            {
+                throw qb::Error("'hedging_options' needs the key 'is_call'");
+            }
+            config.hedging_options.push_back({number(option, "strike", "hedging_options"), number(option, "maturity", "hedging_options"),
+                                              py::cast<bool>(option["is_call"])});
+        }
+        bool gamma = false;
+        bool vega = false;
+        if (py::isinstance<py::str>(neutralize))
+        {
+            throw qb::Error("'neutralize' is a list among 'gamma' and 'vega'");
+        }
+        for (const py::handle &entry : neutralize)
+        {
+            const std::string greek = py::cast<std::string>(entry);
+            bool &flag = *choose<bool *>(greek, "greek to neutralise", {{"gamma", &gamma}, {"vega", &vega}});
+            if (flag)
+            {
+                throw qb::Error("'" + greek + "' is given twice in 'neutralize'");
+            }
+            flag = true;
+        }
+        config.neutralize = gamma && vega ? qb::NeutralGreeks::GammaVega
+                            : gamma       ? qb::NeutralGreeks::Gamma
+                            : vega        ? qb::NeutralGreeks::Vega
+                                          : qb::NeutralGreeks::None;
+        config.max_option_position = py::cast<double>(maxOptionPosition);
+        config.option_cost_rate = py::cast<double>(optionCostRate);
+    }
+
+    py::dict toDict(const qb::PnlExplanation &e)
+    {
+        py::dict out;
+        out["delta"] = toDict(e.delta);
+        out["gamma"] = toDict(e.gamma);
+        out["theta"] = toDict(e.theta);
+        out["vega"] = toDict(e.vega);
+        out["unexplained"] = toDict(e.unexplained);
+        out["unexplained_step_deviation"] = e.unexplained_step_deviation;
+        out["option_step_deviation"] = e.option_step_deviation;
+        return out;
+    }
+
+    // None instead of NaN: the figure does not apply.
+    py::object orNone(double value)
+    {
+        return std::isnan(value) ? py::object(py::none()) : py::object(py::float_(value));
+    }
+
     py::dict hedgingBacktest(const py::dict &world, double strike, double maturity, const std::string &hedge, std::size_t rebalances,
                              std::size_t paths, std::uint64_t seed, bool isCall, const py::object &hedgeVolatility, const py::object &coefficients,
-                             double costRate, double confidence, std::size_t threads, const Callback &progress, const Callback &cancel)
+                             double costRate, double confidence, const py::object &hedgingOptions, const py::object &neutralize,
+                             const py::object &maxOptionPosition, const py::object &optionCostRate, std::size_t threads, const Callback &progress,
+                             const Callback &cancel)
     {
         qb::HedgingConfig config = hedgingConfig(world, strike, maturity, isCall, rebalances, paths, seed, threads);
         config.hedge = choose<qb::HedgeKind>(hedge, "hedge",
@@ -2088,6 +2169,7 @@ namespace
         }
         config.cost_rate = costRate;
         config.confidence = confidence;
+        setHedgingOptions(config, hedgingOptions, neutralize, maxOptionPosition, optionCostRate);
 
         const Control control(progress, cancel);
         qb::HedgingResult r;
@@ -2095,14 +2177,24 @@ namespace
             const py::gil_scoped_release release;
             r = qb::run_hedging_backtest(config, control.get());
         }
-        py::dict explanation;
-        explanation["delta"] = toDict(r.explanation.delta);
-        explanation["gamma"] = toDict(r.explanation.gamma);
-        explanation["theta"] = toDict(r.explanation.theta);
-        explanation["vega"] = toDict(r.explanation.vega);
-        explanation["unexplained"] = toDict(r.explanation.unexplained);
-        explanation["unexplained_step_deviation"] = r.explanation.unexplained_step_deviation;
-        explanation["option_step_deviation"] = r.explanation.option_step_deviation;
+        py::object optionHedge = py::none();
+        if (r.option_hedge)
+        {
+            const qb::OptionHedge &h = *r.option_hedge;
+            py::dict d;
+            d["initial_quantities"] = toArray(h.initial_quantities);
+            d["initial_prices"] = toArray(h.initial_prices);
+            d["largest_quantity"] = h.largest_quantity;
+            d["largest_net_gamma"] = orNone(h.largest_net_gamma);
+            d["largest_net_vega"] = orNone(h.largest_net_vega);
+            d["singular_steps"] = h.singular_steps;
+            d["limited_steps"] = h.limited_steps;
+            d["share_costs"] = toDict(h.share_costs);
+            d["option_costs"] = toDict(h.option_costs);
+            d["explanation"] = toDict(h.explanation);
+            d["step_error_deviation"] = h.step_error_deviation;
+            optionHedge = d;
+        }
 
         py::dict out;
         out["premium"] = r.premium;
@@ -2119,7 +2211,8 @@ namespace
         out["step_error_autocorrelation"] = r.step_error_autocorrelation;
         out["discretisation_noise"] = r.discretisation_noise;
         out["gamma_integral"] = r.gamma_integral ? py::object(toDict(*r.gamma_integral)) : py::object(py::none());
-        out["explanation"] = explanation;
+        out["explanation"] = toDict(r.explanation);
+        out["option_hedge"] = optionHedge;
         out["pnl"] = toArray(r.pnl);
         out["uncalibrated_steps"] = r.uncalibrated_steps;
         out["convention"] = r.convention;
@@ -3767,20 +3860,32 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("strike"), py::arg("maturity"), py::arg("hedge"), py::arg("rebalances"), py::arg("paths"), py::arg("seed"),
           py::arg("is_call") = true, py::arg("hedge_volatility") = py::none(), py::arg("coefficients") = py::none(),
           py::arg("cost_rate") = 0.0, py::arg("confidence") = 0.95,
+          py::arg("hedging_options") = py::none(), py::arg("neutralize") = py::none(),
+          py::arg("max_option_position") = py::none(), py::arg("option_cost_rate") = py::none(),
           py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
-          "Hedging backtest in a simulated world: one option bought and delta-hedged.\n\n"
+          "Hedging backtest in a simulated world: one option bought and delta-hedged,\n"
+          "with options too if hedging_options are given.\n\n"
           "world: dict naming the model the market follows and its parameters:\n"
           "    {'model': 'black_scholes', 'spot', 'rate', 'dividend_yield', 'volatility'} or\n"
           "    {'model': 'heston', 'spot', 'rate', 'dividend_yield', 'v0', 'kappa', 'theta',\n"
           "     'xi', 'rho'}. Rates are continuous, per year; maturity is in years.\n"
           "hedge: black_scholes_fixed (needs hedge_volatility), black_scholes_implied,\n"
           "    skew_adjusted, minimum_variance (needs coefficients) or true_model.\n"
-          "rebalances: number of equally spaced rebalancings over the option's life.\n\n"
+          "rebalances: number of equally spaced rebalancings over the option's life.\n"
+          "hedging_options: one or two dicts {'strike', 'maturity', 'is_call'}, none expiring\n"
+          "    before the hedged option; they trade at the world's price. With them, all of:\n"
+          "    neutralize, a list among 'gamma' and 'vega', one per hedging option;\n"
+          "    max_option_position, the largest quantity of one held per option hedged;\n"
+          "    option_cost_rate, the cost of a trade as a fraction of the option's price.\n\n"
           "Returns a dict: premium; mean and standard_deviation of the P&L at maturity (each\n"
           "value, standard_error, lower, upper, confidence, method, convention); skewness,\n"
           "kurtosis, quantiles; step_error_autocorrelation; discretisation_noise;\n"
           "gamma_integral (black_scholes_fixed only, else None); explanation (delta, gamma,\n"
-          "theta, vega, unexplained); pnl (one value per path); uncalibrated_steps; convention.");
+          "theta, vega, unexplained); option_hedge (None without hedging options, else\n"
+          "initial_quantities (negative = sold), initial_prices, largest_quantity,\n"
+          "largest_net_gamma, largest_net_vega, singular_steps, limited_steps, share_costs,\n"
+          "option_costs, explanation, step_error_deviation); pnl (one value per path);\n"
+          "uncalibrated_steps; convention.");
 #endif
 
     m.def("walk_forward", &walkForward,
