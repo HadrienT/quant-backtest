@@ -27,7 +27,7 @@ def test_a_valid_script_has_its_canonical_form_fingerprint_and_read_back():
     assert v["warm_up"] == {
         "months": 12,
         "days": 252,
-        "text": "12 months, or 252 trading days, whichever is longer",
+        "text": "12 months and 252 trading days",
     }
     assert "from 12 months ago to 1 month ago" in v["read_back"]
     assert qb.describe_strategy(MOMENTUM) == v["read_back"]

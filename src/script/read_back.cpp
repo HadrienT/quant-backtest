@@ -121,7 +121,7 @@ namespace quantBacktest::script
                                      : rule == "cash" ? "every set ends and the portfolio sells everything that day"
                                                       : "the run stops with an error") +
                                     " (on_undefined " + rule + ")" + (rule == "fail" ? "." : "; the result lists those days."));
-                    lines.push_back("The first decision needs " + describe(program_.warm_up_paths) + " of data before it.");
+                    lines.push_back("The first decision needs " + describe(program_.warm_up) + " of data before it.");
                     return join(lines);
                 }
                 lines.push_back(std::string("If no portfolio can be formed on a rebalancing day (no positive expected excess return for the highest Sharpe "
@@ -130,7 +130,7 @@ namespace quantBacktest::script
                                  : rule == "cash" ? "the portfolio sells everything that day"
                                                   : "the run stops with an error") +
                                 " (on_undefined " + rule + ")" + (rule == "fail" ? "." : "; the result lists those days."));
-                lines.push_back("The first decision needs " + describe(program_.warm_up_paths) + " of data before it.");
+                lines.push_back("The first decision needs " + describe(program_.warm_up) + " of data before it.");
                 return join(lines);
             }
 

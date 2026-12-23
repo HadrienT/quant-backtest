@@ -117,7 +117,8 @@ namespace quantBacktest::script
     };
 
     /// How far back in time an expression reads: months first, then trading
-    /// days.
+    /// days. The warm-up of a script is the largest of each along the paths of
+    /// its tree.
     struct Lookback
     {
         std::int64_t months = 0;
@@ -126,10 +127,6 @@ namespace quantBacktest::script
 
     /// "12 months and 1 trading day".
     std::string describe(const Lookback &lookback);
-
-    /// "12 months, or 252 trading days, whichever is longer": what several
-    /// paths need, each on its own.
-    std::string describe(const std::vector<Lookback> &paths);
 
     struct Declared
     {
@@ -175,14 +172,7 @@ namespace quantBacktest::script
         /// Sorted by operator.
         std::vector<Node> costs;
         std::string on_undefined = "fail";
-        /// The largest number of months and the largest number of days over
-        /// the paths of the tree: a bound, reached by no path when one is the
-        /// longest in months and another in days.
         Lookback warm_up;
-        /// The lookback of each path, without those another one covers. The
-        /// first decision needs every path inside the data, each on its own
-        /// (issue #101).
-        std::vector<Lookback> warm_up_paths;
         /// Present for a script over listed options, which has no universe,
         /// signal, score, portfolio or overlay; `costs` then holds its fill.
         std::optional<OptionLines> options;
