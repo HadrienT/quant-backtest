@@ -41,7 +41,9 @@ namespace quantBacktest
     /// p. 11-12: a position opens "when prices diverge by more than two
     /// historical standard deviations" and is unwound "at the next crossing of
     /// the prices"). Side +1 is long the first asset and short the second; a
-    /// side opens only if the asset it sells short can be borrowed.
+    /// side opens only if the asset it sells short can be borrowed. Prices that
+    /// meet exactly have crossed: a difference under 1e-12, what rounding can
+    /// leave of zero, closes both sides.
     LatchSignal pair_signal(Real d, Real sigma, Real open_at, bool first_borrowable, bool second_borrowable) noexcept;
 
     /// The total return index of an asset, 1 on a base day on which it was
@@ -134,6 +136,10 @@ namespace quantBacktest
         "set ends (the paper does not say)";
     inline constexpr const char *kPairReversalRule =
         "a difference that jumps from beyond one threshold to beyond the other in one day reverses the position that day (the paper does not say)";
+    /// What the strategy does with an order the engine did not fill.
+    inline constexpr const char *kPairResentRule =
+        "an order that is not filled in full is sent again at the next close with a quote, but not one cut because the asset cannot be borrowed (the "
+        "pair closes) nor one rounded to whole shares";
 
     /// Two assets matched on their normalised prices, the first before the
     /// second in the order of the assets.

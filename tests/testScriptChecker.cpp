@@ -259,10 +259,19 @@ namespace quantBacktest::script
             EXPECT_NE(errors.find("Gatev, Goetzmann and Rouwenhorst"), std::string::npos) << errors;
             EXPECT_EQ(std::count(errors.begin(), errors.end(), '\n'), 1) << errors;
         }
-        for (const auto &[name, value] : std::vector<std::pair<std::string, std::string>>{{"trading", "0"}, {"trading", "1.5"}, {"pairs", "0"}, {"pairs", "2.5"}, {"open_at", "0"}, {"open_at", "-2"}, {"formation", "1d"}, {"formation", "0m"}, {"formation", "12"}, {"normalized", "start"}, {"end", "last_day"}, {"first", "average"}, {"outside", "keep"}, {"shared", "keep"}})
+        for (const auto &[name, value] : std::vector<std::pair<std::string, std::string>>{{"trading", "0"}, {"trading", "1.5"}, {"trading", "1e30"}, {"pairs", "0"}, {"pairs", "2.5"}, {"pairs", "1e30"}, {"open_at", "0"}, {"open_at", "-2"}, {"formation", "1d"}, {"formation", "0m"}, {"formation", "12"}, {"normalized", "start"}, {"end", "last_day"}, {"first", "average"}, {"outside", "keep"}, {"shared", "keep"}})
         {
             const std::string errors = errorsOf(kHead + portfolio(name, value), shorts);
             EXPECT_EQ(errors.find("line 4, column "), 0u) << name << "=" << value << ": " << errors;
+        }
+
+        // A count has the range of a duration.
+        for (const std::string name : {"trading", "pairs"})
+        {
+            EXPECT_EQ(errorsOf(kHead + portfolio(name, "1e6"), shorts), "");
+            EXPECT_NE(errorsOf(kHead + portfolio(name, "1000001"), shorts).find("'" + name + "' of pairs_distance must be at least 1 and at most 1e+06"),
+                      std::string::npos)
+                << errorsOf(kHead + portfolio(name, "1000001"), shorts);
         }
 
         // Point 7 of the ADR, each at its own place.

@@ -14,9 +14,14 @@ namespace quantBacktest
     namespace
     {
 
-        // Two series whose difference varies less than that are the same one
-        // twice, up to rounding: the indices are around one.
-        constexpr Real kSameSeries = 1e-12;
+        // What rounding can leave between two indices that are equal (derived
+        // here). An index is around one and is rounded twice a day, a division
+        // and a product, so the difference of two is within
+        // 2 x 2 x 378 x 2^-53 = 1.7e-13 after the 18 months of a pair of the
+        // paper. Two prices in cents that do not meet are further apart: at
+        // least 1e-4 / (P Q) without a dividend, P and Q being the prices the
+        // indices start from.
+        constexpr Real kRounding = 1e-12;
 
         TotalReturnIndex indexSince(const MarketView &market, Index base, Index asset)
         {
@@ -84,8 +89,8 @@ namespace quantBacktest
         {
             signal.opens = -1;
         }
-        signal.closes_long = d >= 0.0;
-        signal.closes_short = d <= 0.0;
+        signal.closes_long = d > -kRounding;
+        signal.closes_short = d < kRounding;
         return signal;
     }
 
@@ -157,17 +162,19 @@ namespace quantBacktest
                            " closest pairs (pairs=" + pairs + "), by the sum of the squared differences of their total return indices over the last " +
                            describe(config.formation) + " (formation), among the assets in the universe that day and quoted on every day of the period";
         text += "; a pair opens when its indices differ by more than " + std::string(threshold) + " standard deviations (open_at=" + threshold +
-                ") of their difference over the formation period, long the lower and short the higher, and closes when they cross";
+                ") of their difference over the formation period, long the lower and short the higher, if the short leg can be borrowed that day, and "
+                "closes when they cross";
+        text += "; the sides are read after every close, whatever orders wait, and a day when one of the two has no quote changes nothing";
         text += config.normalized == PairNormalization::Formation
                     ? "; the indices compared while trading start at the start of the formation period (normalized=formation)"
                     : "; the indices compared while trading start on the formation day (normalized=trading)";
         text += "; a set of pairs ends on rebalancing number " + trading + " after its formation (trading=" + trading +
                 "), a pair still open being closed that day, not on the last day of the period as in the paper (end=next_rebalancing)";
-        text += "; a leg opens at 1/(" + pairs + " x " + trading + ") of the value, from the first set on (first=fixed_share)";
+        text += "; a leg opens at 1/(" + pairs + " x " + trading + ") of the value of the portfolio that day, from the first set on (first=fixed_share)";
         text += "; a pair whose leg leaves the universe is closed (outside=close)";
         text += "; when a pair changes side, all the open legs of its two assets go back to that size (shared=reset)";
         text += std::string("; ") + kPairBrokenRule + "; " + kPairReversalRule;
-        text += "; an order that is not filled in full is sent again at the next close with a quote";
+        text += std::string("; ") + kPairResentRule;
         return text;
     }
 
@@ -260,7 +267,7 @@ namespace quantBacktest
                 difference[k] = levels[a * days + k] - levels[b * days + k];
             }
             const Real sigma = sampleDeviation(difference);
-            if (sigma >= kSameSeries)
+            if (sigma >= kRounding)
             {
                 pairs.push_back({eligible[a], eligible[b], distance, sigma});
             }

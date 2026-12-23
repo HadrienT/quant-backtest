@@ -455,10 +455,12 @@ namespace quantBacktest::script
                                                 .paper("Gatev, Goetzmann and Rouwenhorst: 12 months (12m)")),
                                   std::move(P("trading", Type::Number, "how many rebalancings a set of pairs is traded, and so how many sets are alive at once")
                                                 .atLeast(1)
+                                                .atMost(1e6)
                                                 .whole()
                                                 .paper("Gatev, Goetzmann and Rouwenhorst: 6 months, with a new set every month (6, with a monthly calendar)")),
                                   std::move(P("pairs", Type::Number, "how many pairs each set holds, the closest first")
                                                 .atLeast(1)
+                                                .atMost(1e6)
                                                 .whole()
                                                 .paper("Gatev, Goetzmann and Rouwenhorst: the 5 and the 20 closest pairs")),
                                   std::move(P("open_at", Type::Number, "a pair opens when its indices differ by more than that many standard deviations")

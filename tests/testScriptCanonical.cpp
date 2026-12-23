@@ -230,14 +230,16 @@ namespace quantBacktest::script
         for (const std::string &piece : std::vector<std::string>{
                  "the 20 closest pairs are kept",
                  "by more than 2 standard deviations",
+                 "if the short leg can be borrowed that day",
+                 "The sides are read after every close, whatever orders wait; a day when one of the two has no quote changes nothing.",
                  "the indices compared while trading start at the start of the formation period",
                  "is closed on the first day of the next period, where the paper closes it on the last day of its own",
-                 "1/(20 x 6) of the capital, from the first set on, the rest staying in cash",
+                 "1/(20 x 6) of the value of the portfolio that day, from the first set on, the rest staying in cash",
                  "a pair whose leg leaves the universe is closed",
                  "all the open legs of its two assets go back to that size",
                  kPairBrokenRule,
                  kPairReversalRule,
-                 "An order that is not filled in full is sent again at the next close with a quote.",
+                 kPairResentRule,
                  "the set of that day is empty and the others go on",
                  "The first decision needs 12 months of data before it."})
         {

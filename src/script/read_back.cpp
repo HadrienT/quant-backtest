@@ -392,16 +392,16 @@ namespace quantBacktest::script
                                                        "the sum of the squared differences, and the " +
                                    w(p, "pairs") + " closest pairs are kept.";
                 text += " A pair opens when its two indices differ by more than " + w(p, "open_at") +
-                        " standard deviations of their difference over the formation period, long the lower and short the higher, and closes when they "
-                        "cross; the indices compared while trading start " +
+                        " standard deviations of their difference over the formation period, long the lower and short the higher, if the short leg can be "
+                        "borrowed that day, and closes when they cross; the indices compared while trading start " +
                         w(p, "normalized") + ".";
+                text += " The sides are read after every close, whatever orders wait; a day when one of the two has no quote changes nothing.";
                 text += " A set of pairs is traded for " + w(p, "trading") + " rebalancings; a pair still open then is closed " + w(p, "end") +
                         ", where the paper closes it on the last day of its own.";
-                text += " A leg opens at 1/(" + w(p, "pairs") + " x " + w(p, "trading") + ") of the capital, " + w(p, "first") +
+                text += " A leg opens at 1/(" + w(p, "pairs") + " x " + w(p, "trading") + ") of the value of the portfolio that day, " + w(p, "first") +
                         ", the rest staying in cash; a pair whose leg leaves the universe " + w(p, "outside") +
                         "; when a pair changes side, all the open legs of its two assets " + w(p, "shared") + ".";
-                text += std::string(" Also, ") + kPairBrokenRule + "; " + kPairReversalRule + ".";
-                return text + " An order that is not filled in full is sent again at the next close with a quote.";
+                return text + " Also, " + kPairBrokenRule + "; " + kPairReversalRule + "; " + kPairResentRule + ".";
             }
 
             std::string portfolio(const Node &p)

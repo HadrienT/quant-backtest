@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -305,6 +306,12 @@ namespace quantBacktest
         EXPECT_EQ(latch_step(0, pair_signal(3.0, 1.0, 2.0, true, false)), -1);
         EXPECT_EQ(latch_step(-1, pair_signal(-3.0, 1.0, 2.0, true, false)), 0);
         EXPECT_EQ(latch_step(1, pair_signal(3.0, 1.0, 2.0, false, true)), 0);
+        // Zero up to the rounding of the indices is a crossing, a small
+        // difference is not.
+        EXPECT_EQ(latch_step(1, pair_signal(-9e-13, 0.01, 2.0, true, true)), 0);
+        EXPECT_EQ(latch_step(-1, pair_signal(9e-13, 0.01, 2.0, true, true)), 0);
+        EXPECT_EQ(latch_step(1, pair_signal(-1.1e-12, 0.01, 2.0, true, true)), 1);
+        EXPECT_EQ(latch_step(-1, pair_signal(1.1e-12, 0.01, 2.0, true, true)), -1);
     }
 
     // The same step under equation 16 of Avellaneda and Lee (2010), cutoffs of
@@ -764,6 +771,81 @@ namespace quantBacktest
         const Real before = index.level();
         index.advance(view, 5, 0);
         EXPECT_DOUBLE_EQ(index.level(), 2.0 * before);
+    }
+
+    // Two prices back where their indices start have met: the pair closes that
+    // day, whatever the roundings of the days between.
+    TEST(PairFold, PricesThatMeetExactlyClose)
+    {
+        constexpr Index formed = 12;
+        std::mt19937_64 rng(61);
+        std::uniform_real_distribution<Real> price(5.0, 150.0);
+        std::normal_distribution<Real> move(0.0, 0.003);
+        std::uniform_real_distribution<Real> jump(0.03, 0.08);
+        std::uniform_int_distribution<Index> length(1, 7);
+        const auto cents = [](Real p)
+        { return std::round(100.0 * p) / 100.0; };
+        Index rounded = 0;
+        for (int k = 0; k < 500; ++k)
+        {
+            const Real start = cents(price(rng));
+            PairMarket market(formed + 12, 2);
+            for (Index t = 0; t < market.m.days; ++t)
+            {
+                market.close(t, 0) = t > 0 && t < formed ? cents(start * (1.0 + move(rng))) : start;
+            }
+            // Beyond the threshold for a few days, then the first price again.
+            const Index meet = formed + 2 + length(rng);
+            const Real side = k % 2 == 0 ? 1.0 : -1.0;
+            for (Index t = formed + 2; t < meet; ++t)
+            {
+                market.close(t, 0) = cents(start * (1.0 + side * jump(rng)));
+            }
+            const MarketData data = market.data();
+            const EventIndex events(data);
+            for (const PairNormalization normalized : {PairNormalization::Formation, PairNormalization::Trading})
+            {
+                const PairsConfig config = tradingDays(formed, 1, 1, 2.0, normalized);
+                const CalendarSchedule calendar = everyFrom(50, market.m.dates[formed]);
+                const PairSet before = fold_pairs(data, events, config, calendar, formed, meet - 1);
+                ASSERT_EQ(before.pairs().front().side, side > 0.0 ? -1 : 1) << k;
+                const PairState met = fold_pairs(data, events, config, calendar, formed, meet).pairs().front();
+                EXPECT_EQ(met.side, 0) << k;
+                rounded += met.spread != 0.0 ? 1 : 0;
+            }
+        }
+        // The case is not a rare one: the difference is often not zero.
+        EXPECT_GT(rounded, 300u);
+    }
+
+    // The error of an index after 18 months, against the ratio of two prices:
+    // the tolerance of a crossing is 1e-12. Measured on these paths: at most
+    // 4e-15.
+    TEST(PairFold, TheRoundingOfAnIndexIsWellUnderTheTolerance)
+    {
+        std::mt19937_64 rng(7);
+        std::normal_distribution<Real> move(0.0, 0.02);
+        Real worst = 0.0;
+        for (int k = 0; k < 200; ++k)
+        {
+            PairMarket market(379, 1);
+            for (Index t = 1; t < market.m.days; ++t)
+            {
+                market.close(t, 0) = std::max(1.0, std::round(100.0 * market.close(t - 1, 0) * std::exp(move(rng))) / 100.0);
+            }
+            const MarketData data = market.data();
+            const EventIndex events(data);
+            const MarketView view(data, events, 378);
+            TotalReturnIndex index(market.close(0, 0));
+            for (Index t = 1; t < market.m.days; ++t)
+            {
+                index.advance(view, t, 0);
+                const Real exact = market.close(t, 0) / market.close(0, 0);
+                worst = std::max(worst, std::abs(index.level() - exact) / exact);
+            }
+        }
+        EXPECT_LT(worst, 1e-14);
+        RecordProperty("worst", std::to_string(worst * 1e15) + "e-15");
     }
 
     // Acceptance test 7: the pairs and sides of day t read nothing after it,
@@ -1368,6 +1450,72 @@ namespace quantBacktest
         EXPECT_TRUE(strategy.inner.history().empty());
     }
 
+    // On one day the end of the set comes first, then the events, then the
+    // step. The other asset stays at 100; the days are rows, 10 the formation
+    // day and 20 the end of the set.
+    TEST(PairsStrategy, OneDayFollowsOneOrder)
+    {
+        struct Position
+        {
+            int side;
+            Index opened;
+            Index closed;
+            RebalanceCause cause;
+            bool operator==(const Position &) const = default;
+        };
+        const auto run = [](std::vector<Real> path, std::vector<Index> notBorrowable)
+        {
+            PairMarket market(24, 2);
+            for (Index t = 1; t <= 10; ++t)
+            {
+                market.close(t, 0) = t % 2 == 1 ? 101.0 : 99.0;
+            }
+            for (Index k = 0; k < path.size(); ++k)
+            {
+                market.close(11 + k, 0) = path[k];
+            }
+            for (const Index t : notBorrowable)
+            {
+                market.fees[market.m.at(t, 0)] = NaN;
+            }
+            Watched strategy(allocation(tradingDays(10, 1, 1, 2.0), everyFrom(10, market.m.dates[10]), OnUndefined::Hold));
+            (void)run_backtest(market.data(), strategy, backtest());
+            const auto row = [&](Date date)
+            { return static_cast<Index>(std::find(market.m.dates.begin(), market.m.dates.end(), date) - market.m.dates.begin()); };
+            std::vector<Position> out;
+            for (const PairOpening &o : strategy.inner.pairs().front().openings)
+            {
+                out.push_back({o.side, row(o.opened), o.closed ? row(*o.closed) : npos, o.cause});
+            }
+            // A pair of a live set that is open says when this position was
+            // decided, not the first one.
+            for (Index t = 11; t < 20; ++t)
+            {
+                for (const LivePair &live : strategy.live[t])
+                {
+                    const auto held = std::find_if(out.begin(), out.end(), [&](const Position &x)
+                                                   { return x.opened <= t && t < x.closed; });
+                    EXPECT_EQ(live.side, held == out.end() ? 0 : held->side) << t;
+                    EXPECT_EQ(live.opened, held == out.end() ? std::nullopt : std::optional<Date>(market.m.dates[held->opened])) << t;
+                }
+            }
+            return out;
+        };
+        const std::vector<Real> twice{101.0, 104.0, 105.0, 99.0, 104.0, 105.0, 101.0, 101.0, 101.0, 101.0};
+        EXPECT_EQ(run(twice, {}), (std::vector<Position>{{-1, 12, 14, RebalanceCause::PairClosed}, {-1, 15, 20, RebalanceCause::PairEnded}}));
+        // Crossed and recalled on row 14: the recall, and no second position.
+        EXPECT_EQ(run(twice, {14}), (std::vector<Position>{{-1, 12, 14, RebalanceCause::PairBroken}}));
+        // Recalled on the day the set ends: the end.
+        const std::vector<Real> held{101.0, 104.0, 105.0, 105.0, 104.0, 105.0, 105.0, 105.0, 105.0, 105.0};
+        EXPECT_EQ(run(held, {20}), (std::vector<Position>{{-1, 12, 20, RebalanceCause::PairEnded}}));
+        // Beyond the threshold on that day only: nothing opens.
+        std::vector<Real> late(10, 101.0);
+        late.back() = 105.0;
+        EXPECT_TRUE(run(late, {}).empty());
+        late[8] = 105.0;
+        EXPECT_EQ(run(late, {}), (std::vector<Position>{{-1, 19, 20, RebalanceCause::PairEnded}}));
+    }
+
     // The last line of the events: the old side closes, the new one opens when
     // its short leg can be borrowed.
     TEST(PairsStrategy, AReversalWaitsForItsShortLeg)
@@ -1667,7 +1815,7 @@ namespace quantBacktest
                                      .describe();
         for (const char *what : {"Gatev, Goetzmann and Rouwenhorst 2006", "12 months (formation)", "trading=6", "pairs=20", "open_at=2", "normalized=trading",
                                  "end=next_rebalancing", "first=fixed_share", "outside=close", "shared=reset", kPairBrokenRule, kPairReversalRule,
-                                 "sent again", "first day of each month", "the set of that day is empty"})
+                                 kPairResentRule, "if the short leg can be borrowed that day", "the sides are read after every close", "has no quote changes nothing", "first day of each month", "the set of that day is empty"})
         {
             EXPECT_NE(text.find(what), std::string::npos) << what << "\n"
                                                           << text;
@@ -1750,6 +1898,63 @@ namespace quantBacktest
         EXPECT_EQ(weight(43, 6), 0.0);
         EXPECT_NEAR(weight(43, 0), 1.0 / 7.0, 1e-12);
         EXPECT_NEAR(weight(55, 6), 1.0 / 8.0, 1e-12);
+    }
+
+    // In the universe is not enough: an asset without a quote on one day of
+    // the formation period cannot be matched, so the comparison does not hold
+    // it either, and a formation day without any eligible asset holds nothing.
+    TEST(PairsStrategy, TheEqualWeightComparisonHoldsWhatCanBeMatched)
+    {
+        Eventful e = quiet();
+        // The periods are the 25 days that end on rows 30, 42, 54, 66, 78, 90.
+        e.market.close(20, 6) = NaN;
+        for (Index i = 0; i < e.market.m.assets; ++i)
+        {
+            e.market.close(60, i) = NaN;
+        }
+        const ComparedRuns runs = run_with_comparisons(e.market.data(), allocation(e.pairs, e.calendar, OnUndefined::Hold), backtest());
+        const auto weight = [&](Index t, Index i)
+        { return runs.equal_weight.shares[t * 8 + i] * e.market.close(t, i) / runs.equal_weight.value[t]; };
+        for (Index i = 0; i < e.market.m.assets; ++i)
+        {
+            EXPECT_NEAR(weight(31, i), i == 6 ? 0.0 : 1.0 / 7.0, 1e-12) << i;
+            EXPECT_NEAR(weight(55, i), 1.0 / 8.0, 1e-12) << i;
+            // Rows 66 and 78 look back on row 60, row 90 does not.
+            for (Index t = 67; t <= 90; ++t)
+            {
+                EXPECT_EQ(weight(t, i), 0.0) << t << " " << i;
+            }
+            EXPECT_NEAR(weight(91, i), 1.0 / 8.0, 1e-12) << i;
+        }
+    }
+
+    // A formation period too short for a standard deviation is not a day with
+    // too few pairs: the run stops, whatever on_undefined says.
+    TEST(PairsStrategy, AFormationOfOneReturnStopsTheRun)
+    {
+        PairMarket market = eventful(12, 3, 11);
+        for (Index t = 0; t < market.m.days; ++t)
+        {
+            const std::chrono::year_month_day first{std::chrono::year{2020}, std::chrono::month{static_cast<unsigned>(t + 1)}, std::chrono::day{1}};
+            market.m.dates[t] = static_cast<Date>(std::chrono::sys_days{first}.time_since_epoch().count());
+        }
+        market.m.dividends.clear();
+        market.m.splits.clear();
+        const auto run = [&](Index months)
+        {
+            AllocationStrategy strategy(allocation({{months, true}, 2, 1, 2.0, PairNormalization::Formation}, {CalendarRule::FirstDayOfMonth, 0, {}}, OnUndefined::Hold));
+            (void)run_backtest(market.data(), strategy, backtest());
+        };
+        run(2);
+        try
+        {
+            run(1);
+            FAIL() << "one monthly return has no standard deviation";
+        }
+        catch (const Error &error)
+        {
+            EXPECT_NE(std::string(error.what()).find("fewer than 2 daily returns"), std::string::npos) << error.what();
+        }
     }
 
 } // namespace quantBacktest
