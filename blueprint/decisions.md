@@ -741,14 +741,17 @@ for the vega and the gamma.
 - **Prices are the world's, quantities are the hedger's.** A hedging option trades at the price of
   the simulated world, plus a cost proportional to that price. Its quantity comes from the Greeks of
   the hedger's model (`hedge`), as the delta does today. The error of the model stays in the hedge
-  and never invents a gain.
+  and never invents a gain. A Black-Scholes hedger uses the implied volatility of each option on the
+  date: its vega is neutral only if they all move by the same amount (Hull, section 19.8), which a
+  Heston world does not do.
 - **No roll.** A hedging option must not expire before the hedged one. It is rebalanced on the same
   dates, sold back at the world's price at the last one, or settled in cash if it expires on it.
 - **A hedge that cannot be built is not built in silence.** The caller gives the largest quantity of
   a hedging option it accepts per option hedged, without default. When the Greeks to use have
   vanished, when the two options are collinear, or beyond that quantity: an error at inception;
   later, the quantities of the day before are kept, the delta of the whole book is still brought to
-  zero, and the date is counted (`singular_steps`, `limited_steps`).
+  zero, and the date is counted (`singular_steps`, `limited_steps`, `kept_fraction`). The Greeks
+  reported as left in the book include those dates.
 - A run without hedging options is unchanged, to the bit. `explanation` stays that of the hedged
   option; the same five terms for the hedging options are in `option_hedge`.
 
