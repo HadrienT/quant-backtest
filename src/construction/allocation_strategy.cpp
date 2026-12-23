@@ -1497,6 +1497,7 @@ namespace quantBacktest
             equal.max_gross.reset();
             equal.leg_beta.reset();
             equal.cohorts = 1;
+            equal.band.reset();
             AllocationStrategy equalWeight(equal);
             out.equal_weight = run_strategy(market, equalWeight, roots.get(), again, share(control, done++ / runs, 1.0 / runs));
 
