@@ -99,8 +99,10 @@ short held is bought back, `recalled`). The fees on real data wait for HadrienT/
 
 Available optimization constraints: per-asset bounds and budget, nothing else (ADR-010).
 
-The hedging backtest runs in a **simulated world** only (Black-Scholes or Heston); the version on
-historical surfaces awaits data (issue #15). **B18 is in progress** (ADR-017,
+The hedging backtest runs in a **simulated world** only (Black-Scholes or Heston), with the
+underlying and, since issue #15, one or two options that neutralise the gamma, the vega or both
+(ADR-023, proposed: they trade at the world's price, never expire before the hedged option and are
+never rolled); the version on historical surfaces awaits data (issue #15). **B18 is in progress** (ADR-017,
 [`blueprint/wp/B18-option-strategies.md`](blueprint/wp/B18-option-strategies.md) §5): lot 1 gives
 `option_strategy()` in `hedging/`, an option book on one root of European, cash-settled index
 options over a historical chain (marks at the mid or at the model, fills at a declared fraction of
@@ -187,6 +189,7 @@ Boundary rules:
 | `ctest --test-dir build -R BuildInfo` | Tests whose name contains a pattern |
 | `cmake --preset no-hedging && cmake --build build-no-hedging` | Build without `quantModeling` (principle 6): the short loop for everything except `hedging/` |
 | `scripts/bench.sh` | Builds (preset `bench`, into `build-bench/`) and runs the benchmark; arguments go to google-benchmark, for example `--benchmark_filter=Monthly` |
+| `python scripts/option_hedge_table.py --threads 16` | Prints the table of hedges with options of `docs/companion.md` §11.3 (needs the wheel; about two minutes) |
 | `scripts/build_wheel.sh` | `quantbacktest` wheel in `dist/` |
 | `pytest` | Python tests, on the wheel installed in the current environment (`pip install dist/*.whl pytest`) |
 | `pre-commit run --all-files` | `clang-format` 18 and `black` |

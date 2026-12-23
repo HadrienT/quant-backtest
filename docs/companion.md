@@ -772,6 +772,69 @@ couvre **moins bien** qu'un Black-Scholes à volatilité implicite lissée : un
 modèle qui colle parfaitement à la surface du jour peut se tromper sur sa
 dynamique.
 
+> **Step 3 with options, measured in the simulated world (issue #15, ADR-023).**
+> An illustration on simulated paths, where the truth is known; it says nothing
+> of a market. The option is the three-month at-the-money call of the note of
+> §11.5, in the same two worlds (rate 1 %), hedged daily (63 dates) over 4 000
+> paths. The hedging options are the six-month call of the same strike and, when
+> there are two, the one-year call as well. They trade at the price of the world;
+> at most 10 of each are held per option hedged, a limit met on less than 1 % of
+> the dates. "With costs" is 0.02 % of the spot on the shares and 1 % of the price
+> on the options, chosen for the example. Standard deviation of the P&L, its
+> standard error in brackets, and the mean P&L with costs, as printed by
+> `python scripts/option_hedge_table.py` (seed 11, 4 steps of simulation per
+> interval in the Heston world):
+>
+> | World, Greeks of the hedger | Neutralised | No cost | With costs | Mean, with costs |
+> |---|---|---|---|---|
+> | Black-Scholes, true volatility | delta | 0.436 (0.007) | 0.434 (0.006) | −0.07 |
+> | | delta, gamma | 0.074 (0.003) | 0.327 (0.004) | −0.59 |
+> | | delta, vega | 0.339 (0.006) | 0.340 (0.006) | −0.17 |
+> | | delta, gamma, vega | 0.082 (0.003) | 0.694 (0.008) | −1.40 |
+> | Heston, Black-Scholes at the implied volatility | delta | 1.058 (0.012) | 1.059 (0.012) | −0.09 |
+> | | delta, gamma | 1.375 (0.020) | 1.417 (0.022) | −0.56 |
+> | | delta, vega | 0.405 (0.006) | 0.414 (0.006) | −0.18 |
+> | | delta, gamma, vega | 0.816 (0.011) | 1.071 (0.015) | −1.27 |
+> | Heston, true model | delta | 0.973 (0.012) | 0.970 (0.012) | −0.08 |
+> | | delta, gamma | 1.271 (0.020) | 1.363 (0.022) | −0.57 |
+> | | delta, vega | 0.319 (0.007) | 0.323 (0.007) | −0.21 |
+> | | delta, gamma, vega | 0.103 (0.004) | 1.692 (0.087) | −2.47 |
+>
+> - *The right second option depends on the risk.* With a constant volatility,
+>   what is left is gamma, and neutralising it divides the error by six. With a
+>   stochastic volatility, what is left is vega: neutralising it divides the
+>   error by 2.6 at Black-Scholes Greeks and by 3 at the true ones, and
+>   neutralising the gamma alone **raises** it. At inception the 1.4 longer
+>   options sold do not leave more vega than there was, but half as much, with
+>   the other sign. The difference is that it does not die: the vega of the
+>   option bought goes to zero at expiry, that of the longer options does not.
+>   Mean net vega of the book, in the variance, at the true Greeks, on dates 0,
+>   21, 42, 55 and 62: +40, +31, +17, +7 and +1 for the delta hedge; −21, −26,
+>   −33, −36 and −38 for the delta-gamma hedge.
+> - *A vega hedge is also part of a gamma hedge.* At one volatility the vega is
+>   $S^2\sigma\tau$ times the gamma, so an option that has $\tau_h$ left on the
+>   same date and cancels the vega leaves a gamma of $\Gamma\,(1-\tau/\tau_h)$,
+>   here $0.25\,\Gamma/(0.5-t)$. At the money, $E[S^4\Gamma^2]$ is proportional to
+>   $1/\sqrt{T^2-t^2}$: the error is 0.79 of that of the delta hedge in continuous
+>   time, 0.76 summed over the 63 dates (derived here). The table has 0.78.
+> - *The error converges only when the instruments span the risks.* The
+>   delta-gamma error in the Black-Scholes world falls as $N^{-3/4}$ in the limit
+>   (derived in `testOptionHedge.cpp`); from 8 to 256 dates the slope is a little
+>   flatter, −0.69 on average over 80 seeds.
+>   In the Heston world, the error of the true delta stops near 0.89 (0.90, 0.90
+>   and 0.89 for 128, 256 and 512 dates), while that of the delta-vega hedge at
+>   the true Greeks keeps falling as $1/\sqrt N$: 0.23, 0.15 and 0.11. At
+>   Black-Scholes Greeks it slows down (0.32 and 0.25 for 128 and 512 dates): the
+>   error of the model remains. The Heston runs of this paragraph have 1 000
+>   paths, and standard errors of 2 to 5 % of the values.
+> - *Gamma is dear to neutralise.* Near expiry its ratio jumps, up to 8 options
+>   sold for one held, and each change pays the spread: at 1 % of the price, the
+>   gamma hedge costs 0.50 for a premium of 4.11, the vega hedge 0.12.
+> - *The last figure of the table is that of a few paths.* With costs, the hedge
+>   of both Greeks at the true Greeks has a kurtosis of 43, and its worst path
+>   loses 22 for a premium of 3.91. Without the worst 1 % of the paths, the
+>   standard deviation is 1.12 and not 1.69.
+
 ### 11.4 Quel delta ?
 
 Le delta dépend d'une hypothèse sur ce que fait la surface quand le
@@ -1111,6 +1174,13 @@ every trial. See [`../blueprint/README.md`](../blueprint/README.md) §5 and the 
 - **Couverture** : pente en $-1/2$ de l'erreur en fonction du nombre de
   réajustements ; P&L moyen nul quand la volatilité de couverture est la
   vraie ; signe du P&L donné par le signe de $\sigma_t^2 - \sigma_i^2$.
+- **Hedging options (issue #15)**: the P&L of every path is the one of a second
+  accounting, by gains and without a cash account; an option hedged with itself
+  leaves nothing at any date; the book has no gamma or vega left after a
+  rebalancing; the error of a delta-gamma hedge falls as $N^{-3/4}$ for a call
+  in a Black-Scholes world, and that of a delta-vega hedge at the true Greeks as
+  $1/\sqrt N$ in a Heston world, where a delta hedge stops improving; without
+  hedging options, the run is unchanged.
 - **Tests statistiques** : taille empirique des tests (Kupiec, différence de
   Sharpe) conforme à leur niveau sur données simulées sous l'hypothèse nulle.
 - **Delisting (B17)**: a position held on its delisting day is closed at the
@@ -1295,6 +1365,8 @@ la page.
 | Derman & Kamal, « When You Cannot Hedge Continuously: The Corrections of Black-Scholes », Goldman Sachs Quantitative Strategies Research Notes, 1998 ; publié dans *Risk* 12(1), 1999, sous le titre « Correcting Black-Scholes » | §11.2 |
 | Leland, « Option Pricing and Replication with Transactions Costs », *Journal of Finance* 40(5), 1985 | §11.2 |
 | Bakshi, Cao & Chen, « Empirical Performance of Alternative Option Pricing Models », *Journal of Finance* 52(5), 1997 | §11.3 |
+| Hull, *Options, Futures, and Other Derivatives*, 11th ed., Pearson, 2021, sections 19.6 and 19.8 | §11.3 |
+| Gobet & Makhlouf, "The Tracking Error Rate of the Delta-Gamma Hedging Strategy", *Mathematical Finance* 22(2), 2012 (read: the slides of the talk at the 6th Bachelier congress, 2010) | §11.3 |
 | Dumas, Fleming & Whaley, « Implied Volatility Functions: Empirical Tests », *Journal of Finance* 53(6), 1998 | §11.3 |
 | Derman, « Regimes of Volatility », *Risk*, 1999 | §11.4 |
 | Hull & White, « Optimal Delta Hedging for Options », *Journal of Banking & Finance* 82, 2017 | §11.4 |

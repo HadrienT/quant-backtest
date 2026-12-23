@@ -730,7 +730,7 @@ under Rule 12d2-2), but no free source gives what a holder received.
 
 ## ADR-022 — A state is a fold over the past data, hidden in a named operator
 
-**Status.** Proposed (issue #61): the maintainer decides. Nothing is implemented here: `pairs_distance`
+**Status.** Accepted, all ten choices as recommended, by the maintainer on 2026-12-23 (issue #61). Nothing is implemented here: `pairs_distance`
 is written in draft PR #93, stacked on this one. References to the code are at commit `b119018`.
 
 **In one paragraph.** Pairs trading and residual arbitrage hold a position opened at one threshold
@@ -1000,3 +1000,56 @@ of February 2006 (Yale ICF working paper 08-03; the knowledge base holds the NBE
 sections differ and which has no rule for a delisting). Avellaneda, M. and Lee, J.-H. (2010),
 "Statistical arbitrage in the US equities market", *Quantitative Finance* 10(7), 761-782, read in the
 authors' copy of June 2009.
+
+---
+
+## ADR-023 — In the simulated world, hedging options trade at the world's price and are held to the hedged expiry
+
+**Status.** Accepted by the maintainer on 2026-12-23 (issue #15). `docs/contract.md` changes, by additions only.
+
+**Context.** The hedging backtest of B6 hedges with the underlying only, which leaves the risk of
+volatility (companion, section 11.5). Section 11.3 asks for one or two liquid options in the hedge,
+for the vega and the gamma.
+
+**Decision.**
+- The caller declares one option per Greek to bring to zero next to the delta: gamma, vega, or both
+  (Hull, 11th edition, sections 19.6 and 19.8). Strike, maturity and type have no default.
+- **Prices are the world's, quantities are the hedger's.** A hedging option trades at the price of
+  the simulated world, plus a cost proportional to that price. Its quantity comes from the Greeks of
+  the hedger's model (`hedge`), as the delta does today. The error of the model stays in the hedge
+  and never invents a gain. A Black-Scholes hedger uses the implied volatility of each option on the
+  date: its vega is neutral only if they all move by the same amount (Hull, section 19.8), which a
+  Heston world does not do.
+- **Minimum-variance delta: the coefficients are those of the hedged option's type.** Hull and White
+  (2017, section 5, p. 4) fit one set to all strikes and maturities, separately for puts and calls.
+  A hedging option of the same type uses them as they are. One of the other type is corrected at the
+  delta of its counterpart, the option of the same strike and maturity and of the hedged type: its
+  own delta plus or minus `e^(-q tau)`. By put-call parity the two have the same vega and the same
+  correction in any model. This last step is our derivation, not Hull and White's.
+- **No roll.** A hedging option must not expire before the hedged one. It is rebalanced on the same
+  dates, sold back at the world's price at the last one, or settled in cash if it expires on it.
+- **A hedge that cannot be built is not built in silence.** The caller gives the largest quantity of
+  a hedging option it accepts per option hedged, without default. When the Greeks to use have
+  vanished, when the two options are collinear, or beyond that quantity: an error at inception;
+  later, the quantities of the day before are kept, the delta of the whole book is still brought to
+  zero, and the date is counted (`singular_steps`, `limited_steps`, `kept_fraction`). The Greeks
+  reported as left in the book include those dates.
+- A run without hedging options is unchanged, to the bit. `explanation` stays that of the hedged
+  option; the same five terms for the hedging options are in `option_hedge`.
+
+**Set aside.**
+- *Rolling a short option into the next one*: it needs a rule for the strike and the maturity of the
+  next option and adds the cost of the roll to the comparison. An option that outlives the hedged one
+  answers the question of section 11.3 without it.
+- *Capping the quantity at the limit*: the position would be neither the hedge that was asked nor a
+  trade avoided, and it would pay the cost of trading at the very dates when the ratio jumps.
+- *Closing the hedging options on such a date*: it pays the spread for a hedge that may come back at
+  the next date.
+- *Pricing the hedging options with the hedger's model*: when that model is wrong, trading at its
+  prices creates a P&L that no market would pay.
+- *Refusing a hedging option of the other type with the minimum-variance delta*: safe, but it forbids
+  the put that a desk would use against a call, for a correction that parity gives exactly.
+- *One set of coefficients per type, given by the caller*: closer to the article, and more to
+  estimate. In a simulated world parity holds exactly and links the two sets, so a second one would
+  bring only its own estimation error.
+- *Least squares over many options*: no longer a hedge that a formula of the literature defines.
