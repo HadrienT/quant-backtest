@@ -448,6 +448,17 @@ namespace quantBacktest::script
         const Program p = programOf(kHead + "signal a = moving_average(lag(volatility(63d), by=1m), 21d)\nportfolio equal_weight(where=top(a, 10%), window=21d)\n");
         EXPECT_EQ(describe(lookback_of(p.signals[0].expression, p)), "1 month and 83 trading days");
         EXPECT_EQ(describe(p.warm_up), "1 month and 83 trading days");
+        EXPECT_EQ(describe(p.warm_up_paths), "1 month and 83 trading days");
+        // Each path on its own (issue #101): the sum along it, and those that
+        // another one covers left out.
+        const auto paths = [](const std::string &rest)
+        { return describe(programOf(kHead + rest).warm_up_paths); };
+        EXPECT_EQ(paths("signal r = return(12m)\nportfolio equal_weight(where=r > 0, window=20d)\n"), "12 months, or 20 trading days, whichever is longer");
+        EXPECT_EQ(paths("signal r = lag(return(12m), 5d)\nsignal v = volatility(63d)\nportfolio long_short(r / v, long=top 10%, window=21d)\n"),
+                  "12 months and 5 trading days, or 63 trading days, whichever is longer");
+        EXPECT_EQ(paths("signal r = momentum(6m, 5d)\nportfolio long_short(r, long=top 10%, window=63d)\noverlay risk_managed(12%, 126d, 100%)\n"),
+                  "6 months and 126 trading days, or 189 trading days, whichever is longer");
+        EXPECT_EQ(paths("portfolio equal_weight(window=20d)\n"), "20 trading days");
     }
 
     TEST(ScriptChecker, EveryOperatorHasDefaultsThatCheck)

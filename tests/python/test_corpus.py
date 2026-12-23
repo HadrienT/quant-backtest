@@ -226,3 +226,166 @@ def test_a_window_that_no_run_can_use_is_not_valid(name):
     assert qb.validate_strategy(shortest, **allowed)["ok"]
     result = qb.run_strategy(shortest, dates, close, **kwargs)
     assert result["first_decision"] is not None
+
+
+def first_rows(table, rows):
+    """The argument of a run on the first `rows` dates."""
+    if isinstance(table, dict):
+        return {k: first_rows(v, rows) for k, v in table.items()}
+    if isinstance(table, np.ndarray) and table.shape[0] == DAYS:
+        return table[:rows]
+    return table
+
+
+def check_every_decision(script, dates, close, kwargs):
+    """decide_strategy on every day, against the run over all of them. Returns
+    the first row on which it is not refused for want of data."""
+    result = qb.run_strategy(script, dates, close, **kwargs)
+    record = result["allocations"]
+    first = int(np.searchsorted(dates, result["first_decision"]))
+    row = {day: k for k, day in enumerate(record["dates"])}
+
+    def decide(t):
+        return qb.decide_strategy(script, dates, close, as_of=dates[t], **kwargs)
+
+    for t in range(first, len(dates)):
+        decision = decide(t)
+        k = row.get(dates[t])
+        assert decision["rebalances"] == (k is not None), dates[t]
+        if k is not None:
+            for mine, theirs in (("weights", "weights"), ("eligible", "eligible")):
+                assert np.array_equal(
+                    decision[mine], record[theirs][k], equal_nan=True
+                ), dates[t]
+            # NaN is a value of a reason: compared as text.
+            assert repr(decision["reasons"]) == repr(record["reasons"][k])
+    # Before it: days without a decision, back to the last one refused.
+    for t in range(first - 1, -1, -1):
+        try:
+            decision = decide(t)
+        except qb.Error as error:
+            assert "of data before its first decision" in str(error) or (
+                "days whose factor values are available" in str(error)
+            )
+            return t + 1
+        assert not decision["rebalances"], dates[t]
+    return 0
+
+
+def months_after(date, months):
+    month = date.astype("datetime64[M]")
+    later = month + np.timedelta64(months, "M")
+    return later.astype("datetime64[D]") + (date - month.astype("datetime64[D]"))
+
+
+@pytest.mark.parametrize("entry", CORPUS, ids=IDS)
+def test_the_decision_is_the_run_on_every_day(entry):
+    """Issue #101: decide_strategy refused the first days that run_strategy
+    trades, until the data held the lookbacks of all the paths added up. The
+    data stop a quarter after that."""
+    script = entry["script"]
+    allowed = {k: entry[k] for k in ("allow_short", "allow_borrowing")}
+    dates, close, kwargs = arguments(script, **allowed)
+    warm_up = qb.validate_strategy(script, **allowed)["warm_up"]
+    months, days = warm_up["months"], warm_up["days"]
+    rows = min(DAYS, 22 * months + days + 70)
+    ready = check_every_decision(
+        script, dates[:rows], close[:rows], first_rows(kwargs, rows)
+    )
+    # Not before the longest path is full. In the corpus one path counts
+    # months and another days, and the unscaled portfolio of risk_managed is
+    # then measured over 126 days.
+    unscaled = 126 if "risk_managed" in script else 0
+    full = np.searchsorted(dates, months_after(dates[0], months))
+    assert ready == max(full, days - unscaled) + unscaled
+
+
+DAILY = 'strategy "t"\nuniverse all\nschedule rebalance {}\n'
+PATHS = {
+    # The script of the issue.
+    "separate": (
+        DAILY.format("every(1d)")
+        + "signal r = return(12m)\n"
+        + "portfolio equal_weight(where=r > 0, window=20d)\n"
+        + CASH,
+        "12 months, or 20 trading days, whichever is longer",
+    ),
+    # Along one path the lookbacks do add up.
+    "added": (
+        DAILY.format("every(1d)")
+        + "signal a = moving_average(lag(volatility(63d), by=1m), 21d)\n"
+        + "portfolio equal_weight(where=top(a, 50%), window=21d)\n",
+        "1 month and 83 trading days",
+    ),
+    "betas": (
+        DAILY.format("every(1d)")
+        + "signal s = return(1m)\n"
+        + 'signal b = beta(factor("mkt_rf"), 84d)\n'
+        + "portfolio long_short(s, long=top 20%, short=bottom 20%, window=21d)\n"
+        + "overlay neutral(beta, by=b)\n",
+        "1 month, or 84 trading days, whichever is longer",
+    ),
+    # The portfolio is formed unscaled, then measured.
+    "scaled": (
+        DAILY.format("every(1d)")
+        + "signal s = return(3m)\n"
+        + "portfolio long_short(s, long=top 20%, window=21d)\n"
+        + "overlay volatility_managed(10%, 42d, 100%)\n",
+        "3 months and 42 trading days, or 63 trading days, whichever is longer",
+    ),
+    # Selling everything on a day without a portfolio (here, every day) does
+    # not wait for the measure.
+    "scaled, cash": (
+        DAILY.format("every(1d)")
+        + "signal s = return(3m)\n"
+        + "portfolio equal_weight(where=s > 1000%, window=21d)\n"
+        + "overlay volatility_managed(10%, 42d, 100%)\n"
+        + CASH,
+        "3 months and 42 trading days, or 63 trading days, whichever is longer",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", PATHS)
+def test_the_first_decision_waits_for_the_longest_path(name):
+    script, needs = PATHS[name]
+    dates, close, kwargs = arguments(script)
+    rows = 280 if "12m" in script else 125
+    kwargs = first_rows(kwargs, rows)
+    checked = qb.validate_strategy(script, allow_short=True)
+    assert checked["warm_up"]["text"] == needs
+    assert f"The first decision needs {needs} of data" in checked["read_back"]
+    ready = check_every_decision(script, dates[:rows], close[:rows], kwargs)
+    result = qb.run_strategy(script, dates[:rows], close[:rows], **kwargs)
+    # Rebalanced every day, the run decides on the first day it can.
+    assert result["first_decision"] == dates[ready]
+    assert ready > 0
+    # A run on data that stop the day before is refused too.
+    with pytest.raises(qb.Error, match=f"the script needs {needs} of data"):
+        qb.run_strategy(
+            script,
+            dates[:ready],
+            close[:ready],
+            **first_rows(arguments(script)[2], ready),
+        )
+
+
+@pytest.mark.parametrize("late", [0, 40])
+def test_a_published_factor_delays_the_first_decision(late):
+    """A regression on a factor published `late` days after its own day waits
+    for its window of published values, in the run and at a date."""
+    script = (
+        DAILY.format("every(1d)")
+        + 'signal b = beta(factor("mkt_rf"), 42d)\n'
+        + "portfolio long_short(b, long=bottom 20%, window=21d)\n"
+    )
+    dates, close, kwargs = arguments(script)
+    rows = 130
+    kwargs = first_rows(kwargs, rows)
+    available = dates[:rows] + np.timedelta64(late, "D")
+    kwargs["factors"] = {
+        "mkt_rf": (dates[:rows], kwargs["factors"]["mkt_rf"], available)
+    }
+    ready = check_every_decision(script, dates[:rows], close[:rows], kwargs)
+    # The first return is that of the second day.
+    assert ready == np.searchsorted(dates, available[42])
