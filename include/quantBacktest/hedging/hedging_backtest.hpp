@@ -131,7 +131,10 @@ namespace quantBacktest
         /// Options held against the hedged one, as many as `neutralize` has
         /// Greeks. They trade at the price of the simulated world, whatever the
         /// hedger's model; the quantities come from the Greeks of the hedger's
-        /// model, `hedge`. None may expire before the hedged option: they are
+        /// model, `hedge`. A Black-Scholes hedger reads the implied volatility
+        /// of each option: neutralising its vega assumes that they all move by
+        /// the same amount (Hull, section 19.8), which a Heston world does not
+        /// do. None may expire before the hedged option: they are
         /// held until then, sold back at that date (or settled if they expire
         /// on it), and never rolled.
         std::vector<HedgedOption> hedging_options;
@@ -172,10 +175,12 @@ namespace quantBacktest
         std::vector<Real> initial_prices;
         /// Largest absolute quantity held, over all paths and dates.
         Real largest_quantity = 0.0;
-        /// Largest absolute gamma and vega left in the book right after the
-        /// hedging options were rebalanced, over all paths and dates, in the
-        /// hedger's model (vega: per unit of volatility, or of variance for the
-        /// true Heston model). NaN for a Greek that is not neutralised.
+        /// Largest absolute gamma and vega left in the book right after a
+        /// rebalancing, over all paths and dates, in the hedger's model (vega:
+        /// per unit of volatility, or of variance for the true Heston model).
+        /// The dates on which the quantities were kept count: rounding when
+        /// there is none (`kept_fraction` = 0), the exposure left open
+        /// otherwise. NaN for a Greek that is not neutralised.
         Real largest_net_gamma = 0.0;
         Real largest_net_vega = 0.0;
         /// Rebalancing dates, over all paths, on which the quantities of the day
@@ -185,6 +190,10 @@ namespace quantBacktest
         /// is still brought to zero.
         Index singular_steps = 0;
         Index limited_steps = 0;
+        /// The two together, as a fraction of the rebalancing dates of all
+        /// paths, inception included: how often the hedge asked for was not the
+        /// one held.
+        Real kept_fraction = 0.0;
         /// Costs paid over the life of the option, in currency, at the dates
         /// they are paid.
         Estimate share_costs;

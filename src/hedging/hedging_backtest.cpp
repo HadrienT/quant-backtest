@@ -36,7 +36,8 @@ namespace quantBacktest
         // machine epsilon).
         constexpr Real kCollinear = 1.5e-8;
         // Relative difference of maturity under which a hedging option expires
-        // with the hedged one: a rounding of the caller, not a later date.
+        // with the hedged one, on either side: a rounding of the caller, such as
+        // 0.1 * 3 for 0.3, not another date.
         constexpr Real kSameExpiry = 1e-9;
 
         // Price and Black-Scholes greeks of the option, by quantModeling.
@@ -311,7 +312,7 @@ namespace quantBacktest
                 {
                     throw Error("a hedging option needs a positive strike and a positive maturity");
                 }
-                if (hedging.maturity < config.option.maturity)
+                if (hedging.maturity < config.option.maturity * (1.0 - kSameExpiry))
                 {
                     throw Error("a hedging option must not expire before the option it hedges: it is held until then, never rolled");
                 }
@@ -604,11 +605,10 @@ namespace quantBacktest
                     netVega -= sold[i] * hedging[i].vega;
                     out.largestQuantity = std::max(out.largestQuantity, std::abs(sold[i]));
                 }
-                if (ratios == Ratios::Solved)
-                {
-                    out.largestNetGamma = std::max(out.largestNetGamma, std::abs(netGamma));
-                    out.largestNetVega = std::max(out.largestNetVega, std::abs(netVega));
-                }
+                // On the dates when the quantities are kept as well: that is
+                // where the book is not neutral.
+                out.largestNetGamma = std::max(out.largestNetGamma, std::abs(netGamma));
+                out.largestNetVega = std::max(out.largestNetVega, std::abs(netVega));
                 out.singular += ratios == Ratios::Singular ? 1 : 0;
                 out.limited += ratios == Ratios::TooLarge ? 1 : 0;
             };
@@ -926,6 +926,7 @@ namespace quantBacktest
                 shareCosts[p] = path.shareCosts;
                 optionCosts[p] = path.optionCosts;
             }
+            hedge.kept_fraction = static_cast<Real>(hedge.singular_steps + hedge.limited_steps) / (n * static_cast<Real>(config.rebalances));
             hedge.largest_net_gamma = config.neutralize == NeutralGreeks::Vega ? kNaN : hedge.largest_net_gamma;
             hedge.largest_net_vega = config.neutralize == NeutralGreeks::Gamma ? kNaN : hedge.largest_net_vega;
             const std::string paid = ", summed over the life of the option at the dates they are paid, in currency";
@@ -941,15 +942,16 @@ namespace quantBacktest
         if (withOptions)
         {
             std::ostringstream text;
-            text << "; at each rebalancing " << neutralName(config.neutralize) << " of the book is brought to zero with";
+            text << "; at each rebalancing where it can be, " << neutralName(config.neutralize) << " of the book is brought to zero with";
             for (const HedgedOption &hedging : config.hedging_options)
             {
                 text << (&hedging == &config.hedging_options.front() ? " the " : " and the ") << (hedging.is_call ? "call" : "put") << " of strike " << hedging.strike
                      << " and maturity " << hedging.maturity << " years";
             }
-            text << ", at the Greeks of the hedge above, then the delta with the underlying; the hedging options trade at the price of the simulated world, at a cost of "
-                 << config.option_cost_rate << " of that price, and are held to the maturity of the hedged option; at most " << config.max_option_position
-                 << " of each per option hedged, beyond which the quantities are kept";
+            text << ", at the Greeks of the hedge above, then the delta with the underlying; when that takes more than " << config.max_option_position
+                 << " of a hedging option per option hedged, or has no solution, the quantities of the day before are kept, " << neutralName(config.neutralize)
+                 << " is left open and only the delta is brought to zero (kept_fraction of the dates); the hedging options trade at the price of the simulated world, at a cost of "
+                 << config.option_cost_rate << " of that price, and are held to the maturity of the hedged option";
             out.convention += text.str();
         }
         return out;

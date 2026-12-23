@@ -2058,11 +2058,29 @@ namespace
         return out;
     }
 
+    // A number of the hedging options' arguments: an int or a float, not a
+    // bool, a string or None.
+    double hedgingNumber(const py::handle &value, const std::string &name)
+    {
+        py::detail::make_caster<double> caster;
+        if (py::isinstance<py::bool_>(value) || !caster.load(value, true))
+        {
+            throw qb::Error(name + " must be a number");
+        }
+        return py::detail::cast_op<double>(caster);
+    }
+
     // The hedging options of hedging_backtest(): None, or a list of dicts
     // {"strike", "maturity", "is_call"}, all three given.
     void setHedgingOptions(qb::HedgingConfig &config, const py::object &hedgingOptions, const py::object &neutralize,
                            const py::object &maxOptionPosition, const py::object &optionCostRate)
     {
+        const auto listed = [](const py::object &value)
+        { return py::isinstance<py::list>(value) || py::isinstance<py::tuple>(value); };
+        if (!hedgingOptions.is_none() && !listed(hedgingOptions))
+        {
+            throw qb::Error("'hedging_options' must be a list of dicts {'strike', 'maturity', 'is_call'}");
+        }
         const bool given = !hedgingOptions.is_none() && py::len(hedgingOptions) > 0;
         if (!given)
         {
@@ -2078,30 +2096,47 @@ namespace
         }
         for (const py::handle &entry : hedgingOptions)
         {
-            const py::dict option = py::cast<py::dict>(entry);
+            if (!py::isinstance<py::dict>(entry))
+            {
+                throw qb::Error("each of 'hedging_options' must be a dict {'strike', 'maturity', 'is_call'}");
+            }
+            const py::dict option = py::reinterpret_borrow<py::dict>(entry);
             for (const auto &[key, unused] : option)
             {
-                const std::string name = py::cast<std::string>(key);
+                const std::string name = py::str(key);
                 if (name != "strike" && name != "maturity" && name != "is_call")
                 {
                     throw qb::Error("unknown key '" + name + "' in 'hedging_options': strike, maturity, is_call");
                 }
             }
-            if (!option.contains("is_call"))
+            for (const char *key : {"strike", "maturity", "is_call"})
             {
-                throw qb::Error("'hedging_options' needs the key 'is_call'");
+                if (!option.contains(key))
+                {
+                    throw qb::Error(std::string("'hedging_options' needs the key '") + key + "'");
+                }
             }
-            config.hedging_options.push_back({number(option, "strike", "hedging_options"), number(option, "maturity", "hedging_options"),
-                                              py::cast<bool>(option["is_call"])});
+            // Without conversion: None would be read as false, a put.
+            py::detail::make_caster<bool> isCall;
+            if (!isCall.load(option["is_call"], false))
+            {
+                throw qb::Error("'is_call' of 'hedging_options' must be True or False");
+            }
+            config.hedging_options.push_back({hedgingNumber(option["strike"], "'strike' of 'hedging_options'"),
+                                              hedgingNumber(option["maturity"], "'maturity' of 'hedging_options'"), py::detail::cast_op<bool>(isCall)});
         }
         bool gamma = false;
         bool vega = false;
-        if (py::isinstance<py::str>(neutralize))
+        if (!listed(neutralize))
         {
             throw qb::Error("'neutralize' is a list among 'gamma' and 'vega'");
         }
         for (const py::handle &entry : neutralize)
         {
+            if (!py::isinstance<py::str>(entry))
+            {
+                throw qb::Error("'neutralize' is a list among 'gamma' and 'vega'");
+            }
             const std::string greek = py::cast<std::string>(entry);
             bool &flag = *choose<bool *>(greek, "greek to neutralise", {{"gamma", &gamma}, {"vega", &vega}});
             if (flag)
@@ -2114,8 +2149,8 @@ namespace
                             : gamma       ? qb::NeutralGreeks::Gamma
                             : vega        ? qb::NeutralGreeks::Vega
                                           : qb::NeutralGreeks::None;
-        config.max_option_position = py::cast<double>(maxOptionPosition);
-        config.option_cost_rate = py::cast<double>(optionCostRate);
+        config.max_option_position = hedgingNumber(maxOptionPosition, "'max_option_position'");
+        config.option_cost_rate = hedgingNumber(optionCostRate, "'option_cost_rate'");
     }
 
     py::dict toDict(const qb::PnlExplanation &e)
@@ -2189,6 +2224,7 @@ namespace
             d["largest_net_vega"] = orNone(h.largest_net_vega);
             d["singular_steps"] = h.singular_steps;
             d["limited_steps"] = h.limited_steps;
+            d["kept_fraction"] = h.kept_fraction;
             d["share_costs"] = toDict(h.share_costs);
             d["option_costs"] = toDict(h.option_costs);
             d["explanation"] = toDict(h.explanation);
