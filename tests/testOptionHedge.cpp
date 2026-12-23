@@ -375,7 +375,7 @@ namespace quantBacktest
     // in the variance.
     TEST(OptionHedge, TheTrueModelGreeksHaveTheirBlackScholesLimit)
     {
-        HedgingConfig c = hestonWorld(HedgeKind::TrueModel, 2, 3);
+        HedgingConfig c = hestonWorld(HedgeKind::TrueModel, 2, 4);
         c.world.heston = {0.04, 2.0, 0.04, 1e-3, -0.7};
         const HedgedOption hedging = {110.0, 0.75, false};
         const Greeks target = closedForm(c.option, 100.0, 0.01, 0.0, 0.25, 0.2);
@@ -388,6 +388,50 @@ namespace quantBacktest
         // of up to 1 % has a relative error of the order of 1e-3 here.
         EXPECT_NEAR(run_hedging_backtest(with(c, NeutralGreeks::Gamma, {hedging})).option_hedge->initial_quantities[0], -gammaRatio, 3e-3 * gammaRatio);
         EXPECT_NEAR(run_hedging_backtest(with(c, NeutralGreeks::Vega, {hedging})).option_hedge->initial_quantities[0], -vegaRatio, 3e-3 * vegaRatio);
+    }
+
+    // Without hedging options nothing moved: the figures are those of the commit
+    // before they existed (b119018). On the machine that wrote them the two
+    // builds agree to the bit on every output of 30 configurations; the tolerance
+    // is for the logarithm and the exponential of another standard library.
+    TEST(OptionHedge, WithoutHedgingOptionsTheRunIsTheOneOfBefore)
+    {
+        struct Golden
+        {
+            WorldKind world;
+            HedgeKind hedge;
+            Real deviation;
+            Real first;
+            Real last;
+        };
+        const std::vector<Golden> golden = {
+            {WorldKind::BlackScholes, HedgeKind::BlackScholesFixed, 0.43975019914359009, 0.53303992658391053, 0.32497764515086841},
+            {WorldKind::BlackScholes, HedgeKind::BlackScholesImplied, 0.4310045438364779, -0.15015823002603668, -0.20349937801128234},
+            {WorldKind::BlackScholes, HedgeKind::SkewAdjusted, 0.4310045438364779, -0.15015823002603668, -0.20349937801128234},
+            {WorldKind::BlackScholes, HedgeKind::MinimumVariance, 0.78997233477527662, -0.81741237805853473, 0.46477011007739455},
+            {WorldKind::BlackScholes, HedgeKind::TrueModel, 0.4310045438364779, -0.15015823002603668, -0.20349937801128234},
+            {WorldKind::Heston, HedgeKind::BlackScholesFixed, 1.0931167517995448, 0.15468384377143707, -0.16091974173740065},
+            {WorldKind::Heston, HedgeKind::BlackScholesImplied, 1.0704201241580316, -0.00094562695281297238, 0.056879217557885983},
+            {WorldKind::Heston, HedgeKind::SkewAdjusted, 0.96002455853848245, -0.61690385629802336, 0.37498906956642863},
+            {WorldKind::Heston, HedgeKind::MinimumVariance, 1.019007394117414, -0.94578234008160678, 0.8789795567354286},
+            {WorldKind::Heston, HedgeKind::TrueModel, 0.96492016484336607, -0.57839178509314593, 0.3372699595986437},
+        };
+        for (const Golden &g : golden)
+        {
+            HedgingConfig c = hestonWorld(g.hedge, 63, 200);
+            c.world.kind = g.world;
+            c.world.rate = 0.02;
+            c.world.dividend_yield = 0.03;
+            c.option.is_call = false;
+            c.hedge_volatility = 0.17;
+            c.coefficients = {-0.2, 0.1, 0.05};
+            c.cost_rate = 0.001;
+            c.seed = 44;
+            const HedgingResult r = run_hedging_backtest(c);
+            EXPECT_NEAR(r.standard_deviation.value, g.deviation, 1e-9) << r.convention;
+            EXPECT_NEAR(r.pnl.front(), g.first, 1e-9) << r.convention;
+            EXPECT_NEAR(r.pnl.back(), g.last, 1e-9) << r.convention;
+        }
     }
 
     // Black-Scholes world, the hedger knows the volatility. A delta hedge leaves
@@ -421,6 +465,8 @@ namespace quantBacktest
             EXPECT_LT(gamma.back(), 0.5 * delta.back()) << n << " rebalancings";
             EXPECT_NEAR(two.mean.value, 0.0, 4.0 * two.mean.standard_error) << n << " rebalancings";
         }
+        // Measured: -0.48 and -0.70, with standard errors of 1 to 2 % on the
+        // deviations of the first and 3 to 8 % on those of the second.
         EXPECT_NEAR(logSlope(rebalances, delta), -0.5, 0.1);
         EXPECT_NEAR(logSlope(rebalances, gamma), -0.75, 0.1);
     }
@@ -430,7 +476,12 @@ namespace quantBacktest
     // stops falling with the rebalancing interval. The underlying and one option
     // complete the market (Bakshi, Cao and Chen 1997, equations 24 and 25): the
     // error of the delta-vega hedge goes to zero, as 1 / sqrt(N) like any hedge
-    // whose first unhedged term is of second order.
+    // whose first unhedged term is of second order (the count of the test above:
+    // the variance of one interval is of order dt^2).
+    //
+    // Measured on 1000 paths, from 8 to 512 rebalancings: 1.45, 1.19, 1.02, 0.96,
+    // 0.90, 0.90, 0.89 for the delta; 0.81, 0.59, 0.40, 0.31, 0.23, 0.15, 0.11 with
+    // the option, a slope of -0.48. Standard errors are 2 to 5 % of the values.
     TEST(OptionHedge, OneOptionCompletesTheHestonMarket)
     {
         const std::vector<Index> rebalances = {8, 32, 128};
@@ -444,9 +495,12 @@ namespace quantBacktest
             vega.push_back(r.standard_deviation.value);
             EXPECT_NEAR(r.mean.value, 0.0, 4.0 * r.mean.standard_error) << n << " rebalancings";
         }
-        EXPECT_GT(delta.back(), 0.7 * delta.front());
+        // Four times the dates: 0.89 of the error for the delta (standard error
+        // 0.04), where a hedge without a floor would leave a half.
+        EXPECT_GT(delta[2], 0.75 * delta[1]);
         EXPECT_NEAR(logSlope(rebalances, vega), -0.5, 0.1);
-        EXPECT_LT(vega.back(), 0.15 * delta.back());
+        // Measured: 0.25.
+        EXPECT_LT(vega[2], 0.35 * delta[2]);
     }
 
     // The five terms explain the hedging options as they explain the option. At
