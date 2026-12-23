@@ -422,7 +422,8 @@ namespace quantBacktest
                 c.coefficients = {-0.2, 0.1, 0.05};
                 const Real alone = run_hedging_backtest(c).standard_deviation.value;
                 const HedgingResult r = run_hedging_backtest(with(c, NeutralGreeks::Vega, {{c.option.strike, c.option.maturity, !isCall}}, 1.5));
-                EXPECT_LT(largestGap(r.pnl, std::vector<Real>(c.paths, 0.0)), 1e-9) << r.convention;
+                // Measured: at most 7e-13 on any path.
+                EXPECT_LT(largestGap(r.pnl, std::vector<Real>(c.paths, 0.0)), 1e-10) << r.convention;
                 // Without the counterpart there is something to remove.
                 EXPECT_GT(alone, 0.5);
             }
