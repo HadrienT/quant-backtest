@@ -1111,6 +1111,13 @@ every trial. See [`../blueprint/README.md`](../blueprint/README.md) §5 and the 
 - **Couverture** : pente en $-1/2$ de l'erreur en fonction du nombre de
   réajustements ; P&L moyen nul quand la volatilité de couverture est la
   vraie ; signe du P&L donné par le signe de $\sigma_t^2 - \sigma_i^2$.
+- **Hedging options (issue #15)**: the P&L of every path is the one of a second
+  accounting, by gains and without a cash account; an option hedged with itself
+  leaves nothing at any date; the book has no gamma or vega left after a
+  rebalancing; the error of a delta-gamma hedge falls as $N^{-3/4}$ for a call
+  in a Black-Scholes world, and that of a delta-vega hedge at the true Greeks as
+  $1/\sqrt N$ in a Heston world, where a delta hedge stops improving; without
+  hedging options, the run is unchanged.
 - **Tests statistiques** : taille empirique des tests (Kupiec, différence de
   Sharpe) conforme à leur niveau sur données simulées sous l'hypothèse nulle.
 - **Delisting (B17)**: a position held on its delisting day is closed at the
@@ -1295,6 +1302,8 @@ la page.
 | Derman & Kamal, « When You Cannot Hedge Continuously: The Corrections of Black-Scholes », Goldman Sachs Quantitative Strategies Research Notes, 1998 ; publié dans *Risk* 12(1), 1999, sous le titre « Correcting Black-Scholes » | §11.2 |
 | Leland, « Option Pricing and Replication with Transactions Costs », *Journal of Finance* 40(5), 1985 | §11.2 |
 | Bakshi, Cao & Chen, « Empirical Performance of Alternative Option Pricing Models », *Journal of Finance* 52(5), 1997 | §11.3 |
+| Hull, *Options, Futures, and Other Derivatives*, 11th ed., Pearson, 2021, sections 19.6 and 19.8 | §11.3 |
+| Gobet & Makhlouf, "The Tracking Error Rate of the Delta-Gamma Hedging Strategy", *Mathematical Finance* 22(2), 2012 (read: the slides of the talk at the 6th Bachelier congress, 2010) | §11.3 |
 | Dumas, Fleming & Whaley, « Implied Volatility Functions: Empirical Tests », *Journal of Finance* 53(6), 1998 | §11.3 |
 | Derman, « Regimes of Volatility », *Risk*, 1999 | §11.4 |
 | Hull & White, « Optimal Delta Hedging for Options », *Journal of Banking & Finance* 82, 2017 | §11.4 |

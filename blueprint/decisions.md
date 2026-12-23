@@ -725,3 +725,41 @@ under Rule 12d2-2), but no free source gives what a holder received.
   is the S&P 500, mostly NYSE.
 - *The offer price of a merger*: no source gives it.
 
+---
+
+## ADR-023 — In the simulated world, hedging options trade at the world's price and are held to the hedged expiry
+
+**Status.** Proposed (issue #15). `docs/contract.md` changes, by additions only.
+
+**Context.** The hedging backtest of B6 hedges with the underlying only, which leaves the risk of
+volatility (companion, section 11.5). Section 11.3 asks for one or two liquid options in the hedge,
+for the vega and the gamma.
+
+**Decision.**
+- The caller declares one option per Greek to bring to zero next to the delta: gamma, vega, or both
+  (Hull, 11th edition, sections 19.6 and 19.8). Strike, maturity and type have no default.
+- **Prices are the world's, quantities are the hedger's.** A hedging option trades at the price of
+  the simulated world, plus a cost proportional to that price. Its quantity comes from the Greeks of
+  the hedger's model (`hedge`), as the delta does today. The error of the model stays in the hedge
+  and never invents a gain.
+- **No roll.** A hedging option must not expire before the hedged one. It is rebalanced on the same
+  dates, sold back at the world's price at the last one, or settled in cash if it expires on it.
+- **A hedge that cannot be built is not built in silence.** The caller gives the largest quantity of
+  a hedging option it accepts per option hedged, without default. When the Greeks to use have
+  vanished, when the two options are collinear, or beyond that quantity: an error at inception;
+  later, the quantities of the day before are kept, the delta of the whole book is still brought to
+  zero, and the date is counted (`singular_steps`, `limited_steps`).
+- A run without hedging options is unchanged, to the bit. `explanation` stays that of the hedged
+  option; the same five terms for the hedging options are in `option_hedge`.
+
+**Set aside.**
+- *Rolling a short option into the next one*: it needs a rule for the strike and the maturity of the
+  next option and adds the cost of the roll to the comparison. An option that outlives the hedged one
+  answers the question of section 11.3 without it.
+- *Capping the quantity at the limit*: the position would be neither the hedge that was asked nor a
+  trade avoided, and it would pay the cost of trading at the very dates when the ratio jumps.
+- *Closing the hedging options on such a date*: it pays the spread for a hedge that may come back at
+  the next date.
+- *Pricing the hedging options with the hedger's model*: when that model is wrong, trading at its
+  prices creates a P&L that no market would pay.
+- *Least squares over many options*: no longer a hedge that a formula of the literature defines.

@@ -105,3 +105,114 @@ def test_missing_parameters_are_refused():
     assert np.isfinite(
         qb.hedging_backtest(HESTON, hedge="true_model", **kwargs)["pnl"]
     ).all()
+
+
+OPTION_HEDGE = dict(
+    hedging_options=[{"strike": 100.0, "maturity": 0.5, "is_call": True}],
+    neutralize=["vega"],
+    max_option_position=10.0,
+    option_cost_rate=0.01,
+)
+OPTION_HEDGE_KEYS = {
+    "initial_quantities",
+    "initial_prices",
+    "largest_quantity",
+    "largest_net_gamma",
+    "largest_net_vega",
+    "singular_steps",
+    "limited_steps",
+    "share_costs",
+    "option_costs",
+    "explanation",
+    "step_error_deviation",
+}
+
+
+def test_an_option_in_the_hedge_removes_the_risk_of_volatility():
+    kwargs = dict(
+        strike=100.0, maturity=0.25, hedge="true_model", rebalances=42, paths=200
+    )
+    alone = qb.hedging_backtest(HESTON, seed=5, threads=2, **kwargs)
+    assert alone["option_hedge"] is None
+    free = qb.hedging_backtest(
+        HESTON, seed=5, threads=2, **kwargs, **{**OPTION_HEDGE, "option_cost_rate": 0}
+    )
+    # Measured: 0.95 without the option, 0.15 with it.
+    assert free["standard_deviation"]["value"] < (
+        0.3 * alone["standard_deviation"]["value"]
+    )
+    paid = qb.hedging_backtest(HESTON, seed=5, threads=2, **kwargs, **OPTION_HEDGE)
+    hedge = paid["option_hedge"]
+    assert set(hedge) == OPTION_HEDGE_KEYS
+    assert set(hedge["option_costs"]) == ESTIMATE_KEYS
+    assert set(hedge["explanation"]) == set(paid["explanation"])
+    assert hedge["initial_quantities"].shape == (1,)
+    assert hedge["initial_quantities"][0] < 0  # sold against the option bought
+    assert hedge["initial_prices"][0] > paid["premium"]
+    assert hedge["largest_quantity"] <= 10.0
+    assert hedge["largest_net_gamma"] is None  # only the vega is neutralised
+    assert hedge["largest_net_vega"] < 1e-9
+    assert hedge["option_costs"]["value"] > 0
+    assert paid["mean"]["value"] < free["mean"]["value"]
+    assert "price of the simulated world" in paid["convention"]
+    assert "maturity 0.5" in paid["convention"]
+
+
+def test_two_options_neutralise_gamma_and_vega():
+    result = qb.hedging_backtest(
+        BLACK_SCHOLES,
+        strike=100.0,
+        maturity=0.25,
+        hedge="black_scholes_implied",
+        rebalances=10,
+        paths=20,
+        seed=3,
+        hedging_options=(
+            {"strike": 95.0, "maturity": 0.5, "is_call": False},
+            {"strike": 105.0, "maturity": 1.0, "is_call": True},
+        ),
+        neutralize=("vega", "gamma"),
+        max_option_position=20,
+        option_cost_rate=0,
+    )
+    hedge = result["option_hedge"]
+    assert hedge["initial_quantities"].shape == (2,)
+    assert hedge["largest_net_gamma"] < 1e-12
+    assert hedge["largest_net_vega"] < 1e-10
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ({"neutralize": None}, "'hedging_options' need"),
+        ({"max_option_position": None}, "'hedging_options' need"),
+        ({"option_cost_rate": None}, "'hedging_options' need"),
+        ({"hedging_options": None}, "which are not given"),
+        ({"hedging_options": []}, "which are not given"),
+        ({"neutralize": "vega"}, "is a list"),
+        ({"neutralize": ["theta"]}, "unknown greek"),
+        ({"neutralize": ["vega", "vega"]}, "twice"),
+        ({"neutralize": []}, "takes 0 hedging option"),
+        ({"neutralize": ["gamma", "vega"]}, "takes 2 hedging option"),
+        ({"hedging_options": [{"strike": 100.0, "maturity": 0.5}]}, "'is_call'"),
+        ({"hedging_options": [{"strike": 100.0, "is_call": True}]}, "'maturity'"),
+        (
+            {
+                "hedging_options": [
+                    {"strike": 100.0, "maturity": 0.5, "is_call": True, "expiry": 1}
+                ]
+            },
+            "unknown key 'expiry'",
+        ),
+        (
+            {"hedging_options": [{"strike": 100.0, "maturity": 0.1, "is_call": True}]},
+            "must not expire before",
+        ),
+    ],
+)
+def test_an_incomplete_option_hedge_is_refused(change, message):
+    kwargs = dict(
+        strike=100.0, maturity=0.25, hedge="true_model", rebalances=10, paths=20, seed=3
+    )
+    with pytest.raises(qb.Error, match=message):
+        qb.hedging_backtest(BLACK_SCHOLES, **kwargs, **{**OPTION_HEDGE, **change})

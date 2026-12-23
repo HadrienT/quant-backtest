@@ -97,8 +97,10 @@ short held is bought back, `recalled`). The fees on real data wait for HadrienT/
 
 Available optimization constraints: per-asset bounds and budget, nothing else (ADR-010).
 
-The hedging backtest runs in a **simulated world** only (Black-Scholes or Heston); the version on
-historical surfaces awaits data (issue #15). **B18 is in progress** (ADR-017,
+The hedging backtest runs in a **simulated world** only (Black-Scholes or Heston), with the
+underlying and, since issue #15, one or two options that neutralise the gamma, the vega or both
+(ADR-023, proposed: they trade at the world's price, never expire before the hedged option and are
+never rolled); the version on historical surfaces awaits data (issue #15). **B18 is in progress** (ADR-017,
 [`blueprint/wp/B18-option-strategies.md`](blueprint/wp/B18-option-strategies.md) §5): lot 1 gives
 `option_strategy()` in `hedging/`, an option book on one root of European, cash-settled index
 options over a historical chain (marks at the mid or at the model, fills at a declared fraction of
