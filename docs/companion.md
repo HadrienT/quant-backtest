@@ -775,12 +775,13 @@ dynamique.
 > **Step 3 with options, measured in the simulated world (issue #15, ADR-023).**
 > An illustration on simulated paths, where the truth is known; it says nothing
 > of a market. The option is the three-month at-the-money call of the note of
-> §11.5, in the same two worlds (rate 1 %), hedged daily (63 dates) over 4 000 paths. The hedging
-> options are the six-month call of the same strike and, when there are two, the
-> one-year call as well. They trade at the price of the world; at most 10 of each
-> are held per option hedged. "With costs" is 0.02 % of the spot on the shares
-> and 1 % of the price on the options, chosen for the example. Standard deviation
-> of the P&L, its standard error in brackets, and the mean P&L with costs:
+> §11.5, in the same two worlds (rate 1 %), hedged daily (63 dates) over 4 000
+> paths. The hedging options are the six-month call of the same strike and, when
+> there are two, the one-year call as well. They trade at the price of the world;
+> at most 10 of each are held per option hedged, a limit met on less than 1 % of
+> the dates. "With costs" is 0.02 % of the spot on the shares and 1 % of the price
+> on the options, chosen for the example. Standard deviation of the P&L, its
+> standard error in brackets, and the mean P&L with costs:
 >
 > | World, Greeks of the hedger | Neutralised | No cost | With costs | Mean, with costs |
 > |---|---|---|---|---|
@@ -800,8 +801,9 @@ dynamique.
 > - *The right second option depends on the risk.* With a constant volatility,
 >   what is left is gamma, and neutralising it divides the error by six. With a
 >   stochastic volatility, what is left is vega: neutralising it divides the
->   error by three, and neutralising the gamma alone **raises** it, because the
->   1.4 longer options it sells carry more vega than the option bought.
+>   error by 2.6 at Black-Scholes Greeks and by 3 at the true ones, and
+>   neutralising the gamma alone **raises** it, because the 1.4 longer options it
+>   sells carry more vega than the option bought.
 > - *The error converges only when the instruments span the risks.* The
 >   delta-gamma error in the Black-Scholes world falls as $N^{-3/4}$ (measured
 >   −0.70 from 8 to 256 dates; the exponent is derived in `testOptionHedge.cpp`).
@@ -809,7 +811,8 @@ dynamique.
 >   and 0.89 for 128, 256 and 512 dates), while that of the delta-vega hedge at
 >   the true Greeks keeps falling as $1/\sqrt N$: 0.23, 0.15 and 0.11. At
 >   Black-Scholes Greeks it slows down (0.32 and 0.25 for 128 and 512 dates): the
->   error of the model remains.
+>   error of the model remains. The Heston runs of this paragraph have 1 000
+>   paths, and standard errors of 2 to 5 % of the values.
 > - *Gamma is dear to neutralise.* Near expiry its ratio jumps, up to 8 options
 >   sold for one held, and each change pays the spread: at 1 % of the price, the
 >   gamma hedge costs 0.50 for a premium of 4.11, the vega hedge 0.12.
