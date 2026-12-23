@@ -971,7 +971,8 @@ namespace
         return out;
     }
 
-    py::list toReasons(const std::vector<qb::RebalanceReason> &reasons)
+    // `pairs`: the reasons of a portfolio of pairs, which name two assets.
+    py::list toReasons(const std::vector<qb::RebalanceReason> &reasons, bool pairs)
     {
         py::list out;
         for (const qb::RebalanceReason &r : reasons)
@@ -981,8 +982,101 @@ namespace
             item["asset"] = r.asset == qb::npos ? py::object(py::none()) : py::object(py::int_(r.asset));
             item["observed"] = r.observed;
             item["limit"] = r.limit;
+            if (pairs)
+            {
+                item["other"] = r.other == qb::npos ? py::object(py::none()) : py::object(py::int_(r.other));
+            }
             out.append(item);
         }
+        return out;
+    }
+
+    // Dates of which some do not exist: NaT.
+    py::object fromDates(const std::vector<std::optional<qb::Date>> &dates)
+    {
+        py::array_t<std::int64_t> days(static_cast<py::ssize_t>(dates.size()));
+        for (std::size_t k = 0; k < dates.size(); ++k)
+        {
+            days.mutable_at(static_cast<py::ssize_t>(k)) = dates[k] ? static_cast<std::int64_t>(*dates[k]) : std::numeric_limits<std::int64_t>::min();
+        }
+        return days.attr("astype")("datetime64[D]");
+    }
+
+    // One row per pair: its formation date, its two assets, their distance and
+    // the standard deviation of the difference of their indices.
+    template <class T>
+    py::dict toPairTable(const std::vector<T> &pairs)
+    {
+        const std::size_t n = pairs.size();
+        std::vector<qb::Date> formed(n);
+        py::array_t<std::int64_t> asset(static_cast<py::ssize_t>(n));
+        py::array_t<std::int64_t> other(static_cast<py::ssize_t>(n));
+        std::vector<double> distance(n);
+        std::vector<double> sigma(n);
+        for (std::size_t k = 0; k < n; ++k)
+        {
+            formed[k] = pairs[k].formed;
+            asset.mutable_at(static_cast<py::ssize_t>(k)) = static_cast<std::int64_t>(pairs[k].pair.first);
+            other.mutable_at(static_cast<py::ssize_t>(k)) = static_cast<std::int64_t>(pairs[k].pair.second);
+            distance[k] = pairs[k].pair.distance;
+            sigma[k] = pairs[k].pair.sigma;
+        }
+        py::dict out;
+        out["formed"] = fromDates(formed);
+        out["asset"] = asset;
+        out["other"] = other;
+        out["distance"] = toArray(distance);
+        out["sigma"] = toArray(sigma);
+        return out;
+    }
+
+    // Every pair of a run, and its positions: `openings` has one row for each,
+    // `pair` being the row of its pair.
+    py::dict toPairs(const std::vector<qb::PairRecord> &pairs)
+    {
+        std::vector<std::int64_t> pair;
+        std::vector<std::int64_t> side;
+        std::vector<std::optional<qb::Date>> opened;
+        std::vector<std::optional<qb::Date>> closed;
+        py::list cause;
+        for (std::size_t k = 0; k < pairs.size(); ++k)
+        {
+            for (const qb::PairOpening &o : pairs[k].openings)
+            {
+                pair.push_back(static_cast<std::int64_t>(k));
+                side.push_back(o.side);
+                opened.emplace_back(o.opened);
+                closed.push_back(o.closed);
+                cause.append(o.closed ? py::object(py::str(qb::cause_name(o.cause))) : py::object(py::none()));
+            }
+        }
+        py::dict openings;
+        openings["pair"] = py::array_t<std::int64_t>(static_cast<py::ssize_t>(pair.size()), pair.data());
+        openings["side"] = py::array_t<std::int64_t>(static_cast<py::ssize_t>(side.size()), side.data());
+        openings["opened"] = fromDates(opened);
+        openings["closed"] = fromDates(closed);
+        openings["cause"] = cause;
+        py::dict out = toPairTable(pairs);
+        out["openings"] = openings;
+        return out;
+    }
+
+    // The pairs that can trade on the day of a decision.
+    py::dict toPairs(const std::vector<qb::LivePair> &pairs)
+    {
+        std::vector<std::int64_t> side;
+        std::vector<std::optional<qb::Date>> opened;
+        std::vector<double> spread;
+        for (const qb::LivePair &p : pairs)
+        {
+            side.push_back(p.side);
+            opened.push_back(p.opened);
+            spread.push_back(p.spread);
+        }
+        py::dict out = toPairTable(pairs);
+        out["side"] = py::array_t<std::int64_t>(static_cast<py::ssize_t>(side.size()), side.data());
+        out["opened"] = fromDates(opened);
+        out["spread"] = toArray(spread);
         return out;
     }
 
@@ -1071,7 +1165,12 @@ namespace
             runs = qb::run_with_comparisons(market, allocation, backtest, control.get(), book ? &*book : nullptr);
         }
 
-        const py::dict conventions = toConventions(runs.strategy.conventions, runs.description);
+        const bool pairs = allocation.pairs.has_value();
+        py::dict conventions = toConventions(runs.strategy.conventions, runs.description);
+        if (!runs.buy_and_hold_omitted.empty())
+        {
+            conventions["buy_and_hold"] = runs.buy_and_hold_omitted;
+        }
         const py::list quality = toQuality(runs.strategy.quality);
 
         const std::size_t rebalancings = runs.allocations.size();
@@ -1084,7 +1183,7 @@ namespace
         for (std::size_t k = 0; k < rebalancings; ++k)
         {
             const qb::AllocationRecord &record = runs.allocations[k];
-            reasons.append(toReasons(record.reasons));
+            reasons.append(toReasons(record.reasons, pairs));
             allocationDates[k] = record.date;
             weights.insert(weights.end(), record.weights.begin(), record.weights.end());
             inSample[k] = record.in_sample_sharpe;
@@ -1125,10 +1224,14 @@ namespace
         py::dict out;
         out["strategy"] = toDict(runs.strategy);
         out["equal_weight"] = toDict(runs.equal_weight);
-        out["buy_and_hold"] = toDict(runs.buy_and_hold);
+        out["buy_and_hold"] = runs.buy_and_hold ? py::object(toDict(*runs.buy_and_hold)) : py::object(py::none());
         out["gross"] = runs.gross ? py::object(toDict(*runs.gross)) : py::object(py::none());
         out["cost_summary"] = costSummary;
         out["allocations"] = allocations;
+        if (pairs)
+        {
+            out["pairs"] = toPairs(runs.pairs);
+        }
         out["undefined_days"] = toUndefined(runs.undefined_days, allocation.on_undefined);
         out["conventions"] = conventions;
         out["quality"] = quality;
@@ -1208,8 +1311,9 @@ namespace
 
     // The parameters are in the order of the py::arg list at the bottom.
     // The decision at one date, as decision_at and decide_strategy return it.
-    py::dict decisionOutput(const qb::DecisionAt &d, const std::vector<qb::Date> &all, const py::object &assets, qb::OnUndefined rule)
+    py::dict decisionOutput(const qb::DecisionAt &d, const std::vector<qb::Date> &all, const py::object &assets, const qb::AllocationConfig &allocation)
     {
+        const bool pairs = allocation.pairs.has_value();
         const py::list names = columnNames(d.columns, assets, d.held.size());
         const bool named = !assets.is_none() || !d.columns.empty();
         py::dict out;
@@ -1232,7 +1336,7 @@ namespace
             out["weights"] = toArray(r.weights);
             out["weights_by_asset"] = byAsset(r.weights, names, named);
             out["untouched"] = untouched;
-            out["reasons"] = toReasons(r.reasons);
+            out["reasons"] = toReasons(r.reasons, pairs);
             out["eligible"] = r.eligible;
             out["in_sample_sharpe"] = r.in_sample_sharpe;
             out["shrinkage"] = r.shrinkage;
@@ -1244,6 +1348,10 @@ namespace
                 out[key] = py::none();
             }
             out["reasons"] = py::list();
+        }
+        if (pairs)
+        {
+            out["pairs"] = toPairs(d.pairs);
         }
         // Sized at the decision close (issue #45): the shares or contracts to
         // hold once executed, one per column of 'close' (a contract, not a
@@ -1276,7 +1384,7 @@ namespace
                                   qb::format_date(all.front()) + ": the state of its calendar and of its triggers is that of the backtest on that day";
         out["conventions"] = conventions;
         out["quality"] = toQuality(d.run.quality);
-        out["undefined_days"] = toUndefined(d.undefined_days, rule);
+        out["undefined_days"] = toUndefined(d.undefined_days, allocation.on_undefined);
         const qb::BuildInfo &b = qb::build_info();
         py::dict info;
         info["version"] = std::string(b.version);
@@ -1341,7 +1449,7 @@ namespace
             d = qb::decide_at(setup.market, allocation, setup.backtest, control.get(), book ? &*book : nullptr);
         }
 
-        return decisionOutput(d, all, assets, allocation.on_undefined);
+        return decisionOutput(d, all, assets, allocation);
     }
 
     // ---- Validation: a table of returns, one column per configuration ----
@@ -3121,7 +3229,7 @@ namespace
             const py::gil_scoped_release release;
             d = qb::decide_at(setup.market, plan.allocation, setup.backtest, control.get(), book ? &*book : nullptr);
         }
-        py::dict out = decisionOutput(d, all, assets, plan.allocation.on_undefined);
+        py::dict out = decisionOutput(d, all, assets, plan.allocation);
         stamp(out, v, plan);
         return out;
     }
@@ -3426,7 +3534,12 @@ PYBIND11_MODULE(quantbacktest, m)
           "on the decision day, and conventions['factors'] says from when it is stale. groups: {name: int array (assets,)\n"
           "or (dates, assets), negative for no group}, the row of a day being the\n"
           "classification in force at its close. fundamentals: {name: (assets, filed dates, values)}, a value\n"
-          "being read only from its filing date on.");
+          "being read only from its filing date on.\n\n"
+          "For a portfolio pairs_distance, buy_and_hold is None (conventions['buy_and_hold'] says\n"
+          "why), a reason has a key other, the second asset of its pair, and the result a key\n"
+          "pairs, a dict of arrays with one row per pair: formed, asset, other, distance, sigma, and\n"
+          "openings, a dict of arrays with one row per position: pair (its row), side (+1: long\n"
+          "asset, short other), opened, closed (NaT while open), cause.");
 
     m.def("decide_strategy", &decideStrategy,
           py::arg("script"), py::arg("dates"), py::arg("close"),
@@ -3442,7 +3555,9 @@ PYBIND11_MODULE(quantbacktest, m)
           "The decision of a strategy script after the close of as_of, as decision_at gives it\n"
           "for a built-in method, plus fingerprint, canonical, read_back and warm_up: the rows\n"
           "after as_of, of the prices and of the tables of the script, are cut before they\n"
-          "reach the engine.");
+          "reach the engine. For a portfolio pairs_distance, also pairs: the pairs that can\n"
+          "trade after that close (formed, asset, other, distance, sigma, side, opened, spread:\n"
+          "the difference of the two indices, in standard deviations).");
 
     m.def("fingerprint", &fingerprint,
           "SHA-256 of the given numpy arrays (type, shape and bytes, in order), as 64\n"

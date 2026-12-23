@@ -620,7 +620,7 @@ namespace quantBacktest
         ASSERT_EQ(runs.columns.size(), 2u);
         ASSERT_EQ(runs.allocations.front().weights.size(), 2u);
         // The buy and hold of a product rolls too.
-        EXPECT_EQ(count(runs.buy_and_hold, OrderStatus::Expired), 0u);
+        EXPECT_EQ(count(*runs.buy_and_hold, OrderStatus::Expired), 0u);
         // A market with futures needs its book.
         EXPECT_THROW(run_with_comparisons(data, allocation, c), Error);
     }

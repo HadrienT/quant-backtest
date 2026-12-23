@@ -96,6 +96,36 @@ namespace quantBacktest
             bool done_ = false;
         };
 
+        // The comparison of a portfolio of pairs: the assets that could be
+        // matched on each formation day, in equal weights until the next one.
+        // Nothing is held before the first formation, nor after one that finds
+        // no asset.
+        class EqualWeightOfEligible final : public Strategy
+        {
+          public:
+            EqualWeightOfEligible(const PairsConfig &pairs, const CalendarSchedule &calendar)
+                : pairs_(pairs), calendar_(calendar) {}
+
+            void decide(const MarketView &market, const BookView &, Decision &decision) override
+            {
+                if (!forms_pairs(market, pairs_, calendar_))
+                {
+                    return;
+                }
+                const std::vector<Index> eligible = formation_eligible(market, pairs_);
+                decision.kind = DecisionKind::TargetWeights;
+                decision.values.assign(market.assets(), 0.0);
+                for (const Index i : eligible)
+                {
+                    decision.values[i] = 1.0 / static_cast<Real>(eligible.size());
+                }
+            }
+
+          private:
+            PairsConfig pairs_;
+            CalendarSchedule calendar_;
+        };
+
     } // namespace
 
     void AssetSelection::signal(const MarketView &, std::span<const std::uint8_t>, SignalDay &) const
@@ -1434,7 +1464,9 @@ namespace quantBacktest
         {
             out.columns = roots->columns();
         }
-        const double runs = backtest.costs != nullptr ? 4.0 : 3.0;
+        const bool pairs = allocation.pairs.has_value();
+        const double runs = (backtest.costs != nullptr ? 4.0 : 3.0) - (pairs ? 1.0 : 0.0);
+        double done = 1.0;
         AllocationStrategy strategy(allocation);
         out.description = strategy.describe();
         out.strategy = run_strategy(market, strategy, roots.get(), backtest, share(control, 0.0, 1.0 / runs));
@@ -1446,22 +1478,32 @@ namespace quantBacktest
         BacktestConfig again = backtest;
         again.data_already_checked = true;
 
-        AllocationConfig equal = allocation;
-        equal.method = AllocationMethod::EqualWeight;
-        equal.min_weight = 0.0;
-        equal.max_weight = 1.0;
-        equal.selection.reset();
-        equal.short_leg = false;
-        equal.neutral = Neutrality{};
-        equal.max_gross.reset();
-        equal.leg_beta.reset();
-        equal.cohorts = 1;
-        AllocationStrategy equalWeight(equal);
-        out.equal_weight = run_strategy(market, equalWeight, roots.get(), again, share(control, 1.0 / runs, 1.0 / runs));
+        if (pairs)
+        {
+            EqualWeightOfEligible equalWeight(*allocation.pairs, allocation.rebalancing.calendar);
+            out.equal_weight = run_strategy(market, equalWeight, nullptr, again, share(control, done++ / runs, 1.0 / runs));
+            out.buy_and_hold_omitted = "not given: the first decision of a portfolio of pairs is the first pair to open, two legs of a small part of the "
+                                       "capital, and holding it would compare nothing";
+        }
+        else
+        {
+            AllocationConfig equal = allocation;
+            equal.method = AllocationMethod::EqualWeight;
+            equal.min_weight = 0.0;
+            equal.max_weight = 1.0;
+            equal.selection.reset();
+            equal.short_leg = false;
+            equal.neutral = Neutrality{};
+            equal.max_gross.reset();
+            equal.leg_beta.reset();
+            equal.cohorts = 1;
+            AllocationStrategy equalWeight(equal);
+            out.equal_weight = run_strategy(market, equalWeight, roots.get(), again, share(control, done++ / runs, 1.0 / runs));
 
-        AllocationStrategy first(allocation);
-        FirstDecisionOnly hold(first);
-        out.buy_and_hold = run_strategy(market, hold, roots.get(), again, share(control, 2.0 / runs, 1.0 / runs));
+            AllocationStrategy first(allocation);
+            FirstDecisionOnly hold(first);
+            out.buy_and_hold = run_strategy(market, hold, roots.get(), again, share(control, done++ / runs, 1.0 / runs));
+        }
 
         if (backtest.costs != nullptr)
         {
@@ -1470,7 +1512,7 @@ namespace quantBacktest
             const ProportionalCost free(0.0);
             again.costs = &free;
             AllocationStrategy gross(allocation);
-            out.gross = run_strategy(market, gross, roots.get(), again, share(control, 3.0 / runs, 1.0 / runs));
+            out.gross = run_strategy(market, gross, roots.get(), again, share(control, done / runs, 1.0 / runs));
         }
         control.report(1.0);
         return out;

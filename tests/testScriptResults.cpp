@@ -264,7 +264,7 @@ namespace quantBacktest::script
                 digest.add(runs.strategy);
                 digest.add(runs.allocations);
                 digest.add(runs.equal_weight);
-                digest.add(runs.buy_and_hold);
+                digest.add(*runs.buy_and_hold);
                 digest.add(*runs.gross);
             }
             const auto expected = pinned.find(name);

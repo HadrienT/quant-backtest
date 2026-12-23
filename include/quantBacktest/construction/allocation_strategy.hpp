@@ -366,8 +366,11 @@ namespace quantBacktest
     /// the same costs:
     ///
     /// - the equal-weight portfolio, rebalanced on the same days, over every
-    ///   asset that can be held (the selection of a script left out);
-    /// - buy and hold of the strategy's first weights.
+    ///   asset that can be held (the selection of a script left out); for
+    ///   pairs_distance, over the assets eligible for formation, from the
+    ///   first formation date on;
+    /// - buy and hold of the strategy's first weights; not for pairs_distance,
+    ///   whose first decision is the first pair to open (ADR-022, choice 9).
     ///
     /// - the strategy itself without costs, when it has costs.
     ///
@@ -377,7 +380,10 @@ namespace quantBacktest
         BacktestResult strategy;
         std::vector<AllocationRecord> allocations;
         BacktestResult equal_weight;
-        BacktestResult buy_and_hold;
+        /// Absent when it would compare nothing: `buy_and_hold_omitted` then
+        /// says why.
+        std::optional<BacktestResult> buy_and_hold;
+        std::string buy_and_hold_omitted;
         /// The strategy again with no transaction cost at all: gross and net
         /// side by side (section 5.2). Absent when the run had no cost.
         std::optional<BacktestResult> gross;

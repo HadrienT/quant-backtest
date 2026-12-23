@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include "quantBacktest/construction/allocation_strategy.hpp"
+#include "quantBacktest/construction/grid.hpp"
 #include "quantBacktest/construction/pairs.hpp"
 #include "quantBacktest/core/error.hpp"
 #include "quantBacktest/costs/cost_model.hpp"
@@ -975,6 +976,10 @@ namespace quantBacktest
                                                              std::none_of(r.journal.begin(), r.journal.end(), [&](const OrderRecord &next)
                                                                           { return next.asset == o.asset && next.decision_date > o.decision_date &&
                                                                                    next.decision_date <= o.decision_date + 7; }); });
+                    if (order == r.journal.end())
+                    {
+                        throw Error("no order to leave without a quote: change the seed of the market");
+                    }
                     const auto day = std::find(market.m.dates.begin(), market.m.dates.end(), order->execution_date);
                     market.close(static_cast<Index>(day - market.m.dates.begin()), order->asset) = NaN;
                 }
@@ -1657,6 +1662,84 @@ namespace quantBacktest
             EXPECT_NE(text.find(what), std::string::npos) << what << "\n"
                                                           << text;
         }
+    }
+
+    // Acceptance test 17, the part of the engine: the comparisons of the run.
+    TEST(PairsStrategy, TheComparisonsOfTheRun)
+    {
+        Eventful e = quiet();
+        const MarketData data = e.market.data();
+        const EventIndex events(data);
+        const ProportionalCost cost(0.001);
+        const AllocationConfig config = allocation(e.pairs, e.calendar);
+        std::vector<double> progress;
+        RunControl control;
+        control.progress = [&](double fraction)
+        { progress.push_back(fraction); };
+        const ComparedRuns runs = run_with_comparisons(data, config, backtest(ExecutionTiming::NextClose, 0, &cost), control);
+        EXPECT_TRUE(std::is_sorted(progress.begin(), progress.end()));
+        EXPECT_DOUBLE_EQ(progress.back(), 1.0);
+
+        EXPECT_FALSE(runs.buy_and_hold.has_value());
+        EXPECT_FALSE(runs.buy_and_hold_omitted.empty());
+        ASSERT_GT(runs.pairs.size(), 30u);
+
+        // Equal weight: 1/n of each eligible asset, from the first formation
+        // on; day 1 of its book is the day after it.
+        std::set<Date> traded;
+        for (const OrderRecord &o : runs.equal_weight.journal)
+        {
+            traded.insert(o.decision_date);
+        }
+        std::set<Date> formations;
+        for (Index t = 30; t + 1 < e.market.m.days; t += 12)
+        {
+            formations.insert(data.dates[t]);
+        }
+        EXPECT_EQ(traded, formations);
+        for (Index t = 0; t <= 30; ++t)
+        {
+            EXPECT_EQ(runs.equal_weight.value[t], 1e6);
+        }
+        for (Index i = 0; i < data.assets; ++i)
+        {
+            EXPECT_NEAR(runs.equal_weight.shares[31 * data.assets + i] * e.market.close(31, i) / runs.equal_weight.value[31], 0.125, 1e-12);
+        }
+
+        // Gross: the same decisions, without the costs.
+        ASSERT_TRUE(runs.gross.has_value());
+        ASSERT_EQ(runs.gross->journal.size(), runs.strategy.journal.size());
+        for (Index k = 0; k < runs.strategy.journal.size(); ++k)
+        {
+            EXPECT_EQ(runs.gross->journal[k].decision_date, runs.strategy.journal[k].decision_date);
+            EXPECT_EQ(runs.gross->journal[k].asset, runs.strategy.journal[k].asset);
+        }
+        EXPECT_GT(runs.gross->value.back(), runs.strategy.value.back());
+
+        // The same whatever the number of threads.
+        const std::vector<AllocationConfig> same(8, config);
+        const GridResult one = run_allocation_grid(data, same, backtest(), 1);
+        const GridResult eight = run_allocation_grid(data, same, backtest(), 8);
+        EXPECT_TRUE(sameWeights(one.returns, eight.returns));
+        for (Index m = 1; m < 8; ++m)
+        {
+            EXPECT_TRUE(sameBits(eight.final_values[0], eight.final_values[m]));
+        }
+    }
+
+    // An asset outside the universe on a formation day is not in the
+    // comparison until the next one.
+    TEST(PairsStrategy, TheEqualWeightComparisonFollowsTheEligibleAssets)
+    {
+        Eventful e = quiet();
+        e.market.m.universe[e.market.m.at(42, 6)] = 0;
+        const ComparedRuns runs = run_with_comparisons(e.market.data(), allocation(e.pairs, e.calendar), backtest());
+        const auto weight = [&](Index t, Index i)
+        { return runs.equal_weight.shares[t * 8 + i] * e.market.close(t, i) / runs.equal_weight.value[t]; };
+        EXPECT_NEAR(weight(31, 6), 1.0 / 8.0, 1e-12);
+        EXPECT_EQ(weight(43, 6), 0.0);
+        EXPECT_NEAR(weight(43, 0), 1.0 / 7.0, 1e-12);
+        EXPECT_NEAR(weight(55, 6), 1.0 / 8.0, 1e-12);
     }
 
 } // namespace quantBacktest
