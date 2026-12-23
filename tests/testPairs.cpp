@@ -590,6 +590,10 @@ namespace quantBacktest
             const bool present = std::any_of(without.begin(), without.end(), [](const FormedPair &p)
                                              { return p.first == 3; });
             EXPECT_EQ(present, day == 2) << day;
+            const MarketData data = m.data();
+            const EventIndex events(data);
+            const std::vector<Index> eligible = formation_eligible(MarketView(data, events, 63), tradingDays(60, 1, 12, 2.0));
+            EXPECT_EQ(std::count(eligible.begin(), eligible.end(), Index{3}), day == 2 ? 1 : 0) << day;
             expectPairs(without, pairsByHand(m, 3, 63, 12));
             m.close[m.at(day, 3)] = close;
         }
@@ -1368,35 +1372,41 @@ namespace quantBacktest
     // its short leg can be borrowed.
     TEST(PairsStrategy, AReversalWaitsForItsShortLeg)
     {
-        Planted p;
-        for (Index k = 1; k <= Planted::Every; ++k)
+        // Short the first asset then long it, and the other way round.
+        for (const Real sign : {1.0, -1.0})
         {
-            p.trade(k, k < 4 ? 2.5 : -2.5);
-        }
-        const Index reversal = Planted::Formed + 4;
-        const AllocationConfig config = allocation(tradingDays(20, 1, 1, 2.0), p.calendar());
-        {
+            Planted p;
+            for (Index k = 1; k <= Planted::Every; ++k)
+            {
+                p.trade(k, sign * (k < 4 ? 2.5 : -2.5));
+            }
+            const Index reversal = Planted::Formed + 4;
+            const AllocationConfig config = allocation(tradingDays(20, 1, 1, 2.0), p.calendar());
+            {
+                Watched strategy(config);
+                (void)run_backtest(p.market.data(), strategy, backtest());
+                EXPECT_TRUE(sameWeights(strategy.decisions[reversal], {sign, -sign}));
+                const std::vector<RebalanceReason> &reasons = strategy.inner.history()[1].reasons;
+                ASSERT_EQ(reasons.size(), 2u);
+                EXPECT_EQ(reasons[0].cause, RebalanceCause::PairClosed);
+                EXPECT_EQ(reasons[0].limit, 0.0);
+                EXPECT_EQ(reasons[1].cause, RebalanceCause::PairOpened);
+                EXPECT_EQ(reasons[1].asset, 0u);
+                EXPECT_EQ(reasons[1].other, 1u);
+                EXPECT_EQ(reasons[1].limit, -2.0 * sign);
+                EXPECT_NEAR(reasons[1].observed, -2.5 * sign, 1e-12);
+            }
+            const Index shorted = sign > 0.0 ? 1 : 0;
+            p.market.fees[p.market.m.at(reversal, shorted)] = NaN;
+            p.market.fees[p.market.m.at(reversal + 1, shorted)] = NaN;
             Watched strategy(config);
             (void)run_backtest(p.market.data(), strategy, backtest());
-            EXPECT_TRUE(sameWeights(strategy.decisions[reversal], {1.0, -1.0}));
-            const std::vector<RebalanceReason> &reasons = strategy.inner.history()[1].reasons;
-            ASSERT_EQ(reasons.size(), 2u);
-            EXPECT_EQ(reasons[0].cause, RebalanceCause::PairClosed);
-            EXPECT_EQ(reasons[0].limit, 0.0);
-            EXPECT_EQ(reasons[1].cause, RebalanceCause::PairOpened);
-            EXPECT_EQ(reasons[1].asset, 0u);
-            EXPECT_EQ(reasons[1].other, 1u);
-            EXPECT_EQ(reasons[1].limit, -2.0);
-            EXPECT_NEAR(reasons[1].observed, -2.5, 1e-12);
+            EXPECT_TRUE(sameWeights(strategy.decisions[reversal], {0.0, 0.0}));
+            ASSERT_EQ(strategy.live[reversal].size(), 1u);
+            ASSERT_EQ(strategy.live[reversal + 1].size(), 1u);
+            EXPECT_EQ(strategy.live[reversal + 1].front().side, 0);
+            EXPECT_TRUE(sameWeights(strategy.decisions[reversal + 2], {sign, -sign}));
         }
-        p.market.fees[p.market.m.at(reversal, 1)] = NaN;
-        p.market.fees[p.market.m.at(reversal + 1, 1)] = NaN;
-        Watched strategy(config);
-        (void)run_backtest(p.market.data(), strategy, backtest());
-        EXPECT_TRUE(sameWeights(strategy.decisions[reversal], {0.0, 0.0}));
-        EXPECT_EQ(strategy.live[reversal].size(), 1u);
-        EXPECT_EQ(strategy.live[reversal + 1].front().side, 0);
-        EXPECT_TRUE(sameWeights(strategy.decisions[reversal + 2], {1.0, -1.0}));
     }
 
     // Acceptance test 14: the book reaches the target although the engine
