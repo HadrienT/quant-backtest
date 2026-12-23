@@ -774,5 +774,6 @@ for the vega and the gamma.
 - *Refusing a hedging option of the other type with the minimum-variance delta*: safe, but it forbids
   the put that a desk would use against a call, for a correction that parity gives exactly.
 - *One set of coefficients per type, given by the caller*: closer to the article, and more to
-  estimate; in a simulated world the two sets describe the same volatility and would agree by parity.
+  estimate. In a simulated world parity holds exactly and links the two sets, so a second one would
+  bring only its own estimation error.
 - *Least squares over many options*: no longer a hedge that a formula of the literature defines.
