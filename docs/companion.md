@@ -817,8 +817,9 @@ dynamique.
 >   at the money, summing the squared gammas over the 63 dates gives 0.81 of the
 >   error of the delta hedge (derived here); the table has 0.78.
 > - *The error converges only when the instruments span the risks.* The
->   delta-gamma error in the Black-Scholes world falls as $N^{-3/4}$ (measured
->   −0.70 from 8 to 256 dates; the exponent is derived in `testOptionHedge.cpp`).
+>   delta-gamma error in the Black-Scholes world falls as $N^{-3/4}$ in the limit
+>   (derived in `testOptionHedge.cpp`); from 8 to 256 dates the slope is a little
+>   flatter, −0.69 on average over 80 seeds.
 >   In the Heston world, the error of the true delta stops near 0.89 (0.90, 0.90
 >   and 0.89 for 128, 256 and 512 dates), while that of the delta-vega hedge at
 >   the true Greeks keeps falling as $1/\sqrt N$: 0.23, 0.15 and 0.11. At

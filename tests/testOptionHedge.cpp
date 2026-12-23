@@ -581,10 +581,11 @@ namespace quantBacktest
             EXPECT_LT(gamma.back(), 0.5 * delta.back()) << n << " rebalancings";
             EXPECT_NEAR(two.mean.value, 0.0, 4.0 * two.mean.standard_error) << n << " rebalancings";
         }
-        // Measured with this seed: -0.48 and -0.70. Over 40 seeds the second has
-        // a mean of -0.68 and a standard deviation of 0.02: at these sizes the
-        // slope is flatter than its limit of -3/4, and one seed in 40 leaves the
-        // interval. The seed is fixed.
+        // Measured with this seed, which is fixed: -0.48 and -0.70. Over two
+        // sets of 40 seeds the second has a mean of -0.68 and -0.69, and a
+        // standard deviation of 0.02 and 0.01: at these sizes the slope is
+        // flatter than its limit of -3/4, and one of the 80 seeds leaves the
+        // interval below.
         EXPECT_NEAR(logSlope(rebalances, delta), -0.5, 0.1);
         EXPECT_NEAR(logSlope(rebalances, gamma), -0.75, 0.1);
     }
