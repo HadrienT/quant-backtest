@@ -770,6 +770,16 @@ namespace quantBacktest
             (void)run_backtest(cut.data(), early, c);
             EXPECT_EQ(early.seen, (std::vector<Assets>{{}, {}, {0}, {}}));
         }
+        // A new order that finds its target already held leaves nothing to
+        // send again.
+        {
+            const std::vector<Real> given_up = {NaN, NaN, 0.2, NaN, NaN, NaN, 0.0, NaN};
+            Scheduled scheduled(given_up, m.assets);
+            Observed strategy(scheduled);
+            const BacktestResult r = run_backtest(m.data(), strategy, config());
+            EXPECT_EQ(r.journal.size(), 1u);
+            EXPECT_EQ(strategy.seen, (std::vector<Assets>{{}, {}, {0}, {0}, {}, {}, {}, {}, {}}));
+        }
         // A target already held asks for nothing, even without a quote.
         {
             const std::vector<Real> zero = {NaN, NaN, 0.0, NaN};
