@@ -95,6 +95,19 @@ namespace quantBacktest
         Real c = 0.0;
     };
 
+    /// The Greeks that options bring to zero at each rebalancing, next to the
+    /// delta, which the underlying brings to zero (Hull, "Options, Futures, and
+    /// Other Derivatives", 11th edition, sections 19.6 and 19.8). One hedging
+    /// option is needed for each.
+    enum class NeutralGreeks
+    {
+        /// Delta only: no hedging option.
+        None,
+        Gamma,
+        Vega,
+        GammaVega,
+    };
+
     struct HedgingConfig
     {
         SimulatedWorld world;
@@ -102,7 +115,9 @@ namespace quantBacktest
         HedgeKind hedge = HedgeKind::BlackScholesImplied;
         /// For BlackScholesFixed only.
         Real hedge_volatility = 0.0;
-        /// For MinimumVariance only.
+        /// For MinimumVariance only, estimated on options of the type (call or
+        /// put) of the hedged one. A hedging option of the other type is
+        /// corrected at the delta of its counterpart by put-call parity.
         MinimumVarianceCoefficients coefficients;
         /// Number of rebalancings over the life of the option, equally
         /// spaced: 252 a year is daily.
@@ -114,6 +129,25 @@ namespace quantBacktest
         /// Proportional cost of each trade in the underlying.
         Real cost_rate = 0.0;
         Real confidence = 0.95;
+
+        /// Options held against the hedged one, as many as `neutralize` has
+        /// Greeks. They trade at the price of the simulated world, whatever the
+        /// hedger's model; the quantities come from the Greeks of the hedger's
+        /// model, `hedge`. A Black-Scholes hedger reads the implied volatility
+        /// of each option: neutralising its vega assumes that they all move by
+        /// the same amount (Hull, section 19.8), which a Heston world does not
+        /// do. None may expire before the hedged option: they are
+        /// held until then, sold back at that date (or settled if they expire
+        /// on it), and never rolled.
+        std::vector<HedgedOption> hedging_options;
+        NeutralGreeks neutralize = NeutralGreeks::None;
+        /// Largest quantity of one hedging option held for one option hedged.
+        /// To be given with hedging options. A rebalancing that would need more
+        /// keeps the quantities of the day before, and is counted.
+        Real max_option_position = 0.0;
+        /// Cost of each trade in a hedging option, as a fraction of its price:
+        /// half of the relative bid-ask spread.
+        Real option_cost_rate = 0.0;
     };
 
     /// The decomposition of section 11.7, with the Black-Scholes greeks of the
@@ -134,10 +168,50 @@ namespace quantBacktest
         Real option_step_deviation = 0.0;
     };
 
+    /// What the hedging options did. Quantities are signed as they are held:
+    /// negative for an option sold.
+    struct OptionHedge
+    {
+        /// Quantity of each hedging option at inception, and its price then.
+        std::vector<Real> initial_quantities;
+        std::vector<Real> initial_prices;
+        /// Largest absolute quantity held, over all paths and dates.
+        Real largest_quantity = 0.0;
+        /// Largest absolute gamma and vega left in the book right after a
+        /// rebalancing, over all paths and dates, in the hedger's model (vega:
+        /// per unit of volatility, or of variance for the true Heston model).
+        /// The dates on which the quantities were kept count: rounding when
+        /// there is none (`kept_fraction` = 0), the exposure left open
+        /// otherwise. NaN for a Greek that is not neutralised.
+        Real largest_net_gamma = 0.0;
+        Real largest_net_vega = 0.0;
+        /// Rebalancing dates, over all paths, on which the quantities of the day
+        /// before were kept: the hedging options had no gamma or vega left, or
+        /// were collinear (`singular_steps`); or they would have exceeded
+        /// `max_option_position` (`limited_steps`). The delta of the whole book
+        /// is still brought to zero.
+        Index singular_steps = 0;
+        Index limited_steps = 0;
+        /// The two together, as a fraction of the rebalancing dates of all
+        /// paths, inception included: how often the hedge asked for was not the
+        /// one held.
+        Real kept_fraction = 0.0;
+        /// Costs paid over the life of the option, in currency, at the dates
+        /// they are paid.
+        Estimate share_costs;
+        Estimate option_costs;
+        /// `PnlExplanation` of the hedging options held: the same five terms,
+        /// which add up to the change of value of these positions.
+        PnlExplanation explanation;
+        /// Root mean square of the hedging error of one interval: the change of
+        /// the hedged position in excess of the risk-free rate.
+        Real step_error_deviation = 0.0;
+    };
+
     /// Position: one option bought, hedged by selling delta shares, cash at
-    /// the risk-free rate. The P&L is at maturity, in currency:
-    /// payoff - hedge + cash, zero for a perfect hedge of a fairly priced
-    /// option.
+    /// the risk-free rate, and the hedging options if any. The P&L is at
+    /// maturity, in currency: payoff - hedge + cash, zero for a perfect hedge
+    /// of a fairly priced option.
     struct HedgingResult
     {
         /// Price paid for the option.
@@ -162,7 +236,7 @@ namespace quantBacktest
         /// The noise floor of discrete hedging (Derman and Kamal, "When You
         /// Cannot Hedge Continuously", 1999): sqrt(pi / 4) vega sigma / sqrt(N)
         /// at inception. A difference between two hedges only means something
-        /// next to it.
+        /// next to it. It is the floor of a hedge by the underlying alone.
         Real discretisation_noise = 0.0;
 
         /// For BlackScholesFixed: the mean over the paths of the integral of
@@ -170,7 +244,11 @@ namespace quantBacktest
         /// sigma_hedge^2) dt, which the mean P&L must match.
         std::optional<Estimate> gamma_integral;
 
+        /// Of the hedged option alone; `option_hedge` has the hedging options'.
         PnlExplanation explanation;
+
+        /// With hedging options only.
+        std::optional<OptionHedge> option_hedge;
 
         /// One value per path.
         std::vector<Real> pnl;
@@ -192,7 +270,8 @@ namespace quantBacktest
     /// price left by a Black-Scholes delta hedge on vega / (S sqrt(T)) dS
     /// times 1, delta and delta squared (Hull and White 2017, equation 5).
     /// Uses `world`, `option`, `rebalances`, `paths`, `seed` and `threads` of
-    /// the configuration. Estimate on one seed and hedge on another.
+    /// the configuration, not its hedging options. Estimate on one seed and
+    /// hedge on another.
     MinimumVarianceCoefficients fit_minimum_variance_delta(const HedgingConfig &config, const RunControl &control = {});
 
 } // namespace quantBacktest

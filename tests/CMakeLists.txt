@@ -41,6 +41,7 @@ if(QB_BUILD_HEDGING)
   add_executable(quantBacktest_hedging_tests
     testHedgingPricing.cpp
     testHedging.cpp
+    testOptionHedge.cpp
     testOptionStrategy.cpp
   )
   # testHedgingPricing.cpp prices with quantModeling directly.
