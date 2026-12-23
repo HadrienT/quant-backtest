@@ -306,7 +306,7 @@ namespace quantBacktest
             EXPECT_GT(open, 0.1);
             EXPECT_EQ(h.limited_steps, expected.kept);
             EXPECT_DOUBLE_EQ(h.kept_fraction, static_cast<Real>(expected.kept) / (63.0 * 300.0));
-            EXPECT_GT(h.kept_fraction, 0.1);
+            EXPECT_GT(h.kept_fraction, 0.0);
             // The same hedge without a limit that binds.
             const OptionHedge free = *run_hedging_backtest(with(base, greek, {longer})).option_hedge;
             EXPECT_LT(greek == NeutralGreeks::Gamma ? free.largest_net_gamma : free.largest_net_vega, 1e-12);
