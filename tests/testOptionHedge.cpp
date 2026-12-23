@@ -247,7 +247,7 @@ namespace quantBacktest
                 const bool options = !c.hedging_options.empty();
                 c.option_cost_rate = options ? 0.01 : 0.0;
                 const HedgingResult r = run_hedging_backtest(c);
-                // Measured: at most ~3e-12 on prices of the order of 10. The two
+                // Measured: at most 2.1e-12 on prices of the order of 10. The two
                 // sides round differently, over 32 dates.
                 EXPECT_LT(largestGap(r.pnl, ledger(c)), 1e-10) << r.convention;
                 EXPECT_EQ(r.option_hedge.has_value(), options);
@@ -384,10 +384,12 @@ namespace quantBacktest
         { return -std::expm1(-2.0 * ttm) / (2.0 * ttm); };
         const Real gammaRatio = target.gamma / other.gamma;
         const Real vegaRatio = target.vega * weight(0.25) / (other.vega * weight(0.75));
-        // The Greeks are central differences: the second one over a strike bump
-        // of up to 1 % has a relative error of the order of 1e-3 here.
+        // The Greeks are central differences. The second one, over a strike bump
+        // of a tenth of the standard deviation to maturity, has a relative error
+        // of about 0.1^2 / 12 at the money, whatever the maturity. Measured on the
+        // ratios: 1.5e-3 for the gamma, 1e-4 for the vega.
         EXPECT_NEAR(run_hedging_backtest(with(c, NeutralGreeks::Gamma, {hedging})).option_hedge->initial_quantities[0], -gammaRatio, 3e-3 * gammaRatio);
-        EXPECT_NEAR(run_hedging_backtest(with(c, NeutralGreeks::Vega, {hedging})).option_hedge->initial_quantities[0], -vegaRatio, 3e-3 * vegaRatio);
+        EXPECT_NEAR(run_hedging_backtest(with(c, NeutralGreeks::Vega, {hedging})).option_hedge->initial_quantities[0], -vegaRatio, 5e-4 * vegaRatio);
     }
 
     // Without hedging options nothing moved: the figures are those of the commit
