@@ -730,18 +730,39 @@ under Rule 12d2-2), but no free source gives what a holder received.
 
 ## ADR-022 — A state is a fold over the past data, hidden in a named operator
 
-**Status.** Proposed (issue #61): the maintainer decides. Nothing is implemented. The choices left
-open are numbered at the end of this section. References to the code are at commit `b119018`.
+**Status.** Proposed (issue #61): the maintainer decides. Nothing is implemented. References to the
+code are at commit `b119018`.
 
-**Context.** A script is a function of the data known on the day. Two strategies are not: they hold
-a position opened at one threshold until another threshold is reached, so the position depends on
-the days before.
+**In one paragraph.** Pairs trading and residual arbitrage hold a position opened at one threshold
+until another threshold is reached: it depends on the days before, which a script cannot say today.
+The proposal computes that side from the past data alone, inside a named operator, `pairs_distance`
+then `stat_arb_residual`. The user writes no state variable, nothing is stored or passed between
+calls, and the decision of one date stays the one of the backtest.
 
-*What the two papers do.* Pages are those of the versions read: Gatev, Goetzmann & Rouwenhorst
-(2006) in the version of February 2006 (Yale ICF working paper 08-03), Avellaneda & Lee (2010) in the
-authors' copy of June 2009.
+**What the maintainer decides.** The rest of the text takes the option in the third column, which is
+also the one recommended.
 
-| | Gatev, Goetzmann & Rouwenhorst | Avellaneda & Lee |
+| | Question | Taken here | Otherwise | Why |
+|---|---|---|---|---|
+| 1 | A general `latch(x, open, close)` in the language | Not now: two named operators | Expose it too; the core function is the same | No third strategy needs it, and each user would write their own rule for a missing quote or a delisting |
+| 2 | Base of the normalised prices while trading; the paper does not say (§2.1, p. 10) and its figure 1 (p. 43) fits both | A required parameter, `normalized=formation` or `trading` | Fix one of the two | It matters: 5,308 openings with the first, 4,663 with the second, on the same data. For the replication, `formation`: the only normalisation the paper describes |
+| 3 | A leg leaves the universe | `outside=close`: the pair closes | Keep it until its own end, closer to the paper | The engine refuses any positive target outside the universe, even a smaller one (`engine/backtest.cpp:630`), so keeping it means changing the engine. One pair in 3,480 |
+| 4 | An asset held by several pairs, when one of them changes side | `shared=reset`: each of its open legs goes back to its initial size | Each leg keeps its own size, which adds a memory of the book's value at each opening; or one pair per asset, which departs from the paper | Three trades in four are in that case, yet the total traded moves by −0.5 % only |
+| 5 | A pair closed by an event (delisting, recall, universe) | Out until its set ends | May open again after the next crossing | Matters mostly after a recall. The paper only says the position closes (§3.9, p. 29). An asset recalled once may be recalled again, and reopening needs a rule no source gives |
+| 6 | The spread jumps from beyond one threshold to beyond the other in one day | The position reverses that day | It closes, and opens on a later day | Both rules of the paper hold that day. 80 openings in 5,308 |
+| 7 | The end of a trading period | `end=next_rebalancing`: closed on the first day of the next period | Count trading days (`trading=126d`): the exact day, but the number of live sets varies | The last trading day of a month is not known on the day. One day late, for the 54 % of openings still open at the end |
+| 8 | The first sets, before `trading` of them are alive | `first=fixed_share`: each set has 1/`trading` of the capital from the start | The mean of the sets formed so far, as `overlapping` does and as averaging the paper's staggered strategies would | With the mean, each new set resizes every open leg. For a replication, leave out the first `trading` − 1 periods |
+| 9 | The `buy_and_hold` comparison run | Omitted (`None`), with its reason in the conventions | An equal-weight portfolio bought on the first formation date | Today it keeps the first decision (`construction/allocation_strategy.cpp:77-95`): here the first pair to open, two legs of 1/120. It would compare nothing |
+| 10 | Choices 3, 4, 7 and 8 depart from the paper | Named parameters without default (ADR-013), each with one accepted value today | Printed only, an exception to ADR-013 | If a second value comes later, the scripts written before keep their meaning and their fingerprint |
+
+The numbers come from the rules below run on the closes of the S&P 500 members in `data-ingest`: 174
+monthly sets from 2012 to 2026, 20 pairs, 6 months. They are counts, not a result on the strategy: only
+52 of the 337 members removed since 2012 have closes there. For the same reason a single pair had a leg
+leaving the index: the events of point 6 rest on synthetic tests only.
+
+**Context.** *What the two papers do.* Pages are those of the versions read (see the references).
+
+| | Gatev, Goetzmann & Rouwenhorst (2006) | Avellaneda & Lee (2010) |
 |---|---|---|
 | Observed each day | the difference between two prices normalised as total return indices (§2.1, p. 10) | the s-score of a stock: the distance of its cumulated residual from its mean, in equilibrium standard deviations (§4.1, eq. 15, p. 18) |
 | Estimated on | a formation period of 12 months, then frozen for a trading period of 6 months, both "chosen arbitrarily" (§2, p. 10) | the last 60 days, every day (§3, p. 17; §5, p. 21) |
@@ -752,245 +773,205 @@ authors' copy of June 2009.
 | Broken position | a delisted stock closes the pair, at its delisting return or last price (§2.2, p. 12); a recalled short closes the pair (§3.9, p. 29) | not discussed |
 | Overlap | a new set of pairs every month, six live at once (§2.3, p. 13-14) | none |
 
-Both are the same object, a **latch**: a side in $\{-1, 0, +1\}$ that opens at one threshold and
-closes at another. Only what it watches and where it starts differ.
+Both are the same object, a **latch**: a side in $\{-1, 0, +1\}$ that opens at one threshold and closes
+at another.
 
-*What already remembers something in the engine.*
-
-| Memory | Where | How `decide_at` finds it again |
-|---|---|---|
-| Drift bands and caps: the last target, the volatility at which each position was sized | `AllocationStrategy::target_`, `sigma_`, `base_` (`construction/allocation_strategy.hpp:279-284`) | replay |
-| Cooldown: the last rebalancing | `last_` (`:285`) | replay |
-| `risk_managed`, `volatility_managed`: the unscaled portfolio and its returns | `shadow_`, `shadowReturns_` (`:289-291`), advanced every day (`allocation_strategy.cpp:406`) | replay |
-| `overlapping`: the last K portfolios | `cohorts_` (`:293`) | replay |
-| `buy_hold_band`: the side held | nothing: read from the book each day (`allocation_strategy.cpp:365-370`, `:816`) | the replayed book |
-| A signal of a script | nothing: the evaluator is built for one call (`script/interpreter.cpp:346-348`) and a selection "holds no state" (`allocation_strategy.hpp:102-105`) | — |
-
-So the precedent exists: memory lives in the strategy, never in the script, and `decide_at` rebuilds
-it by replaying the run from its first day (`allocation_strategy.cpp:1300`, ADR-018). A signal can
-also be evaluated on a past day already: `lag` and `moving_average` do it.
+*What the engine remembers today.* The memory is in the strategy, never in the script: the last target
+and the volatilities of the bands and caps, the last rebalancing of the cooldown, the shadow portfolio
+of `risk_managed`, the portfolios of `overlapping` (`construction/allocation_strategy.hpp:279-293`).
+`buy_hold_band` remembers nothing and reads the side from the book (`allocation_strategy.cpp:365-370`).
+A selection "holds no state" (`allocation_strategy.hpp:102-105`). `decide_at` rebuilds all of it by
+replaying the run from its first day (`allocation_strategy.cpp:1300`, ADR-018).
 
 **Decision.**
 
-1. **The state is defined as a fold over the past data.** For a pair formed on day $f$, the side on
-   day $t$ is a function of the rows from the start of the formation period to $t$, and of nothing
-   else: not of the book, not of the fills, not of the first date of the data. It is read through
-   `MarketView`, which throws on a later row. The step is one function, shared by the two operators:
+1. **The side of a pair is a fold over the past data.** For a pair formed on day $f$ it is a function
+   of the rows from the start of its formation period to the day, never of the book or of the fills.
+   It is read through `MarketView`, which throws on a later row. It is 0 on $f$. On each day after:
+   - it is +1 or −1 if that side opens that day;
+   - else 0, if the side of the day before closes that day;
+   - else the side of the day before.
 
-   $$ s_t = \begin{cases} \pm 1 & \text{if the opening condition of that side holds on } t \\
-   0 & \text{else, if the closing condition of } s_{t-1} \text{ holds on } t \\
-   s_{t-1} & \text{otherwise} \end{cases} \qquad s_f = 0 $$
+   Let $d$ be the index of A minus the index of B, and $c$ the value of `open_at`. Side +1 (long A,
+   short B) opens when $d < -c\sigma$ and closes when $d \ge 0$. Side −1 opens when $d > c\sigma$ and
+   closes when $d \le 0$. A side opens only if its short leg can be borrowed that day.
+   The step is one function, shared with eq. 16. The strategy may keep the pairs and their sides from
+   one day to the next, because recomputing every set each day is slow: a cache, that a test holds to
+   the fold.
+2. **The indices and σ.** An index is the total return since its base. The base is the close of the
+   last trading day on or before $f$ minus `formation` (the calendar rule of `momentum`) or, with
+   `normalized=trading`, the close of $f$ itself: both indices are 1 there, and the first comparison is
+   the day after. σ always comes from the formation period: the sample standard deviation (n − 1) of
+   $d$ over the days after the base, whose own difference is zero by construction.
+   **A missing close is never filled in.** That day there is no comparison and the side stays. The next
+   quoted close takes the whole return since the last quoted one, with the splits and dividends of the
+   gap: $(Q_t P_t + \sum_k Q_k D_k) / P_s$, where $s$ is the last quoted day, $k$ runs over the days
+   after $s$ up to $t$, and $Q_k$ is the product of the split ratios from $s$ to $k$. It is what the
+   holder of a share gets, and the daily return of the engine when there is no gap.
+3. **The calendar forms the pairs.** On a rebalancing day $f$, the eligible assets are in the universe
+   and quoted on every day of the formation period, its base included. Each is matched with the one at
+   the smallest sum of squared deviations, and the `pairs` closest distinct pairs are kept: (A, B) and
+   (B, A) are one pair, equalities go to the first columns, an asset may be in several pairs. A pair
+   with σ under $10^{-12}$ (the same series twice, up to rounding) is skipped and the next one takes its
+   place. Fewer pairs than asked is a day without a portfolio: with `on_undefined hold` this set is
+   empty and the others go on; with `cash` every set ends that day.
+   A set formed on a rebalancing day ends on the `trading`-th one after it, so `trading` sets are alive
+   at once. A run starts with no pair: the sets a longer run would have formed before are not traded.
+   `every(n)` must give its `anchor`: without one it counts from the first date of the data
+   (`construction/rebalance_policy.cpp:281`), and two runs whose data start one day apart would form
+   different pairs.
+4. **The sides are read after every close, whatever orders are waiting.** The triggers of ADR-018 are
+   not checked while a decision waits (`allocation_strategy.cpp:395`), because they compare the book
+   with a target. Here the side of today is compared with that of yesterday. With `lag=1d`, a crossing
+   the day after an opening must send the closing, although the book does not hold the pair yet.
+5. **Sizes: the committed capital of the paper** (§2.3, p. 13). A leg opens at 1 / (`pairs` ×
+   `trading`) of the value; what is not open stays in cash. On a day when a pair changes
+   side, each of its two assets gets one target: the sum of its open legs over all the pairs, at their
+   initial size. Every other asset is `NaN`, untouched, so its legs grow with their returns as in the
+   paper. The paper's *fully invested* return divides by the number of pairs that will open during the
+   period, unknown on the day: it is refused as a size.
+6. **Events.** All are read from the data up to the day.
 
-   The opening condition is read first: a spread that jumps from beyond one threshold to beyond the
-   other reverses the position the same day. The papers do not say it; this follows from their rules
-   read one after the other.
-2. **The strategy may carry the state from one day to the next, as a cache.** Recomputing six sets of
-   pairs every day would be slow. `AllocationStrategy` keeps the pairs formed and their sides, and a
-   test holds them equal to the fold recomputed from $f$ on every day. `AssetSelection` stays const.
-3. **What depends on the fills stays with the strategy, and is rebuilt by replay.** There is one such
-   memory: the orders rejected for want of a quote (point 7). `decide_at` does not change. Nothing is
-   serialised, and no call takes a state as an argument.
-4. **In the language, a state is hidden in a named operator.** A user writes no state variable, no
-   "previous value" and no recurrence. The two operators are portfolios:
+   | Event | Rule |
+   |---|---|
+   | A leg is delisted | The engine pays the delisting return (`engine/backtest.cpp:339-361`). The pair, open or flat, is out until its set ends (choice 5): its side is 0. |
+   | A leg leaves the universe | Same rule (choice 3). |
+   | The short leg of an open pair cannot be borrowed (`borrow_fee` is `NaN`) | The engine buys the short back (`backtest.cpp:204-228`). Same rule. |
+   | A reversal whose new short leg cannot be borrowed | The old side closes, the new one does not open. The pair stays in its set. |
+   | An order is not filled in full: no quote (`backtest.cpp:676`, `:697`), no cost estimate (`:803`, `:852`), not enough cash (`:900`) | The engine drops the rest of the order. The strategy sends the target of that asset again, at the first close with a quote where no order waits for it. Without this, a dropped closing would leave a position no rule closes. |
+
+   `MarketView` gains two readings, delisted and can be borrowed, that stop at its day like the others.
+   `BookView` gains the assets whose last order was not filled in full and that have no order waiting:
+   the engine knows it, the strategy remembers nothing, and the replay finds it again. An order cut
+   because the asset cannot be borrowed is not in the list (the pair closes), nor one rounded by
+   `whole_shares` (it is filled).
+7. **In the language**, a pair is a portfolio:
 
    ```
    strategy "Pairs, Gatev, Goetzmann and Rouwenhorst"
    universe sp500_members
    schedule rebalance monthly, execute next_close
-   portfolio pairs_distance(formation=12m, trading=6, pairs=20, open_at=2, normalized=formation)
+   portfolio pairs_distance(formation=12m, trading=6, pairs=20, open_at=2, normalized=formation,
+                            end=next_rebalancing, first=fixed_share, outside=close, shared=reset)
    ```
 
-   No parameter has a default (ADR-013); the text of each one quotes the paper. `trading` counts
-   rebalancings, as `overlapping(holding)` does. The language version does not move, and the
-   fingerprint of an existing script does not change. `stat_arb_residual` gets four named thresholds
-   the same way. Its factor model and its hedging leg are specified with its own lot.
-5. **The calendar forms the pairs, and the state is a trigger** (ADR-018), read after every close.
-   - On a calendar date $f$: the eligible assets are those in the universe on $f$ and quoted on every
-     day of the formation period, the rule of the engine today. Each asset is matched with the one at
-     the smallest sum of squared deviations. The `pairs` closest distinct pairs are kept; (A, B) and
-     (B, A) are one pair, and an equality goes to the first column. σ is the sample standard deviation
-     (n − 1) of the difference of the two indices over the formation period. An asset may be in
-     several pairs, as the paper's matching allows. Fewer pairs than asked is a day without a
-     portfolio: `on_undefined` applies (`hold`: this set is empty and the others go on; `cash`:
-     everything is sold and every set is dropped).
-   - The first comparison is on the day after $f$. A pair opens when $|d| > \texttt{open\_at} \cdot
-     \sigma$, strictly, and closes when $d$ reaches zero or changes sign.
-   - The set formed on calendar date $k$ ends on calendar date $k + \texttt{trading}$: all its pairs
-     are closed that day. The last trading day of a period cannot be known on the day, so the end is
-     one day after the paper's.
-   - `trading` sets are alive at once. The paper's one-day waiting is `execute next_close`; its other
-     variant is `execute same_close`.
-   - A run starts with no pair. The sets that a longer run would have formed before the first day of
-     the book are not traded.
-6. **Sizes: the committed capital of the paper** (§2.3, p. 13). Each leg opens at
-   $1 / (\texttt{pairs} \times \texttt{trading})$ of the value, from the first set on. What is not
-   open stays in cash. The *fully invested* return divides by the number of pairs that will open
-   during the period, which no one knows on the day: it is refused as a size and may only be reported.
-   Only the assets of a pair that changes side are traded; the others are `NaN` (untouched), so their
-   legs grow with their returns, as in the paper. An asset held by several pairs has one position in
-   the book: when one of its pairs changes side, its target is the sum of its open legs, each at its
-   initial size.
-7. **When something goes wrong while a pair is open.**
-
-   | Event | Rule |
-   |---|---|
-   | A close is missing on $t$ | No comparison that day: the state stays. A price is never filled in. |
-   | A leg is delisted | The engine pays the delisting return (`engine/backtest.cpp:339-361`). The pair closes that day and is **broken**: it does not open again before the end of its set (paper, p. 12). |
-   | The short leg cannot be borrowed any more (`borrow_fee` is `NaN`) | The engine buys the short back (`backtest.cpp:204-228`). The pair is broken (paper, p. 29). A pair whose short leg cannot be borrowed on the day does not open. |
-   | A leg leaves the universe | The pair is broken. The engine refuses any positive target outside the universe, even one that reduces a position (`backtest.cpp:630`), so a shared asset could not be reduced otherwise. |
-   | An order is rejected for want of a quote | The engine drops it (`backtest.cpp:676`, `:697`). The strategy sends the target of that asset again at the first close with a quote. |
-   | The end of the data | Nothing: the position is marked at the last close, as for every strategy. |
-
-   Two additions to what a strategy sees make this possible: `MarketView` says whether an asset is
-   delisted or can be borrowed, up to the day of the view and no later; `BookView` names the assets
-   whose last order had no quote.
-8. **`stat_arb_residual` has no formation date.** Its state starts flat on the first day the run can
-   decide. It forgets that start on the first day the s-score is outside $[-1.25, -0.50]$ and
-   $[0.75, 1.25]$, because everywhere else eq. 16 gives the side whatever the side before (derived
-   here). On 1,200 simulated residuals ($\kappa$ from 8.4 to 60, the s-score re-estimated every day as in
-   the paper's appendix), the three possible starts agreed after 5 days at most in 95 % of cases, and
-   after 12 days in the worst one. The events of point 7 apply to it. It has no set, so a position closed
-   by one of them may open again when the stock can be held and borrowed again.
-9. **Warm-up, canonical form, read-back.** The warm-up is the formation period: the first day a set
-   can be formed. The memory is `formation` plus `trading`, known before the run. Two runs whose
-   books open on different days hold the same pairs from the close of the `trading`-th calendar date
-   after the later opening (with a calendar anchored on dates). The canonical form holds the call and
-   its parameters, never a state. The read-back names the paper, each parameter, the end of a set, the
-   broken pair and the size.
-10. **What does not combine is refused by the checker, with its position**: every overlay, `drift`,
-    `cooldown`, `min_trade` and `rebalance none`. A cooldown or a minimum trade could block a closing.
-    A run over futures products is refused as well for now.
-11. **The state is printed, never accepted.** The results gain a table `pairs`: the formation date,
-    the two assets, their distance, σ, and for each opening the side, the decision dates and the cause
-    of the end. `decide_strategy` gives the pairs alive on `as_of`, with the spread in units of σ.
-    `reasons` gains the causes `pair_opened`, `pair_closed`, `pair_ended`, `pair_broken` and
-    `resent`, and a key `other`, the second asset of the pair.
+   `execute next_close` is the paper's one-day waiting, `same_close` its other variant (§3.1, p. 14-15).
+   No parameter has a default, and the text of each quotes the paper or says that it departs from it.
+   The canonical form holds the call and never a state; the language version and the fingerprints of
+   existing scripts do not change. The read-back and the conventions of the run print the paper, every
+   parameter, and the two rules on which the paper is silent (choices 5 and 6). The warm-up is
+   `formation`; the memory is `formation` plus `trading`, known before the run. The checker refuses,
+   with its position: every overlay, `drift`, `cooldown`, `min_trade` (they could block a closing),
+   `rebalance none` and `every(n)` without `anchor`. A run over futures products is refused for now.
+8. **The results print the state and no call accepts one.** A table `pairs`: formation date, the two
+   assets, distance, σ, and for each opening its side, its two decision dates and the cause of its end.
+   `decide_strategy` gives the pairs alive on `as_of`, with $d / \sigma$. `reasons` gains the causes
+   `pair_opened`, `pair_closed`, `pair_ended`, `pair_broken` and `resent`, and a key `other`, the second
+   asset. The equal-weight comparison holds the assets eligible for formation, from the first formation
+   date on.
+9. **`stat_arb_residual` has no set.** Its side starts flat on the first day the run can decide and
+   forgets that start on the first day the s-score is outside $[-1.25, -0.50]$ and $[0.75, 1.25]$:
+   everywhere else eq. 16 gives the side whatever the side before (derived here). There is no bound on
+   the wait: on 1,200 simulated residuals it was at most 5 days in 95 % of the paths, and the longest
+   seen, in 4,500 others, was 18 days. The events of point 6 apply, but the stock may open again when it
+   can be held and borrowed again. Its factor model, its hedging leg and its parameters are specified
+   with its own lot.
 
 **Why.**
-- *It keeps the guarantee of ADR-012.* Point-in-time comes from `MarketView`, so the no-future test
-  extends to the state without a new mechanism.
-- *It can be checked alone.* The state of a pair can be computed for any date, by hand or by another
-  program, without running a backtest.
-- *It does not depend on when the run started*, which a purely carried state does. This is the
-  complaint ADR-018 made about calendars counted in rows.
-- *The book cannot answer.* The rules of point 5 were run on the closes of the S&P 500 members in
-  `data-ingest` (174 monthly sets, 2012 to 2026, 20 pairs, 6 months). Every set had an asset in
-  several pairs. 55 to 58 % of the positions held carried more than one leg, and 5 % netted to
-  zero while their pairs were open (the ranges cover the two normalisations of choice 2). These are
-  counts, not a result on the strategy: only 52 of the 337 members removed since 2012 have closes in
-  that table.
-- *Resetting a shared asset to its initial size costs little.* About three quarters of the trades in
-  an asset met another open leg of the same asset. Yet the total traded, in units of the initial leg,
-  was 0.5 % lower than when every leg keeps its own size: a leg had moved by only 5 % at its close
-  (median; about 15 % at the 90th percentile). The price is a pair whose two legs are no longer exactly
-  those of the paper.
+- Point-in-time still comes from `MarketView` alone (ADR-012), and the no-future test extends to the
+  state without a new mechanism.
+- The side of a pair can be computed for any date without running a backtest, and does not depend on
+  when the run started: the complaint ADR-018 made about calendars counted in rows.
+- The book cannot give it: in the sample every set had an asset in several pairs, 55 to 58 % of the
+  positions carried several legs, and 5 % netted to zero while their pairs were open.
 
-**Set aside.** Each alternative was considered as the definition of the state.
-- *State carried by the strategy and defined by the replay only.* The simplest code, and `decide_at`
-  is exact. But the state then has no definition outside a run: it can only be tested through whole
-  backtests, and it may depend on the first date of the data where the paper's does not.
-- *State read from the book*, as `buy_hold_band` does. No memory at all. But the book nets the pairs
-  that share an asset (above), an order rejected for want of a quote looks like a closed pair, and σ
-  and the formation date are not in the book. It would nearly work for `stat_arb_residual`, which has
-  one position per stock.
-- *State serialised, or passed in by the caller.* The fastest live decision. ADR-018 set it aside: two
-  code paths, and a stored state that can drift from the code. It would also break the contract that
-  a decision is a function of the script and the data, and `quant-trading` would have to store,
-  version and audit it.
-- *State variables or a general recurrence in the language.* It covers any strategy. But the lookback
-  is no longer known before the run (ADR-012), the read-back can only paraphrase the code, and each
-  user writes their own order of the opening and closing conditions, their own missing quote and their
-  own delisting. A middle way, one operator `latch(x, open, close)` on any signal, is choice 1.
+**Set aside**, as definitions of the state.
+- *Carried by the strategy and defined by the replay only.* The simplest code, and `decide_at` is exact.
+  But the state has no definition outside a run: it is tested through whole backtests only, and may
+  depend on the first date of the data.
+- *Read from the book*, as `buy_hold_band` does. No memory. But the book nets the pairs, a dropped
+  order looks like a closed pair, and σ and $f$ are not in it.
+- *Serialised, or passed in by the caller.* The fastest live decision. ADR-018 set it aside: two code
+  paths, and a stored state that drifts from the code. `quant-trading` would have to version and audit
+  it.
+- *State variables or a recurrence in the language.* Covers any strategy. But the lookback is no longer
+  known before the run (ADR-012), and the read-back can only paraphrase the code.
 
-**What the consumers see.** Accepting this ADR accepts these changes to §5 of
-`docs/contract.md`. They are additions; no signature changes and no existing result moves.
-- `strategy_grammar()`, `validate_strategy()`, `describe_strategy()`: one more portfolio, then a
-  second one.
-- `run_strategy()`, `decide_strategy()`: the table `pairs`, the causes and the key of point 11, present
-  only for these scripts. The run needs `allow_short` and a borrow cost, as any short portfolio.
-- `quant-modeling`: its page runs with `ALLOW_SHORT = False` (`api/app/backtest/script.py`), so it
-  refuses these scripts until that changes. Its assistant reads the catalogue from the wheel; its
-  examples need one sentence on pairs.
-- `quant-trading`: nothing to change to take the decision. It already asks for one every session, from
-  data that start on a fixed date, and reads `rebalances: False` as nothing to do. A decision may now
-  come on any day, not only on calendar dates. The pairs are those of the replayed book: an order the
-  broker rejects is not seen by the engine, as is already the case with the drift bands. Its loader
-  only reads futures today.
+**What the consumers see.** Accepting this ADR accepts these changes to §5 of `docs/contract.md`. No
+signature changes and no existing result moves.
+- One more portfolio in `strategy_grammar()`, `validate_strategy()` and `describe_strategy()`. For these
+  scripts only, the additions of point 8 in `run_strategy()` and `decide_strategy()`, and `buy_and_hold`
+  at `None`, which `strategy_report` already reads as not given. The run needs `allow_short` and a
+  borrow cost.
+- `quant-modeling` runs its page with `ALLOW_SHORT = False` (`api/app/backtest/script.py`), so it refuses
+  these scripts until that changes; its response also requires a `buy_and_hold`. Its assistant reads the
+  catalogue from the wheel and needs an example.
+- `quant-trading` changes nothing to read the decision: it asks for one every session and reads
+  `rebalances: False` as nothing to do. A decision may now come on any day. An order the broker rejects
+  is not seen by the replayed book, as today. Its loader only reads futures.
 
-**Cost accepted.** Two more readings in `MarketView` and one in `BookView`. A leg can stay alone for
-the days its other leg has no quote. A pair is closed when a stock leaves the index, which the paper
-does not do. With `whole_shares`, a leg worth less than one share is not opened and the other one is, as
-in any long-short portfolio today. `decide_at` still costs a full backtest.
+**Cost accepted.** A leg can stay alone while the order of the other one is not filled, or when
+`whole_shares` rounds it to nothing. `decide_at` still costs a full backtest.
 
-**Acceptance.** Each test is on synthetic data unless it says otherwise. σ is computed in the test
-from the formation rows, by its formula.
-1. *The latch alone.* For every previous side and for $d / \sigma$ in {−2.1, −2, −1, 0, 1, 2, 2.1}
-   with a threshold of 2, the next side is the one of point 1; at exactly ±2 nothing opens, at 0 the
-   pair closes. The same table for eq. 16, at each threshold and on both sides of it.
-2. *A planted spread.* Two assets, formation rows with a known σ, then trading rows set to
-   $d / \sigma$ = 1.9, 2.1, 1.0, 0.1, −0.1, −1.9, −2.1, 2.5, 1.0. The sides of (A, B) are 0, −1, −1, −1,
-   0, 0, +1, −1, −1, then 0 on the day the set ends. +1 is long A, short B.
-3. *The pairs.* On 12 random assets, one of them the noisy copy of another, the pairs, their order and
-   σ equal those of a direct computation written in the test. With an asset missing one quote in the
-   formation period, it is in no pair.
-4. *The cache is the fold.* On every day of a run with several live sets, the sides the strategy
-   carries equal the sides recomputed from each formation date.
-5. *No future.* For every day $t$, the pairs and sides are the same on the full data, on the data cut
-   at $t$, and with every table scrambled after $t$ (closes, splits, dividends, delistings, universe,
-   borrow fees).
-6. *`decide_strategy` is the backtest on every day*, bit for bit: `rebalances`, weights, `reasons`,
-   `held` and `pairs`. The market of this test contains an opening, a crossing, a direct reversal, the
-   end of a set, a delisting, a recall, an exit from the universe and an order without a quote; the
-   test first asserts that each cause appears in the run.
-7. *Memory is bounded.* Two runs on the same market, the book of one opening 50 days later, have the
-   same pairs and sides from the close of the `trading`-th calendar date after the later opening, and
-   emit the same weights bit for bit on every day after it. The runs go on for at least `trading` more
-   calendar dates.
-8. *Sizes.* A leg opens at $\pm 1 / (\texttt{pairs} \times \texttt{trading})$. Between two events of an
-   asset its number of shares does not move. An asset in two open pairs on the same side has twice the
-   weight, on opposite sides a weight of zero. With `trading=3`, the target of an asset is the sum of
-   its sides over the three live sets, recomputed by the test, divided by `pairs` × 3.
-9. *The profit of one pair.* One pair, no cost, no interest, no dividend, `execute same_close`: over
-   an opening, the change in value is the leg size times the difference of the two total returns
-   (§2.3, eq. 2-3).
-10. *Waiting one day.* `same_close` and `next_close` decide on the same days with the same weights; each
-    execution is one day later.
-11. *A broken pair*, once per cause of point 7: closed on the day of the event, the other leg sold at the
-    next execution, no opening before the next set although the spread stays beyond the threshold.
-12. *A missing quote.* On a day without comparison, no order and the same side. On the execution day of
-    an opening, the leg without a quote is sent again at its first close with one and filled at the
-    execution that follows; on that of a closing, the same, and it ends flat.
-13. *Corporate actions.* A split, and a dividend that leaves the total return unchanged, change no pair
-    and no side.
-14. *The language.* Each missing parameter is a located error that quotes the paper; each combination of
-    point 10 is a located error; the fingerprints of the corpus do not change; the read-back contains
-    the paper, every parameter, the end of a set and the broken pair.
-15. *The whole call.* `run_strategy` runs, comparison runs included, on a script with pairs (a
-    `buy_hold_band` script fails there today, issue #88), and gives the same result with 1 and 8 runs in
-    parallel on a shared configuration.
-16. *The residuals* (second lot). A planted Ornstein-Uhlenbeck residual gives the sides of eq. 16 applied
-    by hand to its s-score. $\kappa \le 252 / 30$ closes and prevents an opening. Two runs with
-    different starts agree from the first day on which the s-score is outside both intervals of point 8.
-
-**Choices for the maintainer.** The text above takes the option in bold.
-1. A latch usable on any signal, in the language: **not now**, two named operators only; or
-   `latch(x, open, close)` as well. The core function would be the same. Recommended: wait for a third
-   strategy that needs it.
-2. The base of the normalised prices during the trading period. The paper normalises over the
-   formation period (p. 10) and does not say whether it starts again at the first day of trading; its
-   figure 1 (p. 43) fits both. **A required parameter**, `normalized=formation` or
-   `normalized=trading`; or one of the two, fixed. It matters: the same data gave 5,318 openings with
-   the first and 4,667 with the second. Recommended for the replication: `formation`.
-3. A leg that leaves the universe: **the pair is closed**; or it is kept until its own end, which is
-   closer to the paper and to what ADR-019 does with an equity, but needs the engine to accept a smaller
-   positive target outside the universe.
-4. An asset held by several pairs: **reset to the initial size of its legs when one of them changes**;
-   or each leg keeps its own size, which is exact but gives the strategy a second memory, the value of
-   the book at each opening; or an asset is limited to one pair, which departs from the paper.
-5. A recalled or broken pair: **out until its set ends**; or it may open again after the next crossing.
+**Acceptance**, on synthetic data. σ is computed in the test from the formation rows.
+1. *The step alone.* For each side before and $d / \sigma$ in {−2.1, −2, −1, 0, 1, 2, 2.1}, with
+   `open_at=2`: nothing opens at exactly ±2, both sides close at 0. The same table for eq. 16, at each
+   threshold and on both sides of it.
+2. *A planted spread.* Trading rows at $d / \sigma$ = 1.9, 2.1, 1.0, 0.1, −0.1, −1.9, −2.1, 2.5, 1.0 give
+   the sides 0, −1, −1, −1, 0, 0, +1, −1, −1, then 0 on the day the set ends.
+3. *The base.* On $f$, $d = 1.5\,\sigma$; the next day it is $2.5\,\sigma$. With `normalized=formation` the
+   side is −1, with `trading` it is 0. With `trading`, a jump of $2.5\,\sigma$
+   on the day after $f$ opens the pair: that day's return is not lost.
+4. *The pairs.* On 12 random assets, one the noisy copy of another, the pairs, their order and σ equal a
+   direct computation in the test. An asset with one missing quote in the formation period is in no
+   pair. Two identical columns are not a pair, and the next closest takes the place.
+5. *A gap.* B stays at 100, σ = 0.02, and A closes at 100, 101, 105, 105, none, 99, 99, 100, 101, 100,
+   99, 97, 95.5, 95 after a base of 100. The sides are 0, 0, −1, −1, −1, 0, 0, 0, 0, 0, 0, 0, +1, +1. They
+   are the same when A splits two for one on the missing day, its later closes halved, and when it pays
+   a dividend of 1 on that day and its later closes are 1 lower.
+6. *The cache is the fold*, on every day of a run with several live sets, whatever the first day of the
+   data.
+7. *No future.* For every $t$, the pairs and sides are the same on the full data, on the data cut at
+   $t$, and with every table scrambled after $t$: closes, splits, dividends, delistings, universe, borrow
+   fees.
+8. *`decide_strategy` is the backtest on every day*, bit for bit: `rebalances`, weights, `reasons`, `held`
+   and `pairs`, with `lag=0d` and `lag=1d`. The market contains an opening, a crossing, a reversal, the
+   end of a set, a delisting, a recall, an exit from the universe and an order not filled; the test first
+   asserts that each cause appears in the run.
+9. *Memory is bounded.* On a market where every order is filled, two runs whose books open 50 days apart
+   have the same pairs and sides from the close of the `trading`-th rebalancing after the later opening,
+   and emit the same weights bit for bit on every day after it, for `trading` more rebalancings.
+10. *Sizes.* Each target is the sum of the sides of the live pairs of the asset, recomputed by the test,
+    over `pairs` × `trading`, from the first set on. Between two orders its number of shares does not
+    move, splits aside.
+11. *The profit of one pair*, without cost, interest or dividend, `execute same_close`: the change in
+    value is the leg times the difference of the two returns (§2.3, eq. 2-3).
+12. *Waiting.* When every order is filled, `same_close`, `next_close` and `next_close` with `lag=1d`
+    decide on the same days with the same weights, and execute 0, 1 and 2 days later. With `lag=1d`, a
+    crossing the day after an opening ends flat.
+13. *Each event of point 6*: the pair closes that day, the other leg is sold at the next execution, and
+    nothing opens before the next set although the spread stays beyond the threshold. After the refused
+    reversal the pair is flat, and opens once the leg can be borrowed.
+14. *Orders not filled.* One opening and one closing dropped for want of a quote, then for want of a cost
+    (`costs impact` and a missing volume), and a purchase cut for lack of cash: the book reaches the
+    target. With `lag=1d` one `resent` order is sent, not one a day until it executes. A leg that
+    `whole_shares` rounds to zero is not sent again.
+15. *Too few pairs.* `fail` stops the run; `hold` leaves that set empty and the others unchanged; `cash`
+    sells everything, and the next formation starts again.
+16. *The language.* Each missing parameter and each refusal of point 7 is a located error. The
+    fingerprints of the corpus do not change. The read-back and the conventions contain every line that
+    point 7 lists.
+17. *The whole call.* `run_strategy` runs with its comparisons (a `buy_hold_band` script fails there today,
+    issue #88): `buy_and_hold` is `None` with its reason, `strategy_report` accepts the result,
+    `equal_weight` holds $1/n$ of each eligible asset and nothing before the first formation date, `gross`
+    has the sides of the strategy. 1 and 8 runs in parallel on one configuration agree.
+18. *The residuals* (second lot). A planted Ornstein-Uhlenbeck residual gives the sides of eq. 16 applied
+    by hand to its s-score. $\kappa \le 252 / 30$ closes and prevents an opening. Two runs with different
+    starts agree from the first day the s-score is outside both intervals of point 9.
 
 **References.** Gatev, E., Goetzmann, W. N. and Rouwenhorst, K. G. (2006), "Pairs Trading: Performance
 of a Relative-Value Arbitrage Rule", *Review of Financial Studies* 19(3), 797-827, read in the version
-of February 2006 (the knowledge base holds the NBER version of 1999, whose sections and rules
-differ: it has no rule for a delisting). Avellaneda, M. and Lee, J.-H. (2010), "Statistical arbitrage in
-the US equities market", *Quantitative Finance* 10(7), 761-782.
+of February 2006 (Yale ICF working paper 08-03; the knowledge base holds the NBER version of 1999, whose
+sections differ and which has no rule for a delisting). Avellaneda, M. and Lee, J.-H. (2010),
+"Statistical arbitrage in the US equities market", *Quantitative Finance* 10(7), 761-782, read in the
+authors' copy of June 2009.
