@@ -387,7 +387,7 @@ namespace quantBacktest
         // The Greeks are central differences. The second one, over a strike bump
         // of a tenth of the standard deviation to maturity, has a relative error
         // of about 0.1^2 / 12 at the money, whatever the maturity. Measured on the
-        // ratios: 1.5e-3 for the gamma, 1e-4 for the vega.
+        // ratios: 1.5e-3 for the gamma, 5e-5 for the vega.
         EXPECT_NEAR(run_hedging_backtest(with(c, NeutralGreeks::Gamma, {hedging})).option_hedge->initial_quantities[0], -gammaRatio, 3e-3 * gammaRatio);
         EXPECT_NEAR(run_hedging_backtest(with(c, NeutralGreeks::Vega, {hedging})).option_hedge->initial_quantities[0], -vegaRatio, 5e-4 * vegaRatio);
     }
