@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Delivered (five pull requests, section 6); pairs and residual statistical arbitrage left for a work package of their own |
+| **Status** | Delivered (five pull requests, section 6); pairs and residual statistical arbitrage left for B19 (ADR-022, proposed) |
 | **Depends on** | B11 (the operators), B13 (the portfolios of the papers), B10 for futures signals, `data-ingest` for fundamentals |
 | **Decision** | [ADR-013](../decisions.md#adr-013--a-named-signal-is-built-as-its-paper-builds-it) |
 
@@ -53,7 +53,7 @@ pagination.
 | `betting_against_beta(beta)` (portfolio) | Rank weights of minus the betas, each leg levered to a beta of one with those betas; a leg whose beta is not positive is a day without a portfolio | `beta` | Frazzini & Pedersen (2014, §3.2, equations 16 and 17) | 4 |
 | `ts_momentum(lookback, target, center_of_mass)` (portfolio) | Each asset long when its total return over the lookback is above that of cash, short when below, sized at the target over its ex-ante volatility, divided by the number of assets; the volatility is exponentially weighted with $\delta / (1 - \delta)$ the centre of mass, around the weighted mean, annualised with 261 days, over the window (the paper sums to infinity) | `lookback` (12m), `target` (40 %), `center_of_mass` (60d) | Moskowitz, Ooi & Pedersen (2012, §2.4 and §4.1, equation 5) | 4 |
 | `carry()` | Return of the futures if prices stay the same, $(S - F) / F$ for a one-month future, the spot and that future taken on the curve through the active contract and the next one, log-linear in the time to expiry, as the paper extrapolates and interpolates for commodities: $(F_1 / F_2)^{\text{1 month} / (T_2 - T_1)} - 1$, a month being 365.25 / 12 days. NaN for an equity and without a next contract. The paper uses the spot index for equities and zero-coupon rates for bonds, which the engine does not have | — | Koijen, Moskowitz, Pedersen & Vrugt (2018, §2, p. 9; §2.3, equation 9, p. 12) | 5 |
-| `pairs_distance`, `stat_arb_residual` | Pairs on the sum of squared deviations of normalized prices, opened at two standard deviations; residuals on factors as Ornstein-Uhlenbeck processes, traded on the s-score | formation and trading periods, thresholds; factor model, window, thresholds | Gatev, Goetzmann & Rouwenhorst (2006, §III.1, p. 8); Avellaneda & Lee (2010, appendix, p. 44) | a work package of its own (section 6) |
+| `pairs_distance`, `stat_arb_residual` | Pairs on the sum of squared deviations of normalized prices, opened at two standard deviations; residuals on factors as Ornstein-Uhlenbeck processes, traded on the s-score | formation and trading periods, thresholds; factor model, window, thresholds | Gatev, Goetzmann & Rouwenhorst (2006, §2.1 and §2.2, p. 10-12 of the version of February 2006); Avellaneda & Lee (2010, appendix, p. 44) | B19 (section 6) |
 | `quality` | Profitability, growth, safety and payout, each a z-score of ranks | components | Asness, Frazzini & Pedersen (2019) | later |
 
 Momentum crashes (Daniel & Moskowitz 2016, p. 4) are not a signal. They are a check: the report of
@@ -104,7 +104,7 @@ the curve of each product (its active contract and the next one, as closed that 
 a product is the return of a collateralised position, so its excess over cash is the excess return
 of the future. Pairs and residual statistical
 arbitrage need a state in the language (a position opened at one threshold and closed at another),
-which is an ADR of its own: they leave B12 for a work package of their own.
+which is an ADR of its own (ADR-022, proposed): they leave B12 for B19.
 
 ## 5. Acceptance
 
@@ -131,8 +131,8 @@ which is an ADR of its own: they leave B12 for a work package of their own.
 | 4 | `overlapping`, `shrunk_beta`, `betting_against_beta`, `ts_momentum` (delivered) | B13 |
 | 5 | `carry`, `ts_momentum` on futures products; ADR-013 accepted (delivered) | PR 4, the curve of a product |
 
-`pairs_distance` and `stat_arb_residual` need an ADR on state in the language: they are a work
-package of their own, after B13 (issue #61). The replication against `UMD` reads Postgres: it is a
+`pairs_distance` and `stat_arb_residual` need a state in the language: they are B19 (issue #61), whose
+rules and acceptance tests are in ADR-022, proposed. The replication against `UMD` reads Postgres: it is a
 test of `quant-modeling`, on the wheel (`quant-modeling#674`).
 
 **Language version 2.** In version 1, `momentum` had defaults (`lookback=12m`, `skip=1m`), against
