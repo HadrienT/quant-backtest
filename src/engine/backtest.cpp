@@ -32,6 +32,22 @@ namespace quantBacktest
             std::vector<Real> weights;
         };
 
+        // The engine drops the rest of such an order, and would take it on
+        // another day: the strategy may send it again.
+        bool notFilledInFull(OrderStatus status)
+        {
+            switch (status)
+            {
+                case OrderStatus::PartiallyFilled:
+                case OrderStatus::RejectedNoQuote:
+                case OrderStatus::RejectedNoCostEstimate:
+                case OrderStatus::ReducedForMargin:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         // An order sized and costed, before it reaches the book.
         struct Trade
         {
@@ -62,7 +78,9 @@ namespace quantBacktest
                   price_(market.assets, kNaN),
                   mult_(market.assets, 1.0),
                   future_(market.assets, 0),
-                  expired_(market.assets, 0)
+                  expired_(market.assets, 0),
+                  dropped_(market.assets, 0),
+                  lastDue_(market.assets, 0)
             {
                 for (Index i = 0; i < assets_; ++i)
                 {
@@ -528,8 +546,16 @@ namespace quantBacktest
             void decide(Index t)
             {
                 const MarketView view(market_, events_, t);
+                unfilled_.clear();
+                for (Index i = 0; i < assets_; ++i)
+                {
+                    if (dropped_[i] != 0 && lastDue_[i] <= t)
+                    {
+                        unfilled_.push_back(i);
+                    }
+                }
                 const BookView book{cash_, valueAt(price_), shares_, price_, pending_.size(),
-                                    hasFutures_ ? std::span<const Real>(mult_) : std::span<const Real>()};
+                                    hasFutures_ ? std::span<const Real>(mult_) : std::span<const Real>(), unfilled_};
                 decision_.kind = DecisionKind::None;
                 decision_.values.assign(assets_, kNaN);
                 strategy_.decide(view, book, decision_);
@@ -539,6 +565,16 @@ namespace quantBacktest
                 }
                 validate(view, t);
                 Pending pending{t, t + delay_, decision_.kind, decision_.values, false, {}};
+                for (Index i = 0; i < assets_; ++i)
+                {
+                    if (isOrder(decision_.kind, decision_.values[i]))
+                    {
+                        // Also when it is due after the last day of the data:
+                        // a longer run would hold it, and the decision of a
+                        // day does not depend on where the data end.
+                        lastDue_[i] = pending.due;
+                    }
+                }
                 if (config_.sizing == Sizing::AtDecisionClose && decision_.kind == DecisionKind::TargetWeights)
                 {
                     pending.weights = decision_.values;
@@ -604,6 +640,8 @@ namespace quantBacktest
                 return target;
             }
 
+            static bool isOrder(DecisionKind kind, Real x) { return !is_missing(x) && !(kind == DecisionKind::Orders && x == 0.0); }
+
             void validate(const MarketView &view, Index t) const
             {
                 if (decision_.values.size() != assets_)
@@ -649,8 +687,11 @@ namespace quantBacktest
                 }
             }
 
+            // Every order of the strategy that asks for a trade goes through
+            // here, once.
             void journal(const Pending &order, Index t, const Trade &trade, Real price)
             {
+                dropped_[trade.asset] = notFilledInFull(trade.status) ? 1 : 0;
                 result_.journal.push_back({market_.dates[order.decision_day], market_.dates[t], trade.asset,
                                            trade.requested, trade.quantity, price, trade.cost, trade.status});
             }
@@ -661,6 +702,16 @@ namespace quantBacktest
                 const MarketView view(market_, events_, t);
                 const Real value = valueAt(prices);
                 trades_.clear();
+                for (Index i = 0; i < assets_; ++i)
+                {
+                    // A new order replaces what was left of the last one. It
+                    // is not filled in full only if the journal says so: a
+                    // target already held asks for nothing.
+                    if (isOrder(order.kind, order.sized ? order.weights[i] : order.values[i]))
+                    {
+                        dropped_[i] = 0;
+                    }
+                }
 
                 // Orders on assets without a price today are rejected: the day
                 // is not tradable for them.
@@ -1034,6 +1085,11 @@ namespace quantBacktest
             std::vector<Real> mult_;
             std::vector<std::uint8_t> future_;
             std::vector<std::uint8_t> expired_;
+            // Per asset: its last order was not filled in full, and the day
+            // the last one sent executes.
+            std::vector<std::uint8_t> dropped_;
+            std::vector<Index> lastDue_;
+            std::vector<Index> unfilled_;
             Index liquidation_ = npos;
             Index callDay_ = 0;
             DayTotals day_;

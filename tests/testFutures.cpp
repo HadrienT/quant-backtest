@@ -541,14 +541,27 @@ namespace quantBacktest
         EXPECT_TRUE(without);
         // Never a later row, nor one the table does not have.
         const MarketView view(roots.data(), roots.events(), 100);
+        EXPECT_TRUE(view.shows_products());
         EXPECT_THROW(view.table_column(101, 0), Error);
         EXPECT_THROW(view.table_row<std::int64_t>(table, 101, -1), Error);
         EXPECT_THROW(view.table_row<std::int64_t>(std::span<const std::int64_t>(table).first(100 * f.assets), 100, -1), Error);
         // Without products, a column is its own.
         const EventIndex events(data);
         const MarketView plain(data, events, 100);
+        EXPECT_FALSE(plain.shows_products());
         EXPECT_EQ(plain.table_assets(), f.assets);
         EXPECT_EQ(plain.table_column(100, 2), 2u);
+
+        // The fee of the equity is its own, a short product borrows nothing.
+        std::vector<Real> fees(f.days * f.assets, kNaN);
+        fees[f.at(50, 0)] = 0.0;
+        MarketData borrowed = data;
+        borrowed.borrow_fee = {fees.data(), f.days, f.assets};
+        const RootMarket lent(borrowed, FuturesBook{{{"ES", {1, 2, 3}}}, 8});
+        const MarketView shown(lent.data(), lent.events(), 100);
+        EXPECT_TRUE(shown.can_be_borrowed(50, 0));
+        EXPECT_FALSE(shown.can_be_borrowed(51, 0));
+        EXPECT_TRUE(shown.can_be_borrowed(51, 1));
     }
 
     // An allocation over the spot and the product: the exposure is always in
