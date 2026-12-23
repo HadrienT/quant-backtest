@@ -107,17 +107,77 @@ namespace quantBacktest::script
         return out;
     }
 
+    std::string describe(const std::vector<Lookback> &paths)
+    {
+        if (paths.size() == 1)
+        {
+            return describe(paths.front());
+        }
+        std::string out;
+        for (const Lookback &path : paths)
+        {
+            out += describe(path) + ", or ";
+        }
+        return paths.empty() ? "none" : out.substr(0, out.size() - 3) + "whichever is longer";
+    }
+
     namespace
     {
 
-        Lookback longest(Lookback a, Lookback b)
+        // The lookback of each path of a tree. The paths of two expressions
+        // read on the same day are those of the one and those of the other;
+        // months and days do not compare, so neither path is dropped unless it
+        // is the shorter one in both.
+        using Paths = std::vector<Lookback>;
+
+        void add(Paths &paths, Lookback path)
         {
-            return {std::max(a.months, b.months), std::max(a.days, b.days)};
+            const auto covers = [](Lookback a, Lookback b)
+            { return a.months >= b.months && a.days >= b.days; };
+            if (std::any_of(paths.begin(), paths.end(), [&](Lookback p)
+                            { return covers(p, path); }))
+            {
+                return;
+            }
+            std::erase_if(paths, [&](Lookback p)
+                          { return covers(path, p); });
+            // The longest in months first.
+            paths.insert(std::find_if(paths.begin(), paths.end(), [&](Lookback p)
+                                      { return p.months < path.months; }),
+                         path);
         }
 
-        Lookback plus(Lookback a, Lookback b)
+        void add(Paths &paths, const Paths &more)
         {
-            return {a.months + b.months, a.days + b.days};
+            for (const Lookback path : more)
+            {
+                add(paths, path);
+            }
+        }
+
+        // One after the other: the lookbacks add up along each path.
+        Paths plus(const Paths &a, const Paths &b)
+        {
+            Paths out;
+            for (const Lookback x : a)
+            {
+                for (const Lookback y : b)
+                {
+                    add(out, {x.months + y.months, x.days + y.days});
+                }
+            }
+            return out;
+        }
+
+        // The largest of each unit over the paths.
+        Lookback bound(const Paths &paths)
+        {
+            Lookback out;
+            for (const Lookback path : paths)
+            {
+                out = {std::max(out.months, path.months), std::max(out.days, path.days)};
+            }
+            return out;
         }
 
         // The lookback of a duration argument.
@@ -131,62 +191,65 @@ namespace quantBacktest::script
             return {0, std::max<std::int64_t>(0, n - lessDays)};
         }
 
-        Lookback own(const Node &node)
+        Paths own(const Node &node)
         {
             if (node.kind != Node::Kind::Call)
             {
-                return {};
+                return {Lookback{}};
             }
             const std::string &op = node.text;
             if (op == "total_return")
             {
-                return {0, 1};
+                return {Lookback{0, 1}};
             }
             if (op == "return")
             {
-                return span(node.argument("window"));
+                return {span(node.argument("window"))};
             }
             if (op == "momentum")
             {
-                return span(node.argument("lookback"));
+                return {span(node.argument("lookback"))};
             }
             if (op == "market_equity")
             {
-                return span(node.argument("lag"));
+                return {span(node.argument("lag"))};
             }
             if (op == "shrunk_beta")
             {
                 // The three-day returns of the correlation start two days
                 // before its window.
                 const auto days = std::max(static_cast<std::int64_t>(node.argument("volatility").number), static_cast<std::int64_t>(node.argument("correlation").number) + 2);
-                return {0, days};
+                return {Lookback{0, days}};
             }
             if (op == "ts_momentum")
             {
-                return longest(span(node.argument("lookback")), span(node.argument("window")));
+                Paths out;
+                add(out, span(node.argument("lookback")));
+                add(out, span(node.argument("window")));
+                return out;
             }
             if (op == "volatility" || op == "ewma_volatility" || op == "beta" || op == "residual_volatility" || op == "realized" || op == "ewma" ||
                 op == "equal_weight" || op == "minimum_variance" || op == "maximum_sharpe" || op == "risk_parity" || op == "long_short" ||
                 op == "rank_weights" || op == "proportional" || op == "betting_against_beta")
             {
-                return span(node.argument("window"));
+                return {span(node.argument("window"))};
             }
             if (op == "pairs_distance")
             {
-                return span(node.argument("formation"));
+                return {span(node.argument("formation"))};
             }
             if (op == "moving_average" || op == "min_dollar_volume")
             {
-                return span(node.argument("window"), 1);
+                return {span(node.argument("window"), 1)};
             }
             if (op == "lag")
             {
-                return span(node.argument("by"));
+                return {span(node.argument("by"))};
             }
-            return {};
+            return {Lookback{}};
         }
 
-        Lookback walk(const Node &node, const Program &program)
+        Paths walk(const Node &node, const Program &program)
         {
             if (node.expansion)
             {
@@ -204,25 +267,26 @@ namespace quantBacktest::script
                         }
                     }
                 }
-                return {};
+                return {Lookback{}};
             }
-            Lookback children;
+            Paths children{Lookback{}};
             for (const auto &[name, value] : node.arguments)
             {
-                children = longest(children, walk(value, program));
+                add(children, walk(value, program));
             }
             for (const Node &item : node.items)
             {
-                children = longest(children, walk(item, program));
+                add(children, walk(item, program));
             }
             // A time series of an expression reads that expression in the
             // past: the lookbacks add up. Anything else reads its arguments
-            // on the day: the longest wins.
+            // on the day, each on a path of its own.
             if (node.kind == Node::Kind::Call && (node.text == "moving_average" || node.text == "lag" || node.text == "beta" || node.text == "shrunk_beta"))
             {
                 return plus(own(node), children);
             }
-            return longest(own(node), children);
+            add(children, own(node));
+            return children;
         }
 
         bool sameText(const std::vector<std::string> &values, const std::string &name)
@@ -461,16 +525,17 @@ namespace quantBacktest::script
                 }
                 else if (errors_.empty() && hasSchedule && hasPortfolio && !program.universe.empty())
                 {
-                    const Lookback portfolioWarm = walk(program.portfolio, program);
-                    Lookback warm = portfolioWarm;
+                    const Paths portfolioWarm = walk(program.portfolio, program);
+                    Paths warm = portfolioWarm;
                     for (const Node &o : program.overlays)
                     {
                         // The unscaled portfolio is measured over the window
                         // after its first target.
-                        warm = longest(warm, o.text == "volatility_managed" || o.text == "risk_managed" ? plus(portfolioWarm, span(o.argument("window")))
-                                                                                                        : walk(o, program));
+                        add(warm, o.text == "volatility_managed" || o.text == "risk_managed" ? plus(portfolioWarm, {span(o.argument("window"))})
+                                                                                             : walk(o, program));
                     }
-                    program.warm_up = warm;
+                    program.warm_up = bound(warm);
+                    program.warm_up_paths = std::move(warm);
                     result.program = std::move(program);
                 }
                 result.errors = std::move(errors_);
@@ -857,6 +922,31 @@ namespace quantBacktest::script
                 if ((op == "top" || op == "bottom") && node.arguments.size() > 0)
                 {
                     sizeRule(node.argument("size"));
+                }
+                if (op == "residual_volatility" || op == "low_idiosyncratic_volatility")
+                {
+                    // Least squares on a constant and K factors leaves
+                    // window - K - 1 degrees of freedom: at zero, the operator
+                    // has no value on any day.
+                    const std::size_t factors = node.argument("factors").items.size();
+                    const Node &window = node.argument("window");
+                    if (window.number < static_cast<double>(factors + 2))
+                    {
+                        const std::string least = std::to_string(factors + 2);
+                        error(window.at, "a regression on " + std::to_string(factors) + " factors and a constant needs at least " + least +
+                                             " daily returns to leave a residual: write window=" + least + "d or more");
+                    }
+                }
+                if (op == "spread")
+                {
+                    // A window of n days holds n - 1 pairs of days.
+                    const Node &window = node.argument("window");
+                    const Node &pairs = node.argument("min_pairs");
+                    if (pairs.number > window.number - 1.0)
+                    {
+                        error(window.at, "a window of " + numberText(window.number) + " days holds " + numberText(window.number - 1.0) +
+                                             " pairs of days, and min_pairs asks for " + numberText(pairs.number));
+                    }
                 }
                 if (op == "every" && !node.argument("anchor").is_none() && !parse_date(node.argument("anchor").text))
                 {
@@ -1712,7 +1802,7 @@ namespace quantBacktest::script
 
     Lookback lookback_of(const Node &node, const Program &program)
     {
-        return walk(node, program);
+        return bound(walk(node, program));
     }
 
     CheckResult check(const Script &script, const CheckOptions &options)

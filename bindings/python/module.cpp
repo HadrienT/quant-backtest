@@ -2916,12 +2916,12 @@ namespace
         return out;
     }
 
-    py::dict toWarmUp(const qs::Lookback &lookback)
+    py::dict toWarmUp(const qs::Program &program)
     {
         py::dict out;
-        out["months"] = lookback.months;
-        out["days"] = lookback.days;
-        out["text"] = qs::describe(lookback);
+        out["months"] = program.warm_up.months;
+        out["days"] = program.warm_up.days;
+        out["text"] = qs::describe(program.warm_up_paths);
         return out;
     }
 
@@ -2936,7 +2936,7 @@ namespace
         out["errors"] = toErrors(v.errors);
         out["canonical"] = v.ok ? py::object(py::str(v.canonical)) : py::object(py::none());
         out["fingerprint"] = v.ok ? py::object(py::str(v.fingerprint)) : py::object(py::none());
-        out["warm_up"] = v.ok ? py::object(toWarmUp(v.program->warm_up)) : py::object(py::none());
+        out["warm_up"] = v.ok ? py::object(toWarmUp(*v.program)) : py::object(py::none());
         out["read_back"] = v.ok ? py::object(py::str(v.read_back)) : py::object(py::none());
         return out;
     }
@@ -3267,7 +3267,7 @@ namespace
         out["fingerprint"] = v.fingerprint;
         out["canonical"] = v.canonical;
         out["read_back"] = v.read_back;
-        out["warm_up"] = toWarmUp(v.program->warm_up);
+        out["warm_up"] = toWarmUp(*v.program);
     }
 
     qs::Validation checked(const std::string &script, bool allowShort, bool allowBorrowing)

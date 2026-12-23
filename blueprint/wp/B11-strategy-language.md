@@ -124,9 +124,14 @@ expected, and so on.
 trading day on or before the same day of the month twelve months earlier.
 
 **Every operator declares its lookback.** The warm-up of the script is, along each path of the tree,
-the sum of the lookbacks, and its maximum over the paths; it is reported as months plus days. When
-the script runs, the first day on which every path reaches only data inside the data is computed
-from the dates, before anything is decided.
+the sum of the lookbacks, and its maximum over the paths. Months and days do not compare without the
+dates, so the paths are kept: `return(12m)` beside a window of 252 days needs "12 months, or 252
+trading days, whichever is longer", and not one after the other (issue #101). `warm_up` also gives
+the largest number of months and of days over the paths. When the script runs, the first day on
+which every path reaches only data inside the data is computed from the dates; the run decides
+nothing before, and the check of the data length, in a run and in a decision at a date, is that same
+rule. A portfolio scaled by its realized volatility is first formed unscaled over that window: it
+comes after every path (except to sell everything on a day without a portfolio, `on_undefined cash`).
 
 | Family | Operators | Runs in |
 |---|---|---|
@@ -160,7 +165,7 @@ latest filing made **on or before** the decision date (`sec_fundamentals.filed` 
 2. **Type checker** → typed tree, or a list of errors, each with its position and a message written
    for a reader. The assistant of `quant-modeling` feeds them back to the language model.
 3. **Domain checker** → refuses what is well typed but meaningless: a short leg without
-   `allow_short`, a signal or score that the portfolio does not use, an operator of a later work
+   `allow_short`, a window that no run can use, a signal or score that the portfolio does not use, an operator of a later work
    package, two risk rules with different estimators, bounds on risk parity. With the data (at run
    time): a warm-up longer than the data, a name the data do not hold.
 4. **Canonical form** → the tree in JSON: keys sorted, every argument named, defaults written out,
