@@ -215,6 +215,10 @@ namespace quantBacktest
         {
             PairMarket market(days, 2 * couples);
             testing::SyntheticMarket &m = market.m;
+            if (days / 2 + 5 * m.assets > days)
+            {
+                throw Error("too few days for the splits of this market");
+            }
             std::mt19937_64 rng(seed);
             std::normal_distribution<Real> normal(0.0, 1.0);
             std::uniform_real_distribution<Real> uniform(0.0, 1.0);
@@ -1932,14 +1936,18 @@ namespace quantBacktest
     // too few pairs: the run stops, whatever on_undefined says.
     TEST(PairsStrategy, AFormationOfOneReturnStopsTheRun)
     {
-        PairMarket market = eventful(12, 3, 11);
+        PairMarket market(12, 4);
+        std::mt19937_64 rng(11);
+        std::normal_distribution<Real> normal(0.0, 0.03);
         for (Index t = 0; t < market.m.days; ++t)
         {
+            for (Index i = 0; i < market.m.assets; ++i)
+            {
+                market.close(t, i) = 100.0 * std::exp(normal(rng));
+            }
             const std::chrono::year_month_day first{std::chrono::year{2020}, std::chrono::month{static_cast<unsigned>(t + 1)}, std::chrono::day{1}};
             market.m.dates[t] = static_cast<Date>(std::chrono::sys_days{first}.time_since_epoch().count());
         }
-        market.m.dividends.clear();
-        market.m.splits.clear();
         const auto run = [&](Index months)
         {
             AllocationStrategy strategy(allocation({{months, true}, 2, 1, 2.0, PairNormalization::Formation}, {CalendarRule::FirstDayOfMonth, 0, {}}, OnUndefined::Hold));
