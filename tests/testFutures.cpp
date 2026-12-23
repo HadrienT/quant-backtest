@@ -16,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -712,6 +713,75 @@ namespace quantBacktest
             for (Index i = 0; i < f.assets; ++i)
             {
                 EXPECT_EQ(d.run.shares[day * f.assets + i], full.strategy.shares[day * f.assets + i]);
+            }
+        }
+    }
+
+    // With days of extra lag too (issue #90). A roll waits like any order: the
+    // live decision must not send it again before it is executed. A day
+    // without a rebalancing but with targets is a roll.
+    TEST(FuturesRoots, ALiveRollIsSentOnceWhateverTheLag)
+    {
+        const FuturesMarket f = makeFutures(160, 3, 80);
+        const FuturesBook book{{{"ES", {1, 2, 3}}}, 8};
+        for (const bool drift : {false, true})
+        {
+            AllocationConfig allocation;
+            allocation.method = AllocationMethod::EqualWeight;
+            allocation.lookback = 30;
+            allocation.rebalancing = every_n_days(drift ? 25 : 90);
+            if (drift)
+            {
+                allocation.rebalancing.drift = DriftBand{0.01, kNaN, DriftAction::ToTarget};
+            }
+            for (Index lag = 0; lag <= 3; ++lag)
+            {
+                SCOPED_TRACE("lag " + std::to_string(lag) + (drift ? ", drift" : ", calendar only"));
+                BacktestConfig c = config();
+                c.extra_lag_days = lag;
+                c.sizing = Sizing::AtDecisionClose;
+                c.whole_shares = true;
+                const ComparedRuns full = run_with_comparisons(f.data(), allocation, c, {}, &book);
+                Index rolls = 0;
+                std::optional<Index> sent;
+                for (Index day = 30; day + lag + 1 < f.days; ++day)
+                {
+                    const DecisionAt d = decide_at(f.through(day + 1).data(), allocation, c, {}, &book);
+                    const Date today = f.spot.dates[day];
+                    const auto &orders = full.strategy.journal;
+                    ASSERT_EQ(d.rebalances, std::any_of(full.allocations.begin(), full.allocations.end(), [&](const AllocationRecord &r)
+                                                        { return r.date == today; }))
+                        << day;
+                    const bool traded = std::any_of(orders.begin(), orders.end(), [&](const OrderRecord &o)
+                                                    { return o.decision_date == today && o.status != OrderStatus::Expired; });
+                    const std::vector<Real> &targets = d.run.decision_targets;
+                    if (targets.empty())
+                    {
+                        EXPECT_FALSE(traded) << day;
+                        continue;
+                    }
+                    if (!d.rebalances)
+                    {
+                        ++rolls;
+                        ASSERT_TRUE(traded) << day;
+                    }
+                    // Only the calendar decides while an order waits.
+                    if (!d.rebalances || d.record->reasons.front().cause != RebalanceCause::Calendar)
+                    {
+                        EXPECT_TRUE(!sent || day > *sent + lag) << day << ", the order of " << *sent << " still waiting";
+                    }
+                    sent = day;
+                    for (Index i = 0; i < f.assets; ++i)
+                    {
+                        const bool cut = std::any_of(orders.begin(), orders.end(), [&](const OrderRecord &o)
+                                                     { return o.decision_date == today && o.asset == i && o.status != OrderStatus::Filled; });
+                        if (!std::isnan(targets[i]) && !cut)
+                        {
+                            EXPECT_EQ(full.strategy.shares[f.at(day + 1 + lag, i)], targets[i]) << day << ", asset " << i;
+                        }
+                    }
+                }
+                EXPECT_GE(rolls, 1u);
             }
         }
     }

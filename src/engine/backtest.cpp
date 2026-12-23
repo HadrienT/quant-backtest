@@ -589,8 +589,12 @@ namespace quantBacktest
                 {
                     execute(pending, t, market_.close);
                 }
-                else if (pending.due < days_)
+                else
                 {
+                    // Even when it is due after the last day of the data: it
+                    // is never executed, and the strategy waits for it as in
+                    // a longer run. A decision taken on the data up to a day
+                    // is then the one of the backtest on that day.
                     pending_.push_back(std::move(pending));
                 }
             }
