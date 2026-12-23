@@ -3860,7 +3860,9 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("strike"), py::arg("maturity"), py::arg("rebalances"), py::arg("paths"), py::arg("seed"),
           py::arg("is_call") = true, py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
           "Coefficients a, b, c of the minimum-variance delta of Hull and White (2017),\n"
-          "estimated on simulated paths of the world. Estimate on one seed, hedge on another.");
+          "estimated on simulated paths of the world. Estimate on one seed, hedge on another.\n\n"
+          "They hold for one type of option, a call by default: to hedge a put, estimate them\n"
+          "with is_call=False. The dict returned does not name the type.");
 
     m.def("option_strategy", &optionStrategy,
           py::arg("underlying"), py::arg("chain"), py::arg("terms"), py::arg("settlements") = py::none(),
@@ -3907,6 +3909,9 @@ PYBIND11_MODULE(quantbacktest, m)
           "     'xi', 'rho'}. Rates are continuous, per year; maturity is in years.\n"
           "hedge: black_scholes_fixed (needs hedge_volatility), black_scholes_implied,\n"
           "    skew_adjusted, minimum_variance (needs coefficients) or true_model.\n"
+          "coefficients: dict a, b, c of fit_minimum_variance_delta(), read as those of the type\n"
+          "    (call or put) of the option hedged. It is not checked: for a put, estimate them\n"
+          "    with is_call=False. A hedging option of the other type is corrected by parity.\n"
           "rebalances: number of equally spaced rebalancings over the option's life.\n"
           "hedging_options: one or two dicts {'strike', 'maturity', 'is_call'}, none expiring\n"
           "    before the hedged option; they trade at the world's price. With them, all of:\n"
@@ -3919,8 +3924,9 @@ PYBIND11_MODULE(quantbacktest, m)
           "gamma_integral (black_scholes_fixed only, else None); explanation (delta, gamma,\n"
           "theta, vega, unexplained); option_hedge (None without hedging options, else\n"
           "initial_quantities (negative = sold), initial_prices, largest_quantity,\n"
-          "largest_net_gamma, largest_net_vega, singular_steps, limited_steps, share_costs,\n"
-          "option_costs, explanation, step_error_deviation); pnl (one value per path);\n"
+          "largest_net_gamma, largest_net_vega, singular_steps, limited_steps, kept_fraction,\n"
+          "share_costs, option_costs, explanation, step_error_deviation); pnl (one value per\n"
+          "path);\n"
           "uncalibrated_steps; convention.");
 #endif
 

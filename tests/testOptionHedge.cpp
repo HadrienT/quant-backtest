@@ -430,6 +430,27 @@ namespace quantBacktest
         }
     }
 
+    // The same with a hedging option that outlives the hedged one: its call and
+    // its put, which differ by a forward, are the same hedge once the shares have
+    // removed the delta, on every path. The two deltas differ by e^{-q tau} with
+    // the time left to the hedging option, not to the hedged one.
+    TEST(OptionHedge, ALongerCallAndItsPutAreTheSameHedge)
+    {
+        for (const HedgeKind hedge : {HedgeKind::BlackScholesImplied, HedgeKind::SkewAdjusted, HedgeKind::MinimumVariance, HedgeKind::TrueModel})
+        {
+            for (const bool isCall : {true, false})
+            {
+                HedgingConfig c = hestonWorld(hedge, 63, 100);
+                c.world.dividend_yield = 0.05;
+                c.option.is_call = isCall;
+                c.coefficients = {-0.2, 0.1, 0.05};
+                const HedgingResult call = run_hedging_backtest(with(c, NeutralGreeks::Vega, {{100.0, 0.5, true}}, 2.0));
+                const HedgingResult put = run_hedging_backtest(with(c, NeutralGreeks::Vega, {{100.0, 0.5, false}}, 2.0));
+                EXPECT_LT(largestGap(call.pnl, put.pnl), 1e-10) << call.convention;
+            }
+        }
+    }
+
     // The hedging options trade at the price of the world, not at the hedger's.
     // Bought at the hedger's volatility and sold at the world's price, the
     // option leaves the difference, at once and for certain; priced by the
