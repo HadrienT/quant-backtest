@@ -232,7 +232,8 @@ graph TD
 How to read it:
 
 - **B9 to B16 are delivered ([`wp/B16-costs-capacity.md`](wp/B16-costs-capacity.md); the borrow fees on real data wait for HadrienT/data-ingest#91).** Pairs and residual statistical arbitrage, taken out of
-  B12, are B19 (issue #61): ADR-022, on state in the language, is proposed and waits for the maintainer.
+  B12, are B19 (issue #61): ADR-022, on state in the language, is proposed and waits for the maintainer;
+  `pairs_distance` is written from it, `stat_arb_residual` is not.
 - **B11 is the keystone** of the natural-language path. The assistant, the read-back, the
   promotion and the live decision all go through the script.
 - **B12 needs data that partly exists**: prices, `sec_fundamentals` with its `filed` date, and the

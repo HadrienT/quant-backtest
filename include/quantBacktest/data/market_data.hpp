@@ -224,6 +224,9 @@ namespace quantBacktest
         Real split_ratio(Index day, Index asset) const noexcept;
         Real dividend(Index day, Index asset) const noexcept;
 
+        /// The first day on which `asset` no longer trades; `npos` if none.
+        Index delisting_day(Index asset) const noexcept { return delisting_day_[asset]; }
+
       private:
         std::vector<Dividend> dividends_;
         std::vector<Index> dividend_offsets_;
@@ -231,6 +234,7 @@ namespace quantBacktest
         std::vector<Index> split_offsets_;
         std::vector<Delisting> delistings_;
         std::vector<Index> delisting_offsets_;
+        std::vector<Index> delisting_day_;
     };
 
     /// What was known at the close of one day: every accessor refuses a row
@@ -264,6 +268,16 @@ namespace quantBacktest
         /// True when no universe was given.
         bool in_universe(Index s, Index asset) const;
 
+        /// True from the first day on which the asset no longer trades. An
+        /// asset without a `Delisting` is never delisted, quoted or not.
+        bool delisted(Index s, Index asset) const { return events_->delisting_day(asset) <= checked(s); }
+
+        /// False when the table of borrow fees has no fee for the asset over
+        /// the period that ends on day s: the engine then rejects a short sale
+        /// and buys a short position back. True without that table (one rate
+        /// for every asset, or none), and for a future, which borrows nothing.
+        bool can_be_borrowed(Index s, Index asset) const;
+
         /// Simple rate of the period that ends on day s; zero when no rate
         /// series was given.
         Real cash_rate(Index s) const;
@@ -271,6 +285,10 @@ namespace quantBacktest
         /// The curve of a column on day s; a point with NaN closes when the
         /// market has none (an equity, or a market of contracts).
         CurvePoint curve(Index s, Index asset) const;
+
+        /// True when the columns are equities then futures products
+        /// (`RootMarket`), and not the assets of the data.
+        bool shows_products() const noexcept { return !source_.empty(); }
 
         /// Number of columns of a table the caller gives beside the prices (a
         /// universe, the groups, the fundamentals): those of the data, which
@@ -324,6 +342,8 @@ namespace quantBacktest
         MatrixView high_;
         MatrixView low_;
         MatrixView volume_;
+        MatrixView borrow_fee_;
+        std::span<const InstrumentSpec> instruments_;
         std::span<const std::uint8_t> universe_;
         std::span<const Real> cash_rate_;
         std::span<const CurvePoint> curve_;

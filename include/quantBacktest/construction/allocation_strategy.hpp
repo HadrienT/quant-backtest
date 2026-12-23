@@ -2,6 +2,7 @@
 #define QUANTBACKTEST_CONSTRUCTION_ALLOCATION_STRATEGY_HPP
 
 #include "quantBacktest/construction/futures_roots.hpp"
+#include "quantBacktest/construction/pairs.hpp"
 #include "quantBacktest/construction/rebalance_policy.hpp"
 #include "quantBacktest/construction/signal_portfolio.hpp"
 #include "quantBacktest/core/run_control.hpp"
@@ -35,6 +36,10 @@ namespace quantBacktest
         /// score: the time-series momentum of Moskowitz, Ooi and Pedersen
         /// (2012), whose score is a signed size (B12).
         TimeSeries,
+        /// Pairs trading (Gatev, Goetzmann and Rouwenhorst 2006, ADR-022):
+        /// it takes its parameters in `AllocationConfig::pairs`, forms its
+        /// pairs on the calendar and reads their sides every day.
+        PairsDistance,
     };
 
     /// What the strategy does on a day when the portfolio asked for does not
@@ -194,6 +199,11 @@ namespace quantBacktest
 
         OnUndefined on_undefined = OnUndefined::Fail;
 
+        /// For pairs_distance, and only for it: the lookback, the bounds and
+        /// the other fields above are then not read, those that would act on
+        /// the weights being refused.
+        std::optional<PairsConfig> pairs;
+
         /// True when the portfolio may hold short positions.
         bool sells_short() const noexcept;
         /// True when the portfolio may hold more than its capital: levered
@@ -252,10 +262,26 @@ namespace quantBacktest
         /// position that cannot be valued.
         const std::vector<Real> &held() const noexcept { return held_; }
 
+        /// For pairs_distance: every pair formed so far and what it did, in the
+        /// order of the formations, then from the closest.
+        const std::vector<PairRecord> &pairs() const noexcept { return pairs_; }
+
+        /// For pairs_distance: the pairs that can trade after the last day the
+        /// strategy was asked to decide.
+        std::vector<LivePair> live_pairs() const;
+
         /// The method and its parameters, in English.
         std::string describe() const;
 
       private:
+        /// The pairs formed on one day, with their first entry in `pairs_`.
+        struct LiveSet
+        {
+            PairSet set;
+            Index first;
+        };
+
+        void decidePairs(const MarketView &market, const BookView &book, Decision &decision);
         void estimate(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
         void estimateOrThrow(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
         void checkTriggers(const MarketView &market, Decision &decision);
@@ -291,10 +317,13 @@ namespace quantBacktest
         Index shadowDay_ = 0;
         /// The last portfolios formed, oldest first, one weight per asset.
         std::vector<std::vector<Real>> cohorts_;
+        /// The live sets of pairs, oldest first: a cache of `fold_pairs`.
+        std::vector<LiveSet> sets_;
+        std::vector<PairRecord> pairs_;
     };
 
-    /// Throws when the allocation needs what the run does not allow: a
-    /// volatility target above 100 % gross without borrowing.
+    /// Throws when the allocation needs what the run does not allow: short
+    /// positions, or a gross exposure above 100 % without borrowing.
     void check_against(const AllocationConfig &allocation, const BacktestConfig &backtest);
 
     /// The decision of an allocation on the last day of `market`, taken by
@@ -316,6 +345,8 @@ namespace quantBacktest
         std::vector<StrategyColumn> columns;
         /// The days without a portfolio up to the decision day.
         std::vector<UndefinedDay> undefined_days;
+        /// For pairs_distance: the pairs alive on the decision day.
+        std::vector<LivePair> pairs;
     };
 
     DecisionAt decide_at(const MarketData &market, const AllocationConfig &allocation, const BacktestConfig &backtest, const RunControl &control = {},
@@ -335,8 +366,11 @@ namespace quantBacktest
     /// the same costs:
     ///
     /// - the equal-weight portfolio, rebalanced on the same days, over every
-    ///   asset that can be held (the selection of a script left out);
-    /// - buy and hold of the strategy's first weights.
+    ///   asset that can be held (the selection of a script left out); for
+    ///   pairs_distance, over the assets eligible for formation, from the
+    ///   first formation date on;
+    /// - buy and hold of the strategy's first weights; not for pairs_distance,
+    ///   whose first decision is the first pair to open (ADR-022, choice 9).
     ///
     /// - the strategy itself without costs, when it has costs.
     ///
@@ -346,7 +380,10 @@ namespace quantBacktest
         BacktestResult strategy;
         std::vector<AllocationRecord> allocations;
         BacktestResult equal_weight;
-        BacktestResult buy_and_hold;
+        /// Absent when it would compare nothing: `buy_and_hold_omitted` then
+        /// says why.
+        std::optional<BacktestResult> buy_and_hold;
+        std::string buy_and_hold_omitted;
         /// The strategy again with no transaction cost at all: gross and net
         /// side by side (section 5.2). Absent when the run had no cost.
         std::optional<BacktestResult> gross;
@@ -358,6 +395,8 @@ namespace quantBacktest
         /// the equities, then the products. Empty without futures, where
         /// they are the assets of the market.
         std::vector<StrategyColumn> columns;
+        /// For pairs_distance: every pair formed, and what it did.
+        std::vector<PairRecord> pairs;
     };
 
     /// With futures in the market, `futures` says how the products map to

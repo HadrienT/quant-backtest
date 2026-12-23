@@ -171,6 +171,10 @@ namespace quantBacktest::script
             {
                 return span(node.argument("window"));
             }
+            if (op == "pairs_distance")
+            {
+                return span(node.argument("formation"));
+            }
             if (op == "moving_average" || op == "min_dollar_volume")
             {
                 return span(node.argument("window"), 1);
@@ -900,8 +904,12 @@ namespace quantBacktest::script
                         error(shortLeg.at, "the legs overlap: together they take more than 100% of the assets");
                     }
                 }
-                if ((op == "rank_weights" || op == "proportional" || op == "betting_against_beta" || op == "ts_momentum") && node.type == Type::Portfolio &&
-                    !options_.allow_short)
+                if (op == "pairs_distance" && node.argument("formation").type == Type::Days && node.argument("formation").number < 2.0)
+                {
+                    error(node.argument("formation").at, "the standard deviation of a pair needs at least 2 daily returns: write formation=2d or more");
+                }
+                if ((op == "rank_weights" || op == "proportional" || op == "betting_against_beta" || op == "ts_momentum" || op == "pairs_distance") &&
+                    node.type == Type::Portfolio && !options_.allow_short)
                 {
                     error(node.at, op + " holds a short leg: the run must allow short selling (allow_short)");
                 }
@@ -1532,9 +1540,49 @@ namespace quantBacktest::script
                 }
             }
 
+            // A pair closes on the day it crosses, whatever the weights are, and
+            // its formation days are those of the calendar (ADR-022, points 3
+            // and 7): nothing else may move a weight or hold a trade back.
+            void pairsDomain(const Program &program)
+            {
+                for (const Node &o : program.overlays)
+                {
+                    error(o.at, o.text + " does not apply to pairs_distance: the size of a leg is fixed when its pair opens, and nothing may hold back its "
+                                         "closing");
+                }
+                const Node &drift = program.schedule.argument("drift");
+                if (!drift.is_none())
+                {
+                    error(drift.at, "drift does not apply to pairs_distance: a leg grows with its own return until its pair closes");
+                }
+                for (const char *name : {"cooldown", "min_trade"})
+                {
+                    const Node &value = program.schedule.argument(name);
+                    if (value.number != 0.0)
+                    {
+                        error(value.at, std::string(name) + " does not apply to pairs_distance: it could hold back the closing of a pair");
+                    }
+                }
+                const Node &rebalance = program.schedule.argument("rebalance");
+                if (rebalance.is_none())
+                {
+                    error(rebalance.at, "pairs_distance forms its pairs on a calendar: it needs a rebalancing calendar");
+                }
+                else if (rebalance.kind == Node::Kind::Call && rebalance.argument("anchor").is_none())
+                {
+                    error(rebalance.at, "pairs_distance needs the anchor of every(...), the first formation date: every(21d, anchor=\"2015-01-02\"); without "
+                                        "one the pairs would depend on the first date of the data");
+                }
+            }
+
             void domain(const Program &program)
             {
                 const Node &portfolio = program.portfolio;
+                if (portfolio.text == "pairs_distance")
+                {
+                    pairsDomain(program);
+                    return;
+                }
                 const Node &rebalance = program.schedule.argument("rebalance");
                 const Node *estimator = nullptr;
                 bool risk = false;

@@ -1,4 +1,5 @@
 #include "quantBacktest/script/operators.hpp"
+#include "quantBacktest/construction/pairs.hpp"
 #include "quantBacktest/script/strategy_script.hpp"
 
 #include <cmath>
@@ -59,6 +60,12 @@ namespace quantBacktest::script
                 {"spread.estimator.corwin_schultz", "the Corwin-Schultz (2012) estimator"},
                 {"spread.estimator.abdi_ranaldo", "the Abdi-Ranaldo (2017) estimator"},
                 {"impact.model.sqrt", "a square-root"},
+                {"pairs_distance.normalized.formation", "at the start of the formation period"},
+                {"pairs_distance.normalized.trading", "on the formation day"},
+                {"pairs_distance.end.next_rebalancing", "on the first day of the next period"},
+                {"pairs_distance.first.fixed_share", "from the first set on"},
+                {"pairs_distance.outside.close", "is closed"},
+                {"pairs_distance.shared.reset", "go back to that size"},
                 {"neutral.to.dollar", "dollar neutral"},
                 {"neutral.to.beta", "beta neutral"},
                 {"neutral.to.sector", "neutral within each sector"},
@@ -107,6 +114,16 @@ namespace quantBacktest::script
                 }
                 lines.push_back(costs());
                 const std::string &rule = program_.on_undefined;
+                if (program_.portfolio.text == "pairs_distance")
+                {
+                    lines.push_back(std::string("If fewer pairs can be formed on a rebalancing day, ") +
+                                    (rule == "hold"   ? "the set of that day is empty and the others go on"
+                                     : rule == "cash" ? "every set ends and the portfolio sells everything that day"
+                                                      : "the run stops with an error") +
+                                    " (on_undefined " + rule + ")" + (rule == "fail" ? "." : "; the result lists those days."));
+                    lines.push_back("The first decision needs " + describe(program_.warm_up) + " of data before it.");
+                    return join(lines);
+                }
                 lines.push_back(std::string("If no portfolio can be formed on a rebalancing day (no positive expected excess return for the highest Sharpe "
                                             "ratio, no neutral portfolio, an empty leg), ") +
                                 (rule == "hold"   ? "the portfolio keeps what it holds and trades nothing that day"
@@ -365,8 +382,34 @@ namespace quantBacktest::script
                 return ", estimated with " + w(call, "covariance") + " over the last " + w(call, "window") + " of daily returns, on " + w(call, "expanding");
             }
 
+            // Gatev, Goetzmann and Rouwenhorst (2006), and where ADR-022 departs
+            // from them.
+            std::string pairs(const Node &p)
+            {
+                std::string text = "Portfolio: pairs trading (Gatev, Goetzmann and Rouwenhorst 2006). On each rebalancing day, among the assets in the "
+                                   "universe that day and quoted on every day of the last " +
+                                   w(p, "formation") + ", each asset is matched with the one whose total return index was the closest over that period, by "
+                                                       "the sum of the squared differences, and the " +
+                                   w(p, "pairs") + " closest pairs are kept.";
+                text += " A pair opens when its two indices differ by more than " + w(p, "open_at") +
+                        " standard deviations of their difference over the formation period, long the lower and short the higher, if the short leg can be "
+                        "borrowed that day, and closes when they cross; the indices compared while trading start " +
+                        w(p, "normalized") + ".";
+                text += " The sides are read after every close, whatever orders wait; a day when one of the two has no quote changes nothing.";
+                text += " A set of pairs is traded for " + w(p, "trading") + " rebalancings; a pair still open then is closed " + w(p, "end") +
+                        ", where the paper closes it on the last day of its own.";
+                text += " A leg opens at 1/(" + w(p, "pairs") + " x " + w(p, "trading") + ") of the value of the portfolio that day, " + w(p, "first") +
+                        ", the rest staying in cash; a pair whose leg leaves the universe " + w(p, "outside") +
+                        "; when a pair changes side, all the open legs of its two assets " + w(p, "shared") + ".";
+                return text + " Also, " + kPairBrokenRule + "; " + kPairReversalRule + "; " + kPairResentRule + ".";
+            }
+
             std::string portfolio(const Node &p)
             {
+                if (p.text == "pairs_distance")
+                {
+                    return pairs(p);
+                }
                 std::string text;
                 if (p.text == "equal_weight")
                 {

@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "quantBacktest/construction/pairs.hpp"
 #include "quantBacktest/script/strategy_script.hpp"
 
 #include "support/script_fuzz.hpp"
@@ -203,6 +204,56 @@ namespace quantBacktest::script
                                                                       << text << "\n"
                                                                       << v.read_back;
             }
+        }
+    }
+
+    // ADR-022, point 7: the read-back says where the pairs depart from the
+    // paper and what the paper leaves open, and each parameter changes the
+    // fingerprint.
+    TEST(ScriptCanonical, TheReadBackOfThePairsSaysEveryRule)
+    {
+        CheckOptions shorts;
+        shorts.allow_short = true;
+        const std::string script = "strategy \"t\"\nuniverse all\nschedule rebalance monthly\n"
+                                   "portfolio pairs_distance(formation=12m, trading=6, pairs=20, open_at=2, normalized=formation,\n"
+                                   "    end=next_rebalancing, first=fixed_share, outside=close, shared=reset)\non_undefined hold\n";
+        const Validation v = validate(script, shorts);
+        ASSERT_TRUE(v.ok) << format(v.errors.front());
+        EXPECT_EQ(v.canonical,
+                  "{\"costs\":[],\"language\":2,\"on_undefined\":\"hold\",\"overlays\":[],"
+                  "\"portfolio\":{\"args\":{\"end\":{\"keyword\":\"next_rebalancing\"},\"first\":{\"keyword\":\"fixed_share\"},\"formation\":{\"months\":12},"
+                  "\"normalized\":{\"keyword\":\"formation\"},\"open_at\":{\"number\":2},\"outside\":{\"keyword\":\"close\"},\"pairs\":{\"number\":20},"
+                  "\"shared\":{\"keyword\":\"reset\"},\"trading\":{\"number\":6}},\"call\":\"pairs_distance\"},"
+                  "\"schedule\":{\"args\":{\"cooldown\":{\"days\":0},\"drift\":{\"keyword\":\"none\"},"
+                  "\"execute\":{\"keyword\":\"next_close\"},\"lag\":{\"days\":0},\"min_trade\":{\"fraction\":0},\"rebalance\":{\"keyword\":\"monthly\"}},"
+                  "\"call\":\"schedule\"},\"scores\":[],\"signals\":[],\"title\":\"t\",\"universe\":\"all\"}");
+        for (const std::string &piece : std::vector<std::string>{
+                 "the 20 closest pairs are kept",
+                 "by more than 2 standard deviations",
+                 "if the short leg can be borrowed that day",
+                 "The sides are read after every close, whatever orders wait; a day when one of the two has no quote changes nothing.",
+                 "the indices compared while trading start at the start of the formation period",
+                 "is closed on the first day of the next period, where the paper closes it on the last day of its own",
+                 "1/(20 x 6) of the value of the portfolio that day, from the first set on, the rest staying in cash",
+                 "a pair whose leg leaves the universe is closed",
+                 "all the open legs of its two assets go back to that size",
+                 kPairBrokenRule,
+                 kPairReversalRule,
+                 kPairResentRule,
+                 "the set of that day is empty and the others go on",
+                 "The first decision needs 12 months of data before it."})
+        {
+            EXPECT_NE(v.read_back.find(piece), std::string::npos) << "'" << piece << "' is missing from\n"
+                                                                  << v.read_back;
+        }
+        for (const auto &[from, to] : std::vector<std::pair<std::string, std::string>>{
+                 {"formation=12m", "formation=6m"}, {"formation=12m", "formation=252d"}, {"trading=6", "trading=5"}, {"pairs=20", "pairs=5"}, {"open_at=2", "open_at=1.5"}, {"normalized=formation", "normalized=trading"}})
+        {
+            std::string text = script;
+            text.replace(text.find(from), from.size(), to);
+            const Validation changed = validate(text, shorts);
+            ASSERT_TRUE(changed.ok) << text;
+            EXPECT_NE(changed.fingerprint, v.fingerprint) << to;
         }
     }
 

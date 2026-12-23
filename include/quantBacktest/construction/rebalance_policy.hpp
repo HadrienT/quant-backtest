@@ -233,16 +233,28 @@ namespace quantBacktest
         /// No portfolio exists on the day, and the strategy goes to cash
         /// (B13, section 4).
         Undefined,
+        /// The pairs of `pairs_distance` (ADR-022): one opened, crossed, was
+        /// still open at the end of its set, or was closed by an event.
+        PairOpened,
+        PairClosed,
+        PairEnded,
+        PairBroken,
+        /// The target of an asset whose last order was not filled in full,
+        /// sent again.
+        Resent,
     };
 
     /// Why a rebalancing happened: the rule, the asset (`npos` for the
     /// portfolio or the calendar), what was observed and the limit it crossed.
+    /// For a pair, `asset` and `other` are its two assets, and the observation
+    /// is the difference of their normalised prices, in standard deviations.
     struct RebalanceReason
     {
         RebalanceCause cause = RebalanceCause::Calendar;
         Index asset = npos;
         Real observed = std::numeric_limits<Real>::quiet_NaN();
         Real limit = std::numeric_limits<Real>::quiet_NaN();
+        Index other = npos;
     };
 
     const char *cause_name(RebalanceCause cause) noexcept;
@@ -256,6 +268,11 @@ namespace quantBacktest
     /// True when `day` is a rebalancing day of the calendar. Reads only the
     /// dates up to `day`.
     bool calendar_fires(const CalendarSchedule &calendar, std::span<const Date> dates, Index day);
+
+    /// The last date on or before the same day of the month, `months` earlier
+    /// than `day`: how a duration in months is counted back, here and in the
+    /// strategy scripts. `npos` when that is before the first date.
+    Index months_before(std::span<const Date> dates, Index day, Index months);
 
     /// Ex-ante covariance of the daily total returns of `assets`, over the
     /// returns that end on `day`, as the model declares; `ledoit_wolf` is the

@@ -84,9 +84,11 @@ the next one, which `RootMarket` now passes through `MarketView::curve`); the po
 `betting_against_beta` (legs levered to a beta of one) and `ts_momentum` (sizes on the ex-ante
 volatility, on equities or futures products); the overlays `volatility_managed`, `risk_managed`
 (scaled on the realized volatility of an unscaled shadow portfolio) and `overlapping` (Jegadeesh and
-Titman holding periods). Pairs and residual statistical arbitrage are left for a work package of
-their own (an ADR on state in the language); the replication against `UMD` belongs to
-`quant-modeling`.
+Titman holding periods). The replication against `UMD` belongs to `quant-modeling`.
+**B19 is in progress** (ADR-022, proposed; issue #61): `pairs_distance` (Gatev, Goetzmann and
+Rouwenhorst 2006) runs: the side of a pair is a fold over the past data (`construction/pairs.hpp`),
+which the strategy only caches, so a decision replayed on one day is the one of the backtest.
+`stat_arb_residual` (Avellaneda and Lee 2010) is not written.
 **B16 is delivered** ([`blueprint/wp/B16-costs-capacity.md`](blueprint/wp/B16-costs-capacity.md)): the
 capacity curve, the break-even capital with its interval by test inversion and the cost sensitivity
 curve, and `strategy_report(capacity=..., cost_sensitivity=...)` lays them out in its

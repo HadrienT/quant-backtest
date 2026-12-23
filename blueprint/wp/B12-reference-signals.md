@@ -53,7 +53,8 @@ pagination.
 | `betting_against_beta(beta)` (portfolio) | Rank weights of minus the betas, each leg levered to a beta of one with those betas; a leg whose beta is not positive is a day without a portfolio | `beta` | Frazzini & Pedersen (2014, §3.2, equations 16 and 17) | 4 |
 | `ts_momentum(lookback, target, center_of_mass)` (portfolio) | Each asset long when its total return over the lookback is above that of cash, short when below, sized at the target over its ex-ante volatility, divided by the number of assets; the volatility is exponentially weighted with $\delta / (1 - \delta)$ the centre of mass, around the weighted mean, annualised with 261 days, over the window (the paper sums to infinity) | `lookback` (12m), `target` (40 %), `center_of_mass` (60d) | Moskowitz, Ooi & Pedersen (2012, §2.4 and §4.1, equation 5) | 4 |
 | `carry()` | Return of the futures if prices stay the same, $(S - F) / F$ for a one-month future, the spot and that future taken on the curve through the active contract and the next one, log-linear in the time to expiry, as the paper extrapolates and interpolates for commodities: $(F_1 / F_2)^{\text{1 month} / (T_2 - T_1)} - 1$, a month being 365.25 / 12 days. NaN for an equity and without a next contract. The paper uses the spot index for equities and zero-coupon rates for bonds, which the engine does not have | — | Koijen, Moskowitz, Pedersen & Vrugt (2018, §2, p. 9; §2.3, equation 9, p. 12) | 5 |
-| `pairs_distance`, `stat_arb_residual` | Pairs on the sum of squared deviations of normalized prices, opened at two standard deviations; residuals on factors as Ornstein-Uhlenbeck processes, traded on the s-score | formation and trading periods, thresholds; factor model, window, thresholds | Gatev, Goetzmann & Rouwenhorst (2006, §2.1 and §2.2, p. 10-12 of the version of February 2006); Avellaneda & Lee (2010, appendix, p. 44) | B19 (section 6) |
+| `pairs_distance(formation, trading, pairs, open_at, normalized, end, first, outside, shared)` (portfolio) | On each rebalancing day, the closest pairs by the sum of squared deviations of normalized prices over the formation period, among the assets quoted on each of its days; a pair opens when the two prices are `open_at` standard deviations of their difference apart, long the lower and short the higher, and closes when they cross, at the end of its set, or on an event of a leg. Rules, departures and what the paper leaves open: ADR-022 | all: `formation` (12m), `trading` (6, monthly), `pairs` (5 and 20), `open_at` (2); the other five name a departure or a silence of the paper | Gatev, Goetzmann & Rouwenhorst (2006, §2.1 and §2.2, p. 10-12 of the version of February 2006) | B19 (section 6) |
+| `stat_arb_residual` | Residuals on factors as Ornstein-Uhlenbeck processes, traded on the s-score | factor model, window, thresholds | Avellaneda & Lee (2010, appendix, p. 44) | B19 (section 6), not written |
 | `quality` | Profitability, growth, safety and payout, each a z-score of ranks | components | Asness, Frazzini & Pedersen (2019) | later |
 
 Momentum crashes (Daniel & Moskowitz 2016, p. 4) are not a signal. They are a check: the report of
@@ -132,7 +133,8 @@ which is an ADR of its own (ADR-022, proposed): they leave B12 for B19.
 | 5 | `carry`, `ts_momentum` on futures products; ADR-013 accepted (delivered) | PR 4, the curve of a product |
 
 `pairs_distance` and `stat_arb_residual` need a state in the language: they are B19 (issue #61), whose
-rules and acceptance tests are in ADR-022, proposed. The replication against `UMD` reads Postgres: it is a
+rules and acceptance tests are in ADR-022, proposed. `pairs_distance` is written, `stat_arb_residual` is
+not. The replication against `UMD` reads Postgres: it is a
 test of `quant-modeling`, on the wheel (`quant-modeling#674`).
 
 **Language version 2.** In version 1, `momentum` had defaults (`lookback=12m`, `skip=1m`), against

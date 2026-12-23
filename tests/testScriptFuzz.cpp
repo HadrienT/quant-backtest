@@ -28,7 +28,7 @@ namespace quantBacktest::script
             }
         }
 
-        void check(const std::string &text)
+        void check(const std::string &text, const CheckOptions &options = {})
         {
             const ParseResult first = parse(text);
             expectLocated(text, first);
@@ -39,7 +39,7 @@ namespace quantBacktest::script
 
             // The checks never throw either, and a script either passes them
             // or fails with located errors, never both.
-            const CheckResult checked = compile(text);
+            const CheckResult checked = compile(text, options);
             ASSERT_NE(checked.program.has_value(), !checked.errors.empty()) << text;
             for (const Diagnostic &d : checked.errors)
             {
@@ -49,7 +49,7 @@ namespace quantBacktest::script
             }
             if (checked.program)
             {
-                ASSERT_EQ(to_json(checked.program->portfolio), to_json(compile(text).program->portfolio));
+                ASSERT_EQ(to_json(checked.program->portfolio), to_json(compile(text, options).program->portfolio));
             }
         }
 
@@ -83,6 +83,22 @@ namespace quantBacktest::script
             {
                 check(fuzzer.mutated(text));
             }
+        }
+    }
+
+    // The scripts above never sell short: the pairs need the run to allow it.
+    TEST(ScriptFuzz, MutatedPairsCheckOrFailWithLocatedErrors)
+    {
+        testing::ScriptFuzzer fuzzer(61);
+        CheckOptions shorts;
+        shorts.allow_short = true;
+        const std::string pairs = "strategy \"Pairs\"\nuniverse all\nschedule rebalance every(21d, anchor=\"2015-01-02\"), lag 1d\n"
+                                  "portfolio pairs_distance(formation=12m, trading=6, pairs=20, open_at=2, normalized=trading,\n"
+                                  "    end=next_rebalancing, first=fixed_share, outside=close, shared=reset)\non_undefined hold\n";
+        ASSERT_TRUE(compile(pairs, shorts).program);
+        for (int k = 0; k < 4000; ++k)
+        {
+            check(fuzzer.mutated(pairs), shorts);
         }
     }
 

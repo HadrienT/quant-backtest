@@ -5,6 +5,7 @@
 
 #include "quantBacktest/construction/allocation_strategy.hpp"
 #include "quantBacktest/construction/futures_roots.hpp"
+#include "quantBacktest/construction/pairs.hpp"
 #include "quantBacktest/construction/signal_portfolio.hpp"
 #include "quantBacktest/core/error.hpp"
 #include "quantBacktest/costs/cost_model.hpp"
@@ -781,6 +782,76 @@ namespace quantBacktest::script
         }
     }
 
+    // ADR-022: the script of the pairs runs the allocation of the engine, bit
+    // for bit, and its first decision waits for its formation period.
+    TEST(ScriptInterpreter, ThePairsRunTheEngineRuleBitForBit)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(400, 12, 17);
+        const std::vector<Real> borrow(market.days, 0.01 / 252.0);
+        MarketData data = market.data();
+        data.borrow_rate = borrow;
+        const ProportionalCost cost(0.0005);
+        BacktestConfig config = backtest(&cost);
+        config.allow_short = true;
+        CheckOptions shorts;
+        shorts.allow_short = true;
+        const std::string anchor = format_date(market.dates[70]);
+        const struct
+        {
+            std::string schedule;
+            std::string parameters;
+            CalendarSchedule calendar;
+            PairsConfig pairs;
+            std::string warm_up;
+        } cases[] = {
+            {"monthly", "formation=3m, trading=4, pairs=3, open_at=1.5, normalized=formation", {CalendarRule::FirstDayOfMonth, 0, std::nullopt}, {{3, true}, 4, 3, 1.5, PairNormalization::Formation}, "3 months"},
+            {"every(15d, anchor=\"" + anchor + "\")", "formation=60d, trading=2, pairs=4, open_at=1, normalized=trading", {CalendarRule::EveryNDays, 15, market.dates[70]}, {{60, false}, 2, 4, 1.0, PairNormalization::Trading}, "60 trading days"},
+        };
+        for (const auto &c : cases)
+        {
+            const Program program = compiled("strategy \"t\"\nuniverse all\nschedule rebalance " + c.schedule + "\nportfolio pairs_distance(" + c.parameters +
+                                                 ", end=next_rebalancing, first=fixed_share, outside=close, shared=reset)\non_undefined hold\n",
+                                             shorts);
+            EXPECT_EQ(describe(program.warm_up), c.warm_up);
+            const ScriptPlan plan = script::plan(program, {}, data.assets, data.dates, 252.0);
+            AllocationConfig built;
+            built.method = AllocationMethod::PairsDistance;
+            built.pairs = c.pairs;
+            built.rebalancing = RebalancePolicy{};
+            built.rebalancing.calendar = c.calendar;
+            built.on_undefined = OnUndefined::Hold;
+            const ComparedRuns scripted = run_with_comparisons(data, plan.allocation, config);
+            const ComparedRuns reference = run_with_comparisons(data, built, config);
+            EXPECT_TRUE(identical(scripted.strategy.value, reference.strategy.value)) << c.schedule;
+            EXPECT_TRUE(identical(scripted.strategy.shares, reference.strategy.shares)) << c.schedule;
+            EXPECT_TRUE(identical(scripted.equal_weight.value, reference.equal_weight.value)) << c.schedule;
+            EXPECT_EQ(scripted.description, reference.description) << c.schedule;
+            ASSERT_EQ(scripted.pairs.size(), reference.pairs.size()) << c.schedule;
+            ASSERT_FALSE(scripted.pairs.empty()) << c.schedule;
+            EXPECT_GT(std::count_if(scripted.pairs.begin(), scripted.pairs.end(), [](const PairRecord &p)
+                                    { return !p.openings.empty(); }),
+                      5)
+                << c.schedule;
+
+            // The first formation has its whole period behind it.
+            const Index first = static_cast<Index>(std::find(market.dates.begin(), market.dates.end(), scripted.pairs.front().formed) - market.dates.begin());
+            EXPECT_NE(period_base(data.dates, first, c.pairs.formation), npos);
+            for (Index t = 0; t < first; ++t)
+            {
+                EXPECT_FALSE(calendar_fires(c.calendar, data.dates, t) && period_base(data.dates, t, c.pairs.formation) != npos) << t;
+            }
+        }
+        // Data that end before the first formation, and an absurd period.
+        const Program long_period = compiled("strategy \"t\"\nuniverse all\nschedule rebalance monthly\nportfolio pairs_distance(formation=24m, trading=4, pairs=3, "
+                                             "open_at=2, normalized=formation, end=next_rebalancing, first=fixed_share, outside=close, shared=reset)\n",
+                                             shorts);
+        EXPECT_THROW(script::plan(long_period, {}, data.assets, data.dates, 252.0), Error);
+        const Program absurd = compiled("strategy \"t\"\nuniverse all\nschedule rebalance monthly\nportfolio pairs_distance(formation=500000m, trading=4, pairs=3, "
+                                        "open_at=2, normalized=formation, end=next_rebalancing, first=fixed_share, outside=close, shared=reset)\n",
+                                        shorts);
+        EXPECT_THROW(script::plan(absurd, {}, data.assets, data.dates, 252.0), Error);
+    }
+
     TEST(ScriptInterpreter, TheLongLegHoldsWhatTheScoreSelects)
     {
         const testing::SyntheticMarket market = testing::makeMarket(300, 10, 3);
@@ -1400,6 +1471,10 @@ namespace quantBacktest::script
             // neutrality.
             "strategy \"t\"\nuniverse all\nschedule rebalance weekly\nsignal v = rank(volatility(21d)) within sector\n"
             "portfolio rank_weights(v, window=30d)\noverlay neutral(sector, by=sector), max_weight(30%)\n",
+            // Pairs (ADR-022), three sets of them alive.
+            "strategy \"t\"\nuniverse half\nschedule rebalance monthly\n"
+            "portfolio pairs_distance(formation=3m, trading=3, pairs=2, open_at=1, normalized=trading, end=next_rebalancing, first=fixed_share, "
+            "outside=close, shared=reset)\n",
         };
         for (const std::string &text : texts)
         {

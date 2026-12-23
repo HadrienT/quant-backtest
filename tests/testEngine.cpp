@@ -108,6 +108,25 @@ namespace quantBacktest
             std::vector<Real> values_;
         };
 
+        // Notes what the book says was not filled, on each day.
+        class Observed final : public Strategy
+        {
+          public:
+            explicit Observed(Strategy &inner)
+                : inner_(inner) {}
+
+            void decide(const MarketView &market, const BookView &book, Decision &decision) override
+            {
+                seen.emplace_back(book.unfilled.begin(), book.unfilled.end());
+                inner_.decide(market, book, decision);
+            }
+
+            std::vector<std::vector<Index>> seen;
+
+          private:
+            Strategy &inner_;
+        };
+
         void expectConservation(const SyntheticMarket &m, const BacktestResult &r, Index start = 0)
         {
             ASSERT_EQ(r.value.size(), m.days - start);
@@ -690,6 +709,147 @@ namespace quantBacktest
         EXPECT_EQ(warm.journal.front().status, OrderStatus::Filled);
         EXPECT_EQ(warm.journal.front().execution_date, m.dates[31]);
         expectConservation(m, warm, 30);
+    }
+
+    // ---- Orders not filled (ADR-022, point 6) ----
+
+    // The book lists the assets whose last order was not filled in full, from
+    // the close of its execution until another order replaces it.
+    TEST(Engine, TheBookListsTheOrdersItDropped)
+    {
+        // Asset 0 has no quote on day 2, asset 1 no cost estimate on day 4.
+        SyntheticMarket m;
+        m.days = 9;
+        m.assets = 2;
+        for (Index t = 0; t < m.days; ++t)
+        {
+            m.dates.push_back(static_cast<Date>(10959 + t));
+            m.close.insert(m.close.end(), {t == 2 ? NaN : 10.0, 20.0});
+        }
+        const std::vector<Real> spreads = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, NaN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        const SpreadCost cost({spreads.data(), m.days, m.assets}, "declared");
+        using Assets = std::vector<Index>;
+
+        // Asset 0 is dropped on day 2 and bought on day 5; asset 1 is bought
+        // on day 2, and its second order dropped on day 4.
+        const std::vector<Real> targets = {NaN, NaN, 0.2, 0.2, NaN, NaN, NaN, 0.4, 0.2, NaN};
+        {
+            Scheduled scheduled(targets, m.assets);
+            Observed strategy(scheduled);
+            const BacktestResult r = run_backtest(m.data(), strategy, config(ExecutionTiming::NextClose, &cost));
+            EXPECT_EQ(strategy.seen, (std::vector<Assets>{{}, {}, {0}, {0}, {0, 1}, {1}, {1}, {1}, {1}}));
+            EXPECT_EQ(r.journal[0].status, OrderStatus::RejectedNoQuote);
+            EXPECT_EQ(r.journal[2].status, OrderStatus::RejectedNoCostEstimate);
+        }
+        // One more day of lag: nothing is listed while an order waits for the
+        // asset, on the last days of the data as before.
+        {
+            const std::vector<Real> once = {0.2, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN};
+            const std::vector<Real> again = {0.2, NaN, NaN, NaN, 0.2, NaN};
+            BacktestConfig c = config(ExecutionTiming::NextClose, &cost);
+            c.extra_lag_days = 1;
+            Scheduled one(once, m.assets);
+            Observed dropped(one);
+            (void)run_backtest(m.data(), dropped, c);
+            EXPECT_EQ(dropped.seen, (std::vector<Assets>{{}, {}, {0}, {0}, {0}, {0}, {0}, {0}, {0}}));
+            Scheduled two(again, m.assets);
+            Observed sent(two);
+            (void)run_backtest(m.data(), sent, c);
+            // Listed at the close of day 2, where the new order is decided:
+            // it waits on day 3 and executes on day 4.
+            EXPECT_EQ(sent.seen, (std::vector<Assets>{{}, {}, {0}, {}, {}, {}, {}, {}, {}}));
+            // The same readings on data that end while it waits.
+            SyntheticMarket cut = m;
+            cut.days = 4;
+            cut.dates.resize(4);
+            cut.close.resize(4 * m.assets);
+            const SpreadCost cutCost({spreads.data(), cut.days, cut.assets}, "declared");
+            c.costs = &cutCost;
+            Scheduled same(again, m.assets);
+            Observed early(same);
+            (void)run_backtest(cut.data(), early, c);
+            EXPECT_EQ(early.seen, (std::vector<Assets>{{}, {}, {0}, {}}));
+        }
+        // A new order that finds its target already held leaves nothing to
+        // send again.
+        {
+            const std::vector<Real> given_up = {NaN, NaN, 0.2, NaN, NaN, NaN, 0.0, NaN};
+            Scheduled scheduled(given_up, m.assets);
+            Observed strategy(scheduled);
+            const BacktestResult r = run_backtest(m.data(), strategy, config());
+            EXPECT_EQ(r.journal.size(), 1u);
+            EXPECT_EQ(strategy.seen, (std::vector<Assets>{{}, {}, {0}, {0}, {}, {}, {}, {}, {}}));
+        }
+        // A target already held asks for nothing, even without a quote.
+        {
+            const std::vector<Real> zero = {NaN, NaN, 0.0, NaN};
+            Scheduled scheduled(zero, m.assets);
+            Observed strategy(scheduled);
+            const BacktestResult r = run_backtest(m.data(), strategy, config());
+            EXPECT_TRUE(r.journal.empty());
+            EXPECT_EQ(strategy.seen, std::vector<Assets>(m.days));
+        }
+        // The same for orders in shares and for targets sized at the decision
+        // close.
+        {
+            Once shares(1, DecisionKind::Orders, {100.0, 0.0});
+            Observed orders(shares);
+            (void)run_backtest(m.data(), orders, config());
+            EXPECT_EQ(orders.seen[3], Assets{0});
+            BacktestConfig c = config();
+            c.sizing = Sizing::AtDecisionClose;
+            Once weights(1, DecisionKind::TargetWeights, {0.2, 0.2});
+            Observed sized(weights);
+            (void)run_backtest(m.data(), sized, c);
+            EXPECT_EQ(sized.seen[3], Assets{0});
+        }
+    }
+
+    // Cut for want of cash, it is listed; cut because it cannot be borrowed,
+    // or rounded to whole shares, it is not.
+    TEST(Engine, TheBookDoesNotListWhatNoLaterDayWouldFill)
+    {
+        using Assets = std::vector<Index>;
+        SyntheticMarket m;
+        m.days = 5;
+        m.assets = 2;
+        for (Index t = 0; t < m.days; ++t)
+        {
+            m.dates.push_back(static_cast<Date>(10959 + t));
+            m.close.insert(m.close.end(), {10.0, 3.0 * Capital});
+        }
+        {
+            Once strategy(0, DecisionKind::Orders, {Capital / 5.0, 0.0});
+            Observed observed(strategy);
+            const BacktestResult r = run_backtest(m.data(), observed, config());
+            ASSERT_EQ(r.journal.size(), 1u);
+            EXPECT_EQ(r.journal[0].status, OrderStatus::PartiallyFilled);
+            EXPECT_EQ(observed.seen[1], Assets{0});
+            EXPECT_EQ(observed.seen[4], Assets{0});
+        }
+        {
+            BacktestConfig c = config();
+            c.whole_shares = true;
+            Once strategy(0, DecisionKind::TargetWeights, {NaN, 0.5});
+            Observed observed(strategy);
+            const BacktestResult r = run_backtest(m.data(), observed, c);
+            ASSERT_EQ(r.journal.size(), 1u);
+            EXPECT_EQ(r.journal[0].quantity, 0.0);
+            EXPECT_EQ(observed.seen, std::vector<Assets>(m.days));
+        }
+        {
+            const std::vector<Real> fees(m.days * m.assets, NaN);
+            MarketData data = m.data();
+            data.borrow_fee = {fees.data(), m.days, m.assets};
+            BacktestConfig c = config();
+            c.allow_short = true;
+            Once strategy(0, DecisionKind::TargetWeights, {-0.5, NaN});
+            Observed observed(strategy);
+            const BacktestResult r = run_backtest(data, observed, c);
+            ASSERT_EQ(r.journal.size(), 1u);
+            EXPECT_EQ(r.journal[0].status, OrderStatus::RejectedNoBorrow);
+            EXPECT_EQ(observed.seen, std::vector<Assets>(m.days));
+        }
     }
 
     // ---- Cash ----

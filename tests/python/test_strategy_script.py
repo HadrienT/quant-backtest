@@ -90,6 +90,13 @@ def test_the_grammar_is_exported_from_the_registry():
     assert by_name[("buy_hold_band", "overlay")]["available"]
     assert by_name[("buy_hold_band", "overlay")]["runs_in"] == "B16"
     assert by_name[("lag", "expression")]["returns"] == "the type of x"
+    # Pairs (ADR-022): nothing has a default, and each says what the paper chose.
+    pairs = by_name[("pairs_distance", "portfolio")]
+    assert pairs["available"] and pairs["runs_in"] == "B19"
+    assert len(pairs["parameters"]) == 9
+    for parameter in pairs["parameters"]:
+        assert parameter["required"] and parameter["default"] is None
+        assert "Gatev, Goetzmann and Rouwenhorst" in parameter["paper"]
 
 
 def test_the_corpus_validates_with_its_fingerprints():

@@ -681,7 +681,7 @@ namespace quantBacktest
         {
             trials.push_back(runs.strategy.value[t] / runs.strategy.value[t - 1] - 1.0);
             trials.push_back(benchmark[t]);
-            trials.push_back(runs.buy_and_hold.value[t] / runs.buy_and_hold.value[t - 1] - 1.0);
+            trials.push_back(runs.buy_and_hold->value[t] / runs.buy_and_hold->value[t - 1] - 1.0);
         }
 
         ReportInputs in;
@@ -689,7 +689,7 @@ namespace quantBacktest
         in.value = runs.strategy.value;
         in.gross_value = runs.gross->value;
         in.equal_weight_value = runs.equal_weight.value;
-        in.buy_and_hold_value = runs.buy_and_hold.value;
+        in.buy_and_hold_value = runs.buy_and_hold->value;
         in.cash_rate = m.cashRate;
         in.benchmark = benchmark;
         in.exposure = MatrixView(runs.strategy.exposure.data(), days, runs.strategy.assets);
