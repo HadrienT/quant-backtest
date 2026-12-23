@@ -21,8 +21,9 @@ namespace quantBacktest
         /// Last known price per asset, in today's share count; NaN if the
         /// asset has never been quoted.
         std::span<const Real> prices;
-        /// Number of decisions taken and not executed yet: a strategy that
-        /// compares the book with its target waits for them.
+        /// Number of decisions taken and not executed yet, those due after the
+        /// last day of the data included: a strategy that compares the book
+        /// with its target waits for them.
         Index pending = 0;
         /// Currency per point per asset; empty when every asset is an equity
         /// (all 1). The exposure of a position is shares x price x multiplier.

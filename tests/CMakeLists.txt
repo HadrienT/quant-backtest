@@ -15,6 +15,7 @@ add_executable(quantBacktest_tests
   testInference.cpp
   testAttribution.cpp
   testConstruction.cpp
+  testLiveReplay.cpp
   testRebalancing.cpp
   testFutures.cpp
   testDelisting.cpp

@@ -526,6 +526,54 @@ def test_decision_at_gives_the_target_quantities_the_run_then_holds():
         qb.run_allocation(dates, close, **dict(POLICY, sizing="open"), **data)
 
 
+RISK = {"estimator": "window", "window": 15}
+
+
+@pytest.mark.parametrize("lag", [1, 2, 3])
+@pytest.mark.parametrize(
+    "triggers",
+    [
+        {"drift": {"absolute": 0.01, "action": "to_target"}},
+        {"drift": {"absolute": 0.01, "action": "to_band_edge"}},
+        {"volatility_target": {"target": 0.1, "band": 0.05}, "volatility": RISK},
+    ],
+    ids=["drift", "band_edge", "volatility_target"],
+)
+def test_decision_at_does_not_send_a_second_order_while_one_waits(triggers, lag):
+    """Issue #90: with days of extra lag, the order decided the day before is
+    not in the book yet, and the triggers wait for it, live as in the run."""
+    rng = np.random.default_rng(1)
+    dates = np.arange("2020-01-01", "2021-12-31", dtype="datetime64[D]")
+    dates = dates[np.is_busday(dates)][:160]
+    close = 100 * np.cumprod(1 + rng.normal(0, 0.02, (160, 4)), axis=0)
+    args = dict(initial_capital=1e6, extra_lag_days=lag, triggers=triggers)
+    args |= dict(method="equal_weight", lookback=20, proportional_cost=0.0)
+    args |= dict(rebalance=20, rebalance_anchor=dates[20])
+    run = qb.run_allocation(dates, close, **args)["allocations"]
+    live = [qb.decision_at(dates, close, as_of=d, **args) for d in dates[21:]]
+    sent = [d["as_of"] for d in live if d["rebalances"]]
+    assert sent == [d for d in run["dates"] if d > dates[20]]
+    assert len(sent) > 10
+
+
+def test_decide_strategy_does_not_send_a_second_order_while_one_waits():
+    dates, close, *_ = market()
+    script = """strategy "Equal weight, drift"
+universe all
+schedule rebalance monthly, execute next_close, lag 2d, drift(absolute=0.5%)
+portfolio equal_weight(window=20d)
+costs proportional(5bp)
+"""
+    run = qb.run_strategy(script, dates, close, initial_capital=1e6)["allocations"]
+    live = [
+        qb.decide_strategy(script, dates, close, as_of=d, initial_capital=1e6)
+        for d in dates[60:200]
+    ]
+    sent = [d["as_of"] for d in live if d["rebalances"]]
+    assert sent == [d for d in run["dates"] if dates[60] <= d < dates[200]]
+    assert len(sent) > 10
+
+
 def test_decision_at_does_not_read_after_as_of():
     dates, close, data = data_kwargs()
     day = dates[150]
