@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdio>
 
 #include "quantBacktest/script/operators.hpp"
@@ -8,6 +9,8 @@
 #include "support/script_fuzz.hpp"
 
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace quantBacktest::script
 {
@@ -109,10 +112,10 @@ namespace quantBacktest::script
         EXPECT_NE(errors.find("momentum needs 'skip'"), std::string::npos) << errors;
         EXPECT_NE(errorsOf(kHead + "signal a = reversal()\nportfolio equal_weight(where=top(a, 10%))\n").find("Lehmann (1990): 1 week (5d)"), std::string::npos);
         // Every parameter without default of an operator built as its paper
-        // builds it (B12) says what the paper chose.
+        // builds it (B12, and the pairs of B19) says what the paper chose.
         for (const OperatorSpec &o : operators())
         {
-            const bool named = o.runs_in == "B12" && !o.reference.empty();
+            const bool named = (o.runs_in == "B12" || o.runs_in == "B19") && !o.reference.empty();
             for (const Parameter &p : o.parameters)
             {
                 if (named && !p.default_value)
@@ -220,6 +223,77 @@ namespace quantBacktest::script
         EXPECT_EQ(errorsOf(kHead + ls + "overlay buy_hold_band(10%, 95%)\n", shorts),
                   "line 5, column 28: with a short leg, buy and hold together take at most 100% of the ranking: otherwise an asset held in one "
                   "leg could be bought into the other\n");
+    }
+
+    // Acceptance test 16 of ADR-022: every parameter of the pairs is written,
+    // and what could hold back or resize a pair is refused where it is written.
+    TEST(ScriptChecker, ChecksThePairsPortfolio)
+    {
+        CheckOptions shorts;
+        shorts.allow_short = true;
+        const std::vector<std::pair<std::string, std::string>> parameters{
+            {"formation", "12m"}, {"trading", "6"}, {"pairs", "20"}, {"open_at", "2"}, {"normalized", "formation"}, {"end", "next_rebalancing"}, {"first", "fixed_share"}, {"outside", "close"}, {"shared", "reset"}};
+        const auto portfolio = [&](const std::string &name, const std::string &value)
+        {
+            std::string text;
+            for (const auto &[parameter, written] : parameters)
+            {
+                const std::string &v = parameter == name ? value : written;
+                if (!v.empty())
+                {
+                    text += (text.empty() ? "" : ", ") + parameter + "=" + v;
+                }
+            }
+            return "portfolio pairs_distance(" + text + ")\n";
+        };
+        const std::string paper = portfolio("", "");
+        EXPECT_EQ(errorsOf(kHead + paper, shorts), "");
+        EXPECT_EQ(errorsOf(kHead + portfolio("normalized", "trading"), shorts), "");
+        EXPECT_EQ(errorsOf(kHead + paper), "line 4, column 11: pairs_distance holds a short leg: the run must allow short selling (allow_short)\n");
+        // None has a default: the message says what the paper took.
+        for (const auto &[name, value] : parameters)
+        {
+            const std::string errors = errorsOf(kHead + portfolio(name, ""), shorts);
+            EXPECT_EQ(errors.find("line 4, column 11: "), 0u) << name << ": " << errors;
+            EXPECT_NE(errors.find("'" + name + "'"), std::string::npos) << errors;
+            EXPECT_NE(errors.find("Gatev, Goetzmann and Rouwenhorst"), std::string::npos) << errors;
+            EXPECT_EQ(std::count(errors.begin(), errors.end(), '\n'), 1) << errors;
+        }
+        for (const auto &[name, value] : std::vector<std::pair<std::string, std::string>>{{"trading", "0"}, {"trading", "1.5"}, {"trading", "1e30"}, {"pairs", "0"}, {"pairs", "2.5"}, {"pairs", "1e30"}, {"open_at", "0"}, {"open_at", "-2"}, {"formation", "1d"}, {"formation", "0m"}, {"formation", "12"}, {"normalized", "start"}, {"end", "last_day"}, {"first", "average"}, {"outside", "keep"}, {"shared", "keep"}})
+        {
+            const std::string errors = errorsOf(kHead + portfolio(name, value), shorts);
+            EXPECT_EQ(errors.find("line 4, column "), 0u) << name << "=" << value << ": " << errors;
+        }
+
+        // A count has the range of a duration.
+        for (const std::string name : {"trading", "pairs"})
+        {
+            EXPECT_EQ(errorsOf(kHead + portfolio(name, "1e6"), shorts), "");
+            EXPECT_NE(errorsOf(kHead + portfolio(name, "1000001"), shorts).find("'" + name + "' of pairs_distance must be at least 1 and at most 1e+06"),
+                      std::string::npos)
+                << errorsOf(kHead + portfolio(name, "1000001"), shorts);
+        }
+
+        // Point 7 of the ADR, each at its own place.
+        const auto schedule = [&](const std::string &items)
+        { return "strategy \"t\"\nuniverse all\nschedule " + items + "\n" + paper; };
+        EXPECT_EQ(errorsOf(schedule("rebalance every(21d, anchor=\"2015-01-02\"), execute next_open, lag 1d"), shorts), "");
+        EXPECT_EQ(errorsOf(schedule("rebalance every(21d)"), shorts),
+                  "line 3, column 20: pairs_distance needs the anchor of every(...), the first formation date: every(21d, anchor=\"2015-01-02\"); without "
+                  "one the pairs would depend on the first date of the data\n");
+        EXPECT_EQ(errorsOf(schedule("rebalance monthly, cooldown 5d"), shorts),
+                  "line 3, column 38: cooldown does not apply to pairs_distance: it could hold back the closing of a pair\n");
+        EXPECT_EQ(errorsOf(schedule("rebalance monthly, min_trade 1%"), shorts),
+                  "line 3, column 39: min_trade does not apply to pairs_distance: it could hold back the closing of a pair\n");
+        EXPECT_EQ(errorsOf(schedule("rebalance monthly, drift(absolute=5%)"), shorts),
+                  "line 3, column 29: drift does not apply to pairs_distance: a leg grows with its own return until its pair closes\n");
+        EXPECT_NE(errorsOf(schedule("rebalance none"), shorts).find("line 3, column "), std::string::npos);
+        for (const std::string overlay : {"max_weight(5%)", "max_gross(100%)", "target_volatility(10%)", "neutral(dollar)"})
+        {
+            EXPECT_EQ(errorsOf(kHead + paper + "overlay " + overlay + "\n", shorts),
+                      "line 5, column 9: " + overlay.substr(0, overlay.find('(')) +
+                          " does not apply to pairs_distance: the size of a leg is fixed when its pair opens, and nothing may hold back its closing\n");
+        }
     }
 
     TEST(ScriptChecker, ChecksTheSignalPortfolios)

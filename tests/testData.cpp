@@ -133,6 +133,46 @@ namespace quantBacktest
         EXPECT_DOUBLE_EQ(view.dividends()[0].amount, 1.0);
     }
 
+    // ADR-022, point 6: what closes a pair is read like the prices, up to the
+    // day of the view.
+    TEST(MarketView, TellsWhatIsDelistedAndWhatCanBeBorrowed)
+    {
+        const Real missing = std::numeric_limits<Real>::quiet_NaN();
+        testing::SyntheticMarket m = tinyMarket();
+        // Effective on the next date of the data: 10961.
+        m.dates = {10957, 10958, 10961, 10962};
+        m.delistings = {{1, 10959, DelistingKind::Performance}, {1, 10962, DelistingKind::Merger}};
+        const std::vector<Real> fees = {0.0, missing, 0.0, 0.0, missing, 0.0, 0.0, 0.0};
+        MarketData data = m.data();
+        data.borrow_fee = {fees.data(), 4, 2};
+        const EventIndex events(data);
+        const MarketView view(data, events, 2);
+
+        EXPECT_EQ(events.delisting_day(0), npos);
+        EXPECT_EQ(events.delisting_day(1), 2u);
+        EXPECT_FALSE(view.delisted(2, 0));
+        EXPECT_FALSE(view.delisted(1, 1));
+        EXPECT_TRUE(view.delisted(2, 1));
+        EXPECT_THROW(view.delisted(3, 1), Error);
+        // A view that ends before it does not say that it comes.
+        EXPECT_FALSE(MarketView(data, events, 1).delisted(1, 1));
+
+        EXPECT_TRUE(view.can_be_borrowed(0, 0));
+        EXPECT_FALSE(view.can_be_borrowed(0, 1));
+        EXPECT_FALSE(view.can_be_borrowed(2, 0));
+        EXPECT_THROW(view.can_be_borrowed(3, 0), Error);
+        // One rate for every asset: everything can be borrowed.
+        data.borrow_fee = {};
+        EXPECT_TRUE(MarketView(data, events, 2).can_be_borrowed(2, 0));
+        // A short future borrows nothing.
+        std::vector<InstrumentSpec> specs(2);
+        specs[1].kind = InstrumentKind::Future;
+        data.instruments = specs;
+        data.borrow_fee = {fees.data(), 4, 2};
+        EXPECT_TRUE(MarketView(data, events, 0).can_be_borrowed(0, 1));
+        EXPECT_FALSE(MarketView(data, events, 2).can_be_borrowed(2, 0));
+    }
+
     TEST(MarketView, MissingTableIsAnError)
     {
         const testing::SyntheticMarket m = tinyMarket();

@@ -75,6 +75,14 @@ namespace quantBacktest
             market.delistings, market.dates, [](const Delisting &d)
             { return d.date; },
             delistings_, delisting_offsets_);
+        delisting_day_.assign(market.assets, npos);
+        for (Index t = 0; t < market.dates.size(); ++t)
+        {
+            for (const Delisting &d : delistings_on(t))
+            {
+                delisting_day_[d.asset] = std::min(delisting_day_[d.asset], t);
+            }
+        }
     }
 
     Real delisting_return(DelistingKind kind) noexcept
@@ -142,6 +150,8 @@ namespace quantBacktest
           high_(market.high.first_rows(day + 1)),
           low_(market.low.first_rows(day + 1)),
           volume_(market.volume.first_rows(day + 1)),
+          borrow_fee_(market.borrow_fee.first_rows(day + 1)),
+          instruments_(market.instruments),
           universe_(market.universe.empty() ? market.universe : market.universe.first((day + 1) * market.assets)),
           cash_rate_(market.cash_rate.empty() ? market.cash_rate : market.cash_rate.first(day + 1)),
           curve_(market.curve.empty() ? market.curve : market.curve.first((day + 1) * market.assets)),
@@ -161,6 +171,13 @@ namespace quantBacktest
     {
         const Index row = checked(s);
         return universe_.empty() || universe_[row * assets_ + asset] != 0;
+    }
+
+    bool MarketView::can_be_borrowed(Index s, Index asset) const
+    {
+        const Index row = checked(s);
+        const bool future = !instruments_.empty() && instruments_[asset].kind == InstrumentKind::Future;
+        return borrow_fee_.empty() || future || !is_missing(borrow_fee_(row, asset));
     }
 
     Real MarketView::cash_rate(Index s) const

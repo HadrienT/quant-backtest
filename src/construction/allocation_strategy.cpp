@@ -36,6 +36,8 @@ namespace quantBacktest
                     return "weights proportional to the score";
                 case AllocationMethod::TimeSeries:
                     return "each asset sized by its own signal, over the number of assets (Moskowitz, Ooi and Pedersen 2012, section 4.1)";
+                case AllocationMethod::PairsDistance:
+                    return "pairs trading (Gatev, Goetzmann and Rouwenhorst 2006)";
             }
             return "";
         }
@@ -94,6 +96,36 @@ namespace quantBacktest
             bool done_ = false;
         };
 
+        // The comparison of a portfolio of pairs: the assets that could be
+        // matched on each formation day, in equal weights until the next one.
+        // Nothing is held before the first formation, nor after one that finds
+        // no asset.
+        class EqualWeightOfEligible final : public Strategy
+        {
+          public:
+            EqualWeightOfEligible(const PairsConfig &pairs, const CalendarSchedule &calendar)
+                : pairs_(pairs), calendar_(calendar) {}
+
+            void decide(const MarketView &market, const BookView &, Decision &decision) override
+            {
+                if (!forms_pairs(market, pairs_, calendar_))
+                {
+                    return;
+                }
+                const std::vector<Index> eligible = formation_eligible(market, pairs_);
+                decision.kind = DecisionKind::TargetWeights;
+                decision.values.assign(market.assets(), 0.0);
+                for (const Index i : eligible)
+                {
+                    decision.values[i] = 1.0 / static_cast<Real>(eligible.size());
+                }
+            }
+
+          private:
+            PairsConfig pairs_;
+            CalendarSchedule calendar_;
+        };
+
     } // namespace
 
     void AssetSelection::signal(const MarketView &, std::span<const std::uint8_t>, SignalDay &) const
@@ -104,7 +136,8 @@ namespace quantBacktest
     bool AllocationConfig::sells_short() const noexcept
     {
         return min_weight < 0.0 || method == AllocationMethod::RankWeights || method == AllocationMethod::Proportional ||
-               method == AllocationMethod::TimeSeries || (method == AllocationMethod::LongShort && short_leg);
+               method == AllocationMethod::TimeSeries || method == AllocationMethod::PairsDistance ||
+               (method == AllocationMethod::LongShort && short_leg);
     }
 
     bool AllocationConfig::borrows() const noexcept
@@ -116,7 +149,8 @@ namespace quantBacktest
     {
         // A negative minimum weight is refused by the engine at the first
         // short order, as in B4.
-        if (isSignal(allocation.method) && allocation.sells_short() && !backtest.allow_short)
+        const bool legs = isSignal(allocation.method) || allocation.method == AllocationMethod::PairsDistance;
+        if (legs && allocation.sells_short() && !backtest.allow_short)
         {
             throw Error("a portfolio with a short leg sells short: the run must allow short selling");
         }
@@ -252,6 +286,20 @@ namespace quantBacktest
         }
         const RebalancePolicy &policy = config.rebalancing;
         validate(policy, config.lookback);
+        if (config.pairs.has_value() != (config.method == AllocationMethod::PairsDistance))
+        {
+            throw Error("pairs trading needs its own parameters, and no other method takes them");
+        }
+        if (config.pairs)
+        {
+            if (config.selection || neutral.any() || config.max_gross || config.leg_beta || config.cohorts != 1 || config.band || config.min_weight != 0.0 ||
+                config.max_weight != 1.0)
+            {
+                throw Error("a portfolio of pairs takes no selection, no neutrality, no bound on its weights or its gross exposure, no overlapping "
+                            "portfolio and no buy/hold band: they could block the closing of a pair");
+            }
+            validate(*config.pairs, policy);
+        }
         const bool redistributes = (policy.volatility_cap && policy.volatility_cap->action == CapAction::Redistribute) ||
                                    (policy.risk_contribution_cap && policy.risk_contribution_cap->action == CapAction::Redistribute);
         if (config.sells_short() && (redistributes || policy.risk_contribution_cap))
@@ -262,6 +310,19 @@ namespace quantBacktest
 
     std::string AllocationStrategy::describe() const
     {
+        if (config_.pairs)
+        {
+            std::string text = quantBacktest::describe(*config_.pairs) + "; " + quantBacktest::describe(config_.rebalancing);
+            switch (config_.on_undefined)
+            {
+                case OnUndefined::Fail:
+                    return text + "; on a day when fewer pairs can be formed, the run stops";
+                case OnUndefined::Hold:
+                    return text + "; on a day when fewer pairs can be formed, the set of that day is empty and the others go on";
+                case OnUndefined::Cash:
+                    return text + "; on a day when fewer pairs can be formed, every set ends and everything is sold";
+            }
+        }
         char bounds[96];
         std::snprintf(bounds, sizeof(bounds), "each weight between %g %% and %g %%", 100.0 * config_.min_weight, 100.0 * config_.max_weight);
         std::string text = methodName(config_.method);
@@ -371,6 +432,11 @@ namespace quantBacktest
                 held_[i] = book.value > 0.0 && !is_missing(book.prices[i]) ? book.exposure(i) / book.value : kNaN;
             }
         }
+        if (config_.pairs)
+        {
+            decidePairs(market, book, decision);
+            return;
+        }
         advanceShadow(market);
         if (t < config_.lookback || (config_.selection && !config_.selection->ready(market)))
         {
@@ -397,6 +463,148 @@ namespace quantBacktest
             return;
         }
         checkTriggers(market, decision);
+    }
+
+    // ADR-022. The sides are read after every close, whatever orders wait: the
+    // side of today is compared with that of yesterday, never with the book.
+    void AllocationStrategy::decidePairs(const MarketView &market, const BookView &book, Decision &decision)
+    {
+        if (market.shows_products())
+        {
+            throw Error("pairs trading does not run over futures products: a difference of two rolled indices is not a pair of prices");
+        }
+        const PairsConfig &config = *config_.pairs;
+        const Index t = market.day();
+        const Index assets = market.assets();
+        std::vector<RebalanceReason> reasons;
+        // The assets sent today: those of the pairs that changed side.
+        std::vector<std::uint8_t> sent(assets, 0);
+
+        std::optional<PairSet> formed;
+        bool cash = false;
+        if (forms_pairs(market, config, config_.rebalancing.calendar))
+        {
+            try
+            {
+                formed.emplace(market, config);
+            }
+            catch (const Undefined &error)
+            {
+                if (config_.on_undefined == OnUndefined::Fail)
+                {
+                    throw;
+                }
+                undefined_.push_back({market.date(t), error.what()});
+                cash = config_.on_undefined == OnUndefined::Cash;
+            }
+        }
+        if (cash)
+        {
+            reasons.push_back({RebalanceCause::Undefined});
+            sent.assign(assets, 1);
+        }
+
+        std::vector<PairChange> changes;
+        for (LiveSet &live : sets_)
+        {
+            changes.clear();
+            if (cash)
+            {
+                live.set.end(changes);
+            }
+            else
+            {
+                live.set.advance(market, config_.rebalancing.calendar, changes);
+            }
+            for (const PairChange &change : changes)
+            {
+                const FormedPair &pair = live.set.pairs()[change.pair].pair;
+                std::vector<PairOpening> &openings = pairs_[live.first + change.pair].openings;
+                Real limit = kNaN;
+                if (change.cause == RebalanceCause::PairOpened)
+                {
+                    openings.push_back({change.side, market.date(t), std::nullopt, RebalanceCause::PairClosed});
+                    limit = -static_cast<Real>(change.side) * config.open_at;
+                }
+                else
+                {
+                    openings.back().closed = market.date(t);
+                    openings.back().cause = change.cause;
+                    limit = change.cause == RebalanceCause::PairClosed ? 0.0 : kNaN;
+                }
+                reasons.push_back({change.cause, pair.first, change.spread, limit, pair.second});
+                sent[pair.first] = 1;
+                sent[pair.second] = 1;
+            }
+        }
+        std::erase_if(sets_, [](const LiveSet &live)
+                      { return live.set.ended(); });
+        const Index eligible = formed ? formed->eligible() : 0;
+        if (formed)
+        {
+            const Index first = pairs_.size();
+            for (const PairState &state : formed->pairs())
+            {
+                pairs_.push_back({market.date(t), state.pair, {}});
+            }
+            sets_.push_back({std::move(*formed), first});
+        }
+
+        // The engine drops what it cannot fill. No other rule would send it
+        // again: a closing that was dropped would leave a position for ever.
+        for (const Index i : book.unfilled)
+        {
+            if (sent[i] == 0 && !is_missing(market.close(t, i)))
+            {
+                sent[i] = 1;
+                reasons.push_back({RebalanceCause::Resent, i});
+            }
+        }
+
+        // Each asset sent gets one target: its open legs over all the pairs,
+        // at their initial size, long minus short.
+        std::vector<int> legs(assets, 0);
+        for (const LiveSet &live : sets_)
+        {
+            for (const PairState &state : live.set.pairs())
+            {
+                legs[state.pair.first] += state.side;
+                legs[state.pair.second] -= state.side;
+            }
+        }
+        std::vector<Real> weights(assets, kNaN);
+        for (Index i = 0; i < assets; ++i)
+        {
+            if (sent[i] != 0)
+            {
+                weights[i] = static_cast<Real>(legs[i]) / (static_cast<Real>(config.pairs) * static_cast<Real>(config.trading));
+            }
+        }
+        emit(market, decision, std::move(weights), false, std::move(reasons), kNaN, kNaN, eligible);
+    }
+
+    std::vector<LivePair> AllocationStrategy::live_pairs() const
+    {
+        std::vector<LivePair> out;
+        for (const LiveSet &live : sets_)
+        {
+            const std::vector<PairState> &states = live.set.pairs();
+            for (Index k = 0; k < states.size(); ++k)
+            {
+                if (states[k].broken)
+                {
+                    continue;
+                }
+                const PairRecord &record = pairs_[live.first + k];
+                LivePair pair{record.formed, record.pair, states[k].side, std::nullopt, states[k].spread};
+                if (pair.side != 0)
+                {
+                    pair.opened = record.openings.back().opened;
+                }
+                out.push_back(pair);
+            }
+        }
+        return out;
     }
 
     // The return of the unscaled portfolio over day t, from the close before:
@@ -1256,33 +1464,46 @@ namespace quantBacktest
         {
             out.columns = roots->columns();
         }
-        const double runs = backtest.costs != nullptr ? 4.0 : 3.0;
+        const bool pairs = allocation.pairs.has_value();
+        const double runs = (backtest.costs != nullptr ? 4.0 : 3.0) - (pairs ? 1.0 : 0.0);
+        double done = 1.0;
         AllocationStrategy strategy(allocation);
         out.description = strategy.describe();
         out.strategy = run_strategy(market, strategy, roots.get(), backtest, share(control, 0.0, 1.0 / runs));
         out.allocations = strategy.history();
         out.undefined_days = strategy.undefined_days();
+        out.pairs = strategy.pairs();
 
         // The data were controlled by the first run.
         BacktestConfig again = backtest;
         again.data_already_checked = true;
 
-        AllocationConfig equal = allocation;
-        equal.method = AllocationMethod::EqualWeight;
-        equal.min_weight = 0.0;
-        equal.max_weight = 1.0;
-        equal.selection.reset();
-        equal.short_leg = false;
-        equal.neutral = Neutrality{};
-        equal.max_gross.reset();
-        equal.leg_beta.reset();
-        equal.cohorts = 1;
-        AllocationStrategy equalWeight(equal);
-        out.equal_weight = run_strategy(market, equalWeight, roots.get(), again, share(control, 1.0 / runs, 1.0 / runs));
+        if (pairs)
+        {
+            EqualWeightOfEligible equalWeight(*allocation.pairs, allocation.rebalancing.calendar);
+            out.equal_weight = run_strategy(market, equalWeight, nullptr, again, share(control, done++ / runs, 1.0 / runs));
+            out.buy_and_hold_omitted = "not given: the first decision of a portfolio of pairs is the first pair to open, two legs of a small part of the "
+                                       "capital, and holding it would compare nothing";
+        }
+        else
+        {
+            AllocationConfig equal = allocation;
+            equal.method = AllocationMethod::EqualWeight;
+            equal.min_weight = 0.0;
+            equal.max_weight = 1.0;
+            equal.selection.reset();
+            equal.short_leg = false;
+            equal.neutral = Neutrality{};
+            equal.max_gross.reset();
+            equal.leg_beta.reset();
+            equal.cohorts = 1;
+            AllocationStrategy equalWeight(equal);
+            out.equal_weight = run_strategy(market, equalWeight, roots.get(), again, share(control, done++ / runs, 1.0 / runs));
 
-        AllocationStrategy first(allocation);
-        FirstDecisionOnly hold(first);
-        out.buy_and_hold = run_strategy(market, hold, roots.get(), again, share(control, 2.0 / runs, 1.0 / runs));
+            AllocationStrategy first(allocation);
+            FirstDecisionOnly hold(first);
+            out.buy_and_hold = run_strategy(market, hold, roots.get(), again, share(control, done++ / runs, 1.0 / runs));
+        }
 
         if (backtest.costs != nullptr)
         {
@@ -1291,7 +1512,7 @@ namespace quantBacktest
             const ProportionalCost free(0.0);
             again.costs = &free;
             AllocationStrategy gross(allocation);
-            out.gross = run_strategy(market, gross, roots.get(), again, share(control, 3.0 / runs, 1.0 / runs));
+            out.gross = run_strategy(market, gross, roots.get(), again, share(control, done / runs, 1.0 / runs));
         }
         control.report(1.0);
         return out;
@@ -1318,6 +1539,7 @@ namespace quantBacktest
         out.as_of = market.dates.back();
         out.held = strategy.held();
         out.undefined_days = strategy.undefined_days();
+        out.pairs = strategy.live_pairs();
         const std::vector<AllocationRecord> &history = strategy.history();
         if (!history.empty() && history.back().date == out.as_of)
         {

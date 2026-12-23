@@ -17,6 +17,7 @@ add_executable(quantBacktest_tests
   testConstruction.cpp
   testLiveReplay.cpp
   testRebalancing.cpp
+  testPairs.cpp
   testFutures.cpp
   testDelisting.cpp
   testRiskModels.cpp
@@ -29,6 +30,7 @@ add_executable(quantBacktest_tests
   testScriptInterpreter.cpp
   testScriptFuzz.cpp
   testScriptOptions.cpp
+  testScriptResults.cpp
 )
 target_link_libraries(quantBacktest_tests
   PRIVATE

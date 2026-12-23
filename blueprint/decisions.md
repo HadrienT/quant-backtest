@@ -748,7 +748,7 @@ also the one recommended.
 |---|---|---|---|---|
 | 1 | A general `latch(x, open, close)` in the language | Not now: two named operators | Expose it too; the core function is the same | No third strategy needs it, and each user would write their own rule for a missing quote or a delisting |
 | 2 | Base of the normalised prices while trading; the paper does not say (§2.1, p. 10) and its figure 1 (p. 43) fits both | A required parameter, `normalized=formation` or `trading` | Fix one of the two | It matters: 5,308 openings with the first, 4,663 with the second, on the same data. For the replication, `formation`: the only normalisation the paper describes |
-| 3 | A leg leaves the universe | `outside=close`: the pair closes | Keep it until its own end, closer to the paper | The engine refuses any positive target outside the universe, even a smaller one (`engine/backtest.cpp:634`), so keeping it means changing the engine. One pair in 3,480 |
+| 3 | A leg leaves the universe | `outside=close`: the pair closes | Keep it until its own end, closer to the paper | The engine refuses any positive target outside the universe, even a smaller one (`engine/backtest.cpp:672`), so keeping it means changing the engine. One pair in 3,480 |
 | 4 | An asset held by several pairs, when one of them changes side | `shared=reset`: each of its open legs goes back to its initial size | Each leg keeps its own size, which adds a memory of the book's value at each opening; or one pair per asset, which departs from the paper | Three trades in four are in that case, yet the total traded moves by −0.5 % only |
 | 5 | A pair closed by an event (delisting, recall, universe) | Out until its set ends | May open again after the next crossing | Matters mostly after a recall. The paper only says the position closes (§3.9, p. 29). An asset recalled once may be recalled again, and reopening needs a rule no source gives |
 | 6 | The spread jumps from beyond one threshold to beyond the other in one day | The position reverses that day | It closes, and opens on a later day | Both rules of the paper hold that day. 80 openings in 5,308 |
@@ -845,11 +845,11 @@ replaying the run from its first day (`allocation_strategy.cpp:1300`, ADR-018).
 
    | Event | Rule |
    |---|---|
-   | A leg is delisted | The engine pays the delisting return (`engine/backtest.cpp:339-361`). The pair, open or flat, is out until its set ends (choice 5): its side is 0. |
+   | A leg is delisted | The engine pays the delisting return (`engine/backtest.cpp:357-378`). The pair, open or flat, is out until its set ends (choice 5): its side is 0. |
    | A leg leaves the universe | Same rule (choice 3). |
-   | The short leg of an open pair cannot be borrowed (`borrow_fee` is `NaN`) | The engine buys the short back (`backtest.cpp:204-228`). Same rule. |
+   | The short leg of an open pair cannot be borrowed (`borrow_fee` is `NaN`) | The engine buys the short back (`backtest.cpp:222-246`). Same rule. |
    | A reversal whose new short leg cannot be borrowed | The old side closes, the new one does not open. The pair stays in its set. |
-   | An order is not filled in full: no quote (`backtest.cpp:680`, `:701`), no cost estimate (`:807`, `:856`), not enough cash (`:904`), reduced for its margin | The engine drops the rest of the order. The strategy sends the target of that asset again, at the first close with a quote where no order waits for it. Without this, a dropped closing would leave a position no rule closes. |
+   | An order is not filled in full: no quote (`backtest.cpp:731`, `:752`), no cost estimate (`:858`, `:907`), not enough cash (`:955`), reduced for its margin | The engine drops the rest of the order. The strategy sends the target of that asset again, at the first close with a quote where no order waits for it. Without this, a dropped closing would leave a position no rule closes. |
 
    `MarketView` gains two readings, delisted and can be borrowed, that stop at its day like the others.
    `BookView` gains the assets whose last order was not filled in full and that have no order waiting:

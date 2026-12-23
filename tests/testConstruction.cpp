@@ -1409,7 +1409,9 @@ namespace quantBacktest
 
         ASSERT_EQ(runs.strategy.value.size(), m.days);
         ASSERT_EQ(runs.equal_weight.value.size(), m.days);
-        ASSERT_EQ(runs.buy_and_hold.value.size(), m.days);
+        ASSERT_TRUE(runs.buy_and_hold.has_value());
+        ASSERT_EQ(runs.buy_and_hold->value.size(), m.days);
+        EXPECT_TRUE(runs.buy_and_hold_omitted.empty());
         EXPECT_FALSE(runs.description.empty());
         EXPECT_EQ(runs.allocations.size(), 12u);
         EXPECT_TRUE(std::is_sorted(progress.begin(), progress.end()));
@@ -1443,13 +1445,13 @@ namespace quantBacktest
         EXPECT_GT(equalCosts, 0.0);
 
         // Buy and hold: the strategy's first weights, bought once.
-        for (const OrderRecord &order : runs.buy_and_hold.journal)
+        for (const OrderRecord &order : runs.buy_and_hold->journal)
         {
             EXPECT_EQ(order.execution_date, m.dates[61]);
         }
         for (Index i = 0; i < m.assets; ++i)
         {
-            EXPECT_NEAR(runs.buy_and_hold.shares[m.at(61, i)], runs.strategy.shares[m.at(61, i)], 1e-6 * (1.0 + runs.strategy.shares[m.at(61, i)]));
+            EXPECT_NEAR(runs.buy_and_hold->shares[m.at(61, i)], runs.strategy.shares[m.at(61, i)], 1e-6 * (1.0 + runs.strategy.shares[m.at(61, i)]));
         }
         // Gross next to net: the same strategy without costs is worth more.
         ASSERT_TRUE(runs.gross.has_value());

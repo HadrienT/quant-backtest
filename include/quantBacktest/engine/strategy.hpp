@@ -28,6 +28,13 @@ namespace quantBacktest
         /// Currency per point per asset; empty when every asset is an equity
         /// (all 1). The exposure of a position is shares x price x multiplier.
         std::span<const Real> multipliers;
+        /// The assets whose last order was not filled in full, for want of a
+        /// quote, of a cost estimate, of cash or of margin, and for which no
+        /// order is waiting, in the order of the assets. The engine drops what
+        /// it does not fill: a strategy that only trades on events reads here
+        /// what it has to send again (ADR-022). An order cut because the asset
+        /// cannot be borrowed is not here, nor one rounded to whole shares.
+        std::span<const Index> unfilled;
 
         Real exposure(Index asset) const noexcept { return shares[asset] * prices[asset] * (multipliers.empty() ? 1.0 : multipliers[asset]); }
     };

@@ -64,7 +64,8 @@ namespace quantBacktest
     /// row
     /// only reads rows up to its own day. The view holds the closes, the
     /// universe (a product is in it when its active contract is), the cash
-    /// rate, the corporate actions of the equities, and the curve of each
+    /// rate, the corporate actions and the borrow fees of the equities (zero
+    /// for a product: a short future borrows nothing), and the curve of each
     /// product: its active contract and the next one, as closed that day. It
     /// also says which column of the market is behind each of its columns on
     /// each day (`MarketData::source`), for the tables given by column.
@@ -99,6 +100,7 @@ namespace quantBacktest
         std::vector<Dividend> dividends_;
         std::vector<Split> splits_;
         std::vector<Delisting> delistings_;
+        std::vector<Real> borrow_fee_;
         MarketData data_;
         std::unique_ptr<EventIndex> events_;
     };

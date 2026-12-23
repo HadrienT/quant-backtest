@@ -376,6 +376,66 @@ namespace quantBacktest
         EXPECT_EQ(s.borrow_cost[10], 0.0);
     }
 
+    // What the margin cut is listed as not filled, until a new order.
+    TEST(Futures, AnOrderCutForItsMarginIsListedAsNotFilled)
+    {
+        const FuturesMarket f = makeFutures(60, 1, 74, 60, 0.10, 0.08);
+        std::vector<std::vector<Index>> unfilled;
+        auto strategy = scripted(
+            [&](const MarketView &m, const BookView &book, Decision &d)
+            {
+                unfilled.emplace_back(book.unfilled.begin(), book.unfilled.end());
+                if (m.day() == 3 || m.day() == 6)
+                {
+                    d.kind = DecisionKind::TargetWeights;
+                    d.values[1] = m.day() == 3 ? 20.0 : 2.0;
+                }
+            });
+        const BacktestResult r = run_backtest(f.data(), strategy, config(1e6));
+        ASSERT_EQ(r.journal.front().status, OrderStatus::ReducedForMargin);
+        for (Index t = 0; t < 10; ++t)
+        {
+            EXPECT_EQ(unfilled[t], t >= 4 && t < 7 ? std::vector<Index>{1} : std::vector<Index>{}) << t;
+        }
+    }
+
+    // Pairs are read on prices, not on rolled indices (ADR-022): refused at
+    // the first decision, in a run and at one date.
+    TEST(FuturesRoots, PairsAreRefused)
+    {
+        const FuturesMarket f = makeFutures(160, 3, 80);
+        const FuturesBook book{{{"ES", {1, 2, 3}}}, 8};
+        AllocationConfig allocation;
+        allocation.method = AllocationMethod::PairsDistance;
+        allocation.pairs = PairsConfig{{20, false}, 2, 1, 2.0, PairNormalization::Formation};
+        allocation.rebalancing.calendar.rule = CalendarRule::FirstDayOfMonth;
+        // The spot and its future are one pair of columns: without the
+        // refusal, the run would trade them.
+        BacktestConfig c = config();
+        c.allow_short = true;
+        const std::vector<Real> borrow(f.days, 0.0);
+        MarketData data = f.data();
+        data.borrow_rate = borrow;
+        const auto message = [&](auto &&call)
+        {
+            try
+            {
+                call();
+            }
+            catch (const Error &error)
+            {
+                return std::string(error.what());
+            }
+            return std::string("nothing");
+        };
+        const std::string run = message([&]
+                                        { (void)run_with_comparisons(data, allocation, c, {}, &book); });
+        EXPECT_NE(run.find("does not run over futures products"), std::string::npos) << run;
+        const std::string decision = message([&]
+                                             { (void)decide_at(data, allocation, c, {}, &book); });
+        EXPECT_NE(decision.find("does not run over futures products"), std::string::npos) << decision;
+    }
+
     // Below the maintenance margin at a close, the futures are reduced at the
     // next execution, back to the initial margin.
     TEST(Futures, AMarginCallLiquidatesBackToTheInitialMargin)
@@ -543,14 +603,27 @@ namespace quantBacktest
         EXPECT_TRUE(without);
         // Never a later row, nor one the table does not have.
         const MarketView view(roots.data(), roots.events(), 100);
+        EXPECT_TRUE(view.shows_products());
         EXPECT_THROW(view.table_column(101, 0), Error);
         EXPECT_THROW(view.table_row<std::int64_t>(table, 101, -1), Error);
         EXPECT_THROW(view.table_row<std::int64_t>(std::span<const std::int64_t>(table).first(100 * f.assets), 100, -1), Error);
         // Without products, a column is its own.
         const EventIndex events(data);
         const MarketView plain(data, events, 100);
+        EXPECT_FALSE(plain.shows_products());
         EXPECT_EQ(plain.table_assets(), f.assets);
         EXPECT_EQ(plain.table_column(100, 2), 2u);
+
+        // The fee of the equity is its own, a short product borrows nothing.
+        std::vector<Real> fees(f.days * f.assets, kNaN);
+        fees[f.at(50, 0)] = 0.0;
+        MarketData borrowed = data;
+        borrowed.borrow_fee = {fees.data(), f.days, f.assets};
+        const RootMarket lent(borrowed, FuturesBook{{{"ES", {1, 2, 3}}}, 8});
+        const MarketView shown(lent.data(), lent.events(), 100);
+        EXPECT_TRUE(shown.can_be_borrowed(50, 0));
+        EXPECT_FALSE(shown.can_be_borrowed(51, 0));
+        EXPECT_TRUE(shown.can_be_borrowed(51, 1));
     }
 
     // An allocation over the spot and the product: the exposure is always in
@@ -609,7 +682,7 @@ namespace quantBacktest
         ASSERT_EQ(runs.columns.size(), 2u);
         ASSERT_EQ(runs.allocations.front().weights.size(), 2u);
         // The buy and hold of a product rolls too.
-        EXPECT_EQ(count(runs.buy_and_hold, OrderStatus::Expired), 0u);
+        EXPECT_EQ(count(*runs.buy_and_hold, OrderStatus::Expired), 0u);
         // A market with futures needs its book.
         EXPECT_THROW(run_with_comparisons(data, allocation, c), Error);
     }

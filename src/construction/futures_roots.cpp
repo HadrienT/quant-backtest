@@ -199,6 +199,18 @@ namespace quantBacktest
                 delistings_.push_back({static_cast<Index>(j - equities_.begin()), dl.date, dl.kind});
             }
         }
+        if (!market.borrow_fee.empty())
+        {
+            borrow_fee_.assign(days * width, 0.0);
+            for (Index t = 0; t < days; ++t)
+            {
+                for (Index j = 0; j < equities; ++j)
+                {
+                    borrow_fee_[t * width + j] = market.borrow_fee(t, equities_[j]);
+                }
+            }
+            data_.borrow_fee = {borrow_fee_.data(), days, width};
+        }
         // The curve of each product: its active contract and the next one
         // by expiry, as closed that day.
         curve_.assign(days * width, CurvePoint{});
@@ -281,7 +293,9 @@ namespace quantBacktest
             shares_[equities + r] = exposure[r] == 0.0 ? 0.0 : exposure[r] / prices_[equities + r];
         }
         const MarketView view(roots_.data(), roots_.events(), t);
-        const BookView inner{book.cash, book.value, shares_, prices_, book.pending, {}};
+        // The orders not filled are those of contracts: no strategy over
+        // products reads them yet.
+        const BookView inner{book.cash, book.value, shares_, prices_, book.pending, {}, {}};
         innerDecision_.kind = DecisionKind::None;
         innerDecision_.values.assign(width, kNaN);
         inner_.decide(view, inner, innerDecision_);
