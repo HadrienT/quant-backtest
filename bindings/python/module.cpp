@@ -2968,9 +2968,12 @@ namespace
     }
 #endif
 
-    std::string describeStrategy(const std::string &script)
+    std::string describeStrategy(const std::string &script, bool allowShort, bool allowBorrowing)
     {
-        const qs::Validation v = qs::validate(script, {});
+        qs::CheckOptions options;
+        options.allow_short = allowShort;
+        options.allow_borrowing = allowBorrowing;
+        const qs::Validation v = qs::validate(script, options);
         if (!v.ok)
         {
             refuse(v.errors);
@@ -3630,7 +3633,11 @@ PYBIND11_MODULE(quantbacktest, m)
 
     m.def("describe_strategy", &describeStrategy,
           py::arg("script"),
-          "The read-back of a valid script; raises Error with every located error otherwise.");
+          py::kw_only(),
+          py::arg("allow_short") = false, py::arg("allow_borrowing") = false,
+          "The read-back of a valid script; raises Error with every located error otherwise.\n"
+          "The two flags are those of validate_strategy: what the account allows. A script\n"
+          "that sells short or borrows is refused without them.");
 
     m.def("strategy_grammar", &strategyGrammar,
           "The strategy language as data, for the assistant that writes scripts: {version,\n"

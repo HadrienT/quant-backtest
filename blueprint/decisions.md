@@ -921,7 +921,7 @@ replaying the run from its first day (`allocation_strategy.cpp:1300`, ADR-018).
 **What the consumers see.** Accepting this ADR accepts these changes to §5 of `docs/contract.md`. No
 signature changes and no existing result moves.
 - One more portfolio in `strategy_grammar()` and `validate_strategy()`, whose `read_back` gives the text;
-  `describe_strategy()` refuses it, as it refuses every script that sells short (issue #91). For these
+  `describe_strategy()` gives it with `allow_short=True` (issue #91). For these
   scripts only, the additions of point 8 in `run_strategy()` and `decide_strategy()`, and `buy_and_hold`
   at `None`, which `strategy_report` already reads as not given. The run needs `allow_short` and a
   borrow cost.

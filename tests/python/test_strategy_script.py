@@ -111,3 +111,16 @@ def test_the_corpus_validates_with_its_fingerprints():
         assert v["ok"], entry["script"]
         assert v["fingerprint"] == entry["fingerprint"]
         assert entry["sentence"]
+
+
+def test_every_script_of_the_corpus_is_described():
+    """Issue #91: a script that sells short could not be read back."""
+    for entry in qb.strategy_corpus():
+        allowed = {k: entry[k] for k in ("allow_short", "allow_borrowing")}
+        read_back = qb.describe_strategy(entry["script"], **allowed)
+        assert (
+            read_back == qb.validate_strategy(entry["script"], **allowed)["read_back"]
+        )
+        if entry["allow_short"]:
+            with pytest.raises(qb.Error, match="must allow short selling"):
+                qb.describe_strategy(entry["script"])

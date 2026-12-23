@@ -180,7 +180,7 @@ latest filing made **on or before** the decision date (`sec_fundamentals.filed` 
 | Function | Returns |
 |---|---|
 | `validate_strategy(script, allow_short=False, allow_borrowing=False)` | `{ok, errors: [{line, column, message}], canonical, fingerprint, warm_up, read_back}` |
-| `describe_strategy(script)` | the read-back alone |
+| `describe_strategy(script, allow_short=False, allow_borrowing=False)` | the read-back alone |
 | `strategy_grammar()` | `{version, ebnf, operators}`: the grammar and the catalogue |
 | `strategy_corpus()` | `[{sentence, script, fingerprint}]`: the evaluation set |
 | `run_strategy(script, data…)` | the same dictionary as `run_allocation`, plus `fingerprint`, `canonical`, `read_back`, `first_decision` |
