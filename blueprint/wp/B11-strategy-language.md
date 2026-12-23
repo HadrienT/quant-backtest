@@ -136,6 +136,7 @@ from the dates, before anything is decided.
 | Selection | `top`, `bottom`, `quantile(x, k, of)`, `where(x, mask)`, `min_price(p)`, `min_dollar_volume(v, window)`, comparisons, `and`, `or`, `not` | B11 |
 | Portfolio | `equal_weight`, `minimum_variance`, `maximum_sharpe`, `risk_parity`, each over an optional mask; `long_short` long only in equal weights | B11 |
 | Portfolio | `long_short` with a short leg or other weights, `rank_weights`, `proportional` | B13 |
+| Portfolio | `pairs_distance` (Gatev, Goetzmann & Rouwenhorst 2006), whose rules are in ADR-022 | B19 |
 | Overlay | `target_volatility`, `volatility_cap`, `risk_contribution_cap`, `max_weight` (the rules of ADR-018); estimators `realized(window)`, `ewma(decay, window)` | B11 |
 | Overlay | `neutral(dollar \| beta \| sector)`, `max_gross` | B13 |
 | Overlay | `buy_hold_band(buy, hold)` (Novy-Marx & Velikov 2016) | B16 (delivered) |

@@ -1900,6 +1900,19 @@ namespace quantBacktest::script
         {
             a.method = AllocationMethod::TimeSeries;
         }
+        else if (p.text == "pairs_distance")
+        {
+            // `end`, `first`, `outside` and `shared` have one value each.
+            a.method = AllocationMethod::PairsDistance;
+            const Node &formation = p.argument("formation");
+            PairsConfig pairs;
+            pairs.formation = {whole(formation), formation.type == Type::Months};
+            pairs.trading = whole(p.argument("trading"));
+            pairs.pairs = whole(p.argument("pairs"));
+            pairs.open_at = p.argument("open_at").number;
+            pairs.normalized = p.argument("normalized").text == "trading" ? PairNormalization::Trading : PairNormalization::Formation;
+            a.pairs = pairs;
+        }
         else if (p.text == "long_short" && (!p.argument("short").is_none() || p.argument("weights").text != "equal" ||
                                             std::any_of(program.overlays.begin(), program.overlays.end(), [](const Node &o)
                                                         { return o.text == "buy_hold_band"; })))
@@ -1917,7 +1930,10 @@ namespace quantBacktest::script
         {
             a.method = AllocationMethod::EqualWeight;
         }
-        a.lookback = whole(p.argument("window"));
+        if (!a.pairs)
+        {
+            a.lookback = whole(p.argument("window"));
+        }
         if (p.text == "minimum_variance" || p.text == "maximum_sharpe" || p.text == "risk_parity")
         {
             a.covariance = p.argument("covariance").text == "sample" ? CovarianceEstimator::Sample : CovarianceEstimator::LedoitWolf;
@@ -2023,7 +2039,7 @@ namespace quantBacktest::script
         }
         const bool legs = p.text == "long_short" && a.method == AllocationMethod::EqualWeight;
         if (p.text == "long_short" || p.text == "rank_weights" || p.text == "proportional" || p.text == "betting_against_beta" || p.text == "ts_momentum" ||
-            !p.argument("where").is_none() || a.neutral.beta)
+            (!a.pairs && !p.argument("where").is_none()) || a.neutral.beta)
         {
             a.selection = std::make_shared<ScriptSelection>(program, std::move(prepared), periodsPerYear, legs);
         }
@@ -2054,13 +2070,8 @@ namespace quantBacktest::script
         if (!dates.empty())
         {
             const Lookback warm = program.warm_up;
-            using namespace std::chrono;
-            const year_month_day last{sys_days{days{dates.back()}}};
-            const year_month target = year_month{last.year(), last.month()} - months{warm.months};
-            const year_month_day_last end{target.year(), month_day_last{target.month()}};
-            const Date limit = static_cast<Date>(sys_days{target.year() / target.month() / std::min(last.day(), end.day())}.time_since_epoch().count());
-            const auto it = std::upper_bound(dates.begin(), dates.end(), limit);
-            const std::int64_t available = it == dates.begin() ? -1 : static_cast<std::int64_t>(it - dates.begin()) - 1;
+            const Index base = months_before(dates, dates.size() - 1, static_cast<Index>(warm.months));
+            const std::int64_t available = base == npos ? -1 : static_cast<std::int64_t>(base);
             if (available < warm.days)
             {
                 throw Error("the script needs " + describe(warm) + " of data before its first decision, and the data run from " + format_date(dates.front()) +

@@ -447,6 +447,44 @@ namespace quantBacktest::script
                                                  "of them to be held")}))
                     .reference("Moskowitz, Ooi and Pedersen (2012), Journal of Financial Economics 104(2), section 2.4 and section 4.1, equation 5")
                     .delivered("B12"),
+                O("pairs_distance", Context::Portfolio, "portfolio", Type::Portfolio,
+                  "pairs trading: on each rebalancing day, the assets whose total return indices were the closest over the formation period are "
+                  "matched; a pair opens, long the lower and short the higher, when its indices diverge, and closes when they cross or when its "
+                  "set ends")
+                    .with(params({std::move(duration("formation", "the period over which the pairs are matched and their standard deviation measured")
+                                                .paper("Gatev, Goetzmann and Rouwenhorst: 12 months (12m)")),
+                                  std::move(P("trading", Type::Number, "how many rebalancings a set of pairs is traded, and so how many sets are alive at once")
+                                                .atLeast(1)
+                                                .whole()
+                                                .paper("Gatev, Goetzmann and Rouwenhorst: 6 months, with a new set every month (6, with a monthly calendar)")),
+                                  std::move(P("pairs", Type::Number, "how many pairs each set holds, the closest first")
+                                                .atLeast(1)
+                                                .whole()
+                                                .paper("Gatev, Goetzmann and Rouwenhorst: the 5 and the 20 closest pairs")),
+                                  std::move(P("open_at", Type::Number, "a pair opens when its indices differ by more than that many standard deviations")
+                                                .above(0.0)
+                                                .paper("Gatev, Goetzmann and Rouwenhorst: 2, two historical standard deviations")),
+                                  std::move(P("normalized", 0, "where the indices compared while trading start from: the start of the formation period, or the "
+                                                               "formation day")
+                                                .choices({"formation", "trading"})
+                                                .paper("Gatev, Goetzmann and Rouwenhorst do not say: formation is the only normalisation they describe")),
+                                  std::move(P("end", 0, "when a pair still open at the end of its trading period is closed")
+                                                .choices({"next_rebalancing"})
+                                                .paper("a departure: Gatev, Goetzmann and Rouwenhorst close it on the last trading day of the period, which is "
+                                                       "not known on the day; here, on the first day of the next one")),
+                                  std::move(P("first", 0, "the capital of the first sets, before `trading` of them are alive")
+                                                .choices({"fixed_share"})
+                                                .paper("a departure: Gatev, Goetzmann and Rouwenhorst average the strategies alive; here each set has "
+                                                       "1/trading of the capital from the start")),
+                                  std::move(P("outside", 0, "what a leg that leaves the universe does to its pair")
+                                                .choices({"close"})
+                                                .paper("a departure: Gatev, Goetzmann and Rouwenhorst keep the pair until its own end; here it is closed")),
+                                  std::move(P("shared", 0, "the size of an asset held by several pairs, when one of them changes side")
+                                                .choices({"reset"})
+                                                .paper("a departure: in Gatev, Goetzmann and Rouwenhorst each leg keeps its own size; here all the open legs "
+                                                       "of the asset go back to their initial size"))}))
+                    .reference("Gatev, Goetzmann and Rouwenhorst (2006), Review of Financial Studies 19(3), section 2")
+                    .delivered("B19"),
 
                 // ---- Overlays ----
                 O("target_volatility", Context::Overlay, "overlay", Type::Overlay,

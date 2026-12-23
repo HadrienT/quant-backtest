@@ -227,6 +227,16 @@ quantity   = NUMBER , [ "%" | "bp" | "d" | "m" | "y" ] ;
              "overlay buy_hold_band(buy=10%, hold=20%)\n",
              "3626169699ad01e795c5a5ab006d1638b4e138e0c53896102deef0b028bea75c",
              true},
+            {"Pairs trading as Gatev, Goetzmann and Rouwenhorst test it on the members of the S&P 500: each month match the stocks on their "
+             "normalized prices of the last twelve months, trade the 20 closest pairs for the next six months, open a pair when its prices "
+             "are two standard deviations apart and close it when they cross.",
+             "strategy \"Pairs, Gatev, Goetzmann and Rouwenhorst\"\n"
+             "universe sp500_members\n"
+             "schedule rebalance monthly, execute next_close\n"
+             "portfolio pairs_distance(formation=12m, trading=6, pairs=20, open_at=2, normalized=formation,\n"
+             "                         end=next_rebalancing, first=fixed_share, outside=close, shared=reset)\n",
+             "45160dac535766452e61e076c07efc83ea704d143ffd4e0a7b01f4349ed60707",
+             true},
         };
         return entries;
     }

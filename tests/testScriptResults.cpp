@@ -233,6 +233,10 @@ namespace quantBacktest::script
             {
                 continue; // needs the curve of a futures product: testFutures.cpp
             }
+            if (name == "Pairs, Gatev, Goetzmann and Rouwenhorst")
+            {
+                continue; // came with ADR-022, and its 20 pairs need 40 assets: testPairs.cpp
+            }
             CheckOptions options;
             options.allow_short = e.allow_short;
             options.allow_borrowing = e.allow_borrowing;

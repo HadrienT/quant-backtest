@@ -321,6 +321,11 @@ namespace quantBacktest
     {
         using namespace std::chrono;
         const year_month_day ymd = civil(dates[day]);
+        if (static_cast<std::int64_t>(months) >= 12 * static_cast<std::int64_t>(static_cast<int>(ymd.year())))
+        {
+            // Before year 1: std::chrono would wrap a year out of its range.
+            return npos;
+        }
         const year_month target = year_month{ymd.year(), ymd.month()} - std::chrono::months{static_cast<std::int64_t>(months)};
         const year_month_day_last last{target.year(), month_day_last{target.month()}};
         const std::chrono::day d = std::min(ymd.day(), last.day());
