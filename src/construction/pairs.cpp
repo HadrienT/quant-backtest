@@ -163,7 +163,7 @@ namespace quantBacktest
                     : "; the indices compared while trading start on the formation day (normalized=trading)";
         text += "; a set of pairs ends on rebalancing number " + trading + " after its formation (trading=" + trading +
                 "), a pair still open being closed that day, not on the last day of the period as in the paper (end=next_rebalancing)";
-        text += "; a leg opens at 1/" + std::to_string(config.pairs * config.trading) + " of the value, from the first set on (first=fixed_share)";
+        text += "; a leg opens at 1/(" + pairs + " x " + trading + ") of the value, from the first set on (first=fixed_share)";
         text += "; a pair whose leg leaves the universe is closed (outside=close)";
         text += "; when a pair changes side, all the open legs of its two assets go back to that size (shared=reset)";
         text += std::string("; ") + kPairBrokenRule + "; " + kPairReversalRule;

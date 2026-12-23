@@ -2,8 +2,11 @@
 // of the tests are the acceptance tests of the ADR.
 #include <gtest/gtest.h>
 
+#include "quantBacktest/construction/allocation_strategy.hpp"
 #include "quantBacktest/construction/pairs.hpp"
 #include "quantBacktest/core/error.hpp"
+#include "quantBacktest/costs/cost_model.hpp"
+#include "quantBacktest/costs/impact.hpp"
 
 #include "support/synthetic_market.hpp"
 
@@ -15,6 +18,7 @@
 #include <limits>
 #include <random>
 #include <set>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -864,6 +868,795 @@ namespace quantBacktest
         policy = monthly;
         policy.drift = DriftBand{0.05};
         refused(good, policy);
+    }
+
+    // ---- The strategy ----
+
+    namespace
+    {
+
+        AllocationConfig allocation(const PairsConfig &pairs, const CalendarSchedule &calendar, OnUndefined onUndefined = OnUndefined::Fail)
+        {
+            AllocationConfig c;
+            c.method = AllocationMethod::PairsDistance;
+            c.pairs = pairs;
+            c.rebalancing = RebalancePolicy{};
+            c.rebalancing.calendar = calendar;
+            c.on_undefined = onUndefined;
+            return c;
+        }
+
+        BacktestConfig backtest(ExecutionTiming timing = ExecutionTiming::NextClose, Index lag = 0, const CostModel *costs = nullptr)
+        {
+            BacktestConfig c;
+            c.initial_capital = 1e6;
+            c.allow_short = true;
+            c.timing = timing;
+            c.extra_lag_days = lag;
+            c.costs = costs;
+            return c;
+        }
+
+        // Runs the strategy and keeps what it said on each day.
+        class Watched final : public Strategy
+        {
+          public:
+            explicit Watched(const AllocationConfig &config)
+                : inner(config) {}
+
+            void decide(const MarketView &market, const BookView &book, Decision &decision) override
+            {
+                inner.decide(market, book, decision);
+                live.push_back(inner.live_pairs());
+                held.push_back(inner.held());
+                decisions.push_back(decision.kind == DecisionKind::None ? std::vector<Real>(market.assets(), NaN) : decision.values);
+            }
+
+            AllocationStrategy inner;
+            std::vector<std::vector<LivePair>> live;
+            std::vector<std::vector<Real>> held;
+            std::vector<std::vector<Real>> decisions;
+        };
+
+        bool sameWeights(const std::vector<Real> &a, const std::vector<Real> &b)
+        {
+            return std::equal(a.begin(), a.end(), b.begin(), b.end(), sameBits);
+        }
+
+        bool sameReasons(const std::vector<RebalanceReason> &a, const std::vector<RebalanceReason> &b)
+        {
+            return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const RebalanceReason &x, const RebalanceReason &y)
+                              { return x.cause == y.cause && x.asset == y.asset && x.other == y.other && sameBits(x.observed, y.observed) &&
+                                       sameBits(x.limit, y.limit); });
+        }
+
+        bool sameLive(const std::vector<LivePair> &a, const std::vector<LivePair> &b)
+        {
+            return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const LivePair &x, const LivePair &y)
+                              { return x.formed == y.formed && samePair(x.pair, y.pair) && x.side == y.side && x.opened == y.opened &&
+                                       sameBits(x.spread, y.spread); });
+        }
+
+        std::set<RebalanceCause> causesOf(const std::vector<AllocationRecord> &history)
+        {
+            std::set<RebalanceCause> out;
+            for (const AllocationRecord &r : history)
+            {
+                for (const RebalanceReason &reason : r.reasons)
+                {
+                    out.insert(reason.cause);
+                }
+            }
+            return out;
+        }
+
+        // The run of the tests on every rule at once: 200 days, 8 assets,
+        // three sets of three pairs alive at once.
+        struct Eventful
+        {
+            PairMarket market = eventful(200, 4, 11);
+            PairsConfig pairs = tradingDays(25, 3, 3, 1.0);
+            CalendarSchedule calendar;
+
+            Eventful()
+            {
+                delist(market, 5, 120);
+                leaveUniverse(market, 2, 150);
+                calendar = everyFrom(12, market.m.dates[30]);
+                // An order that finds no quote on its execution day, without
+                // then with one more day of lag, on an asset no pair moves in
+                // the week that follows: it can only be sent again.
+                for (const Index lag : {Index{0}, Index{1}})
+                {
+                    AllocationStrategy strategy(allocation(pairs, calendar));
+                    const BacktestResult r = run_backtest(market.data(), strategy, backtest(ExecutionTiming::NextClose, lag));
+                    const auto order = std::find_if(r.journal.begin(), r.journal.end(), [&](const OrderRecord &o)
+                                                    { return o.status == OrderStatus::Filled && o.decision_date >= market.m.dates[60 + 70 * lag] &&
+                                                             std::none_of(r.journal.begin(), r.journal.end(), [&](const OrderRecord &next)
+                                                                          { return next.asset == o.asset && next.decision_date > o.decision_date &&
+                                                                                   next.decision_date <= o.decision_date + 7; }); });
+                    const auto day = std::find(market.m.dates.begin(), market.m.dates.end(), order->execution_date);
+                    market.close(static_cast<Index>(day - market.m.dates.begin()), order->asset) = NaN;
+                }
+            }
+        };
+
+        // Without a missing quote, a missing fee, a delisting or an exit from
+        // the universe: every order is filled.
+        Eventful quiet()
+        {
+            Eventful e;
+            e.market = eventful(200, 4, 11);
+            Real last = 0.0;
+            for (Index i = 0; i < e.market.m.assets; ++i)
+            {
+                for (Index t = 0; t < e.market.m.days; ++t)
+                {
+                    Real &close = e.market.close(t, i);
+                    close = std::isnan(close) ? last : close;
+                    last = close;
+                }
+            }
+            std::fill(e.market.fees.begin(), e.market.fees.end(), 0.0);
+            return e;
+        }
+
+    } // namespace
+
+    // Acceptance test 6: what the strategy keeps from one day to the next is
+    // what the fold computes from the data, on every day, and does not depend
+    // on the first day of the data.
+    TEST(PairsStrategy, TheCacheIsTheFold)
+    {
+        const Eventful e;
+        const auto check = [&](const PairMarket &market, Index offset)
+        {
+            Watched strategy(allocation(e.pairs, e.calendar));
+            const MarketData data = market.data();
+            const EventIndex events(data);
+            (void)run_backtest(data, strategy, backtest());
+            Index most = 0;
+            for (Index t = 0; t < market.m.days; ++t)
+            {
+                std::vector<LivePair> expected;
+                Index sets = 0;
+                for (Index formed = 30 - offset; formed <= t; formed += 12)
+                {
+                    const PairSet set = fold_pairs(data, events, e.pairs, e.calendar, formed, t);
+                    sets += set.ended() ? 0 : 1;
+                    for (const PairState &p : set.pairs())
+                    {
+                        if (!set.ended() && !p.broken)
+                        {
+                            expected.push_back({market.m.dates[formed], p.pair, p.side, std::nullopt, p.spread});
+                        }
+                    }
+                }
+                most = std::max(most, sets);
+                std::vector<LivePair> live = strategy.live[t];
+                for (LivePair &p : live)
+                {
+                    EXPECT_EQ(p.opened.has_value(), p.side != 0);
+                    p.opened.reset();
+                }
+                EXPECT_TRUE(sameLive(live, expected)) << t;
+            }
+            EXPECT_EQ(most, 3u);
+            return strategy.live;
+        };
+        const auto full = check(e.market, 0);
+        // Data that start four days later: the same pairs, sides and spreads.
+        const auto later = check(e.market.after(4), 4);
+        for (Index t = 4; t < full.size(); ++t)
+        {
+            EXPECT_TRUE(sameLive(full[t], later[t - 4])) << t;
+        }
+    }
+
+    // Acceptance test 8: the decision of a day, taken by a replay of the data
+    // up to it, is that of the backtest, bit for bit.
+    TEST(PairsStrategy, DecideAtIsTheBacktestOnEveryDay)
+    {
+        const Eventful e;
+        const AllocationConfig config = allocation(e.pairs, e.calendar);
+        for (const Index lag : {Index{0}, Index{1}})
+        {
+            Watched full(config);
+            const BacktestResult run = run_backtest(e.market.data(), full, backtest(ExecutionTiming::NextClose, lag));
+            const std::vector<AllocationRecord> &history = full.inner.history();
+            EXPECT_EQ(causesOf(history), (std::set<RebalanceCause>{RebalanceCause::PairOpened, RebalanceCause::PairClosed, RebalanceCause::PairEnded,
+                                                                   RebalanceCause::PairBroken, RebalanceCause::Resent}));
+            // Of the events: a delisting, an exit, a recall, a reversal and an
+            // order not filled.
+            std::set<Date> broken;
+            bool reversal = false;
+            for (const AllocationRecord &r : history)
+            {
+                for (Index k = 0; k < r.reasons.size(); ++k)
+                {
+                    if (r.reasons[k].cause == RebalanceCause::PairBroken)
+                    {
+                        broken.insert(r.date);
+                    }
+                    reversal |= k > 0 && r.reasons[k].cause == RebalanceCause::PairOpened && r.reasons[k - 1].cause == RebalanceCause::PairClosed &&
+                                r.reasons[k].asset == r.reasons[k - 1].asset && r.reasons[k].other == r.reasons[k - 1].other;
+                }
+            }
+            EXPECT_TRUE(reversal);
+            EXPECT_TRUE(broken.contains(e.market.m.dates[120]));
+            EXPECT_TRUE(broken.contains(e.market.m.dates[150]));
+            EXPECT_GT(broken.size(), 2u);
+            EXPECT_TRUE(std::any_of(run.journal.begin(), run.journal.end(), [](const OrderRecord &o)
+                                    { return o.status == OrderStatus::RejectedNoQuote; }));
+
+            for (Index t = 0; t < e.market.m.days; ++t)
+            {
+                const PairMarket cut = e.market.through(t + 1, false);
+                const DecisionAt d = decide_at(cut.data(), config, backtest(ExecutionTiming::NextClose, lag));
+                const auto found = std::find_if(history.begin(), history.end(), [&](const AllocationRecord &r)
+                                                { return r.date == e.market.m.dates[t]; });
+                ASSERT_EQ(d.rebalances, found != history.end()) << t << " with lag " << lag;
+                if (d.rebalances)
+                {
+                    EXPECT_TRUE(sameWeights(d.record->weights, found->weights)) << t;
+                    EXPECT_TRUE(sameReasons(d.record->reasons, found->reasons)) << t;
+                    EXPECT_EQ(d.record->eligible, found->eligible) << t;
+                }
+                EXPECT_TRUE(sameWeights(d.held, full.held[t])) << t;
+                EXPECT_TRUE(sameLive(d.pairs, full.live[t])) << t;
+            }
+        }
+    }
+
+    // Acceptance test 9: the memory is `formation` plus `trading`.
+    TEST(PairsStrategy, TheStartOfTheBookIsForgotten)
+    {
+        const Eventful e = quiet();
+        const AllocationConfig config = allocation(e.pairs, e.calendar);
+        const auto run = [&](Index start)
+        {
+            Watched strategy(config);
+            BacktestConfig c = backtest();
+            c.start_index = start;
+            (void)run_backtest(e.market.data(), strategy, c);
+            EXPECT_FALSE(causesOf(strategy.inner.history()).contains(RebalanceCause::Resent));
+            return strategy;
+        };
+        const Watched early = run(30);
+        const Watched late = run(80);
+        // The rebalancings after day 80: 90, 102 and 114, the third one.
+        const Index forgotten = 114;
+        EXPECT_FALSE(sameLive(early.live[forgotten - 1 - 30], late.live[forgotten - 1 - 80]));
+        Index decisions = 0;
+        for (Index t = forgotten; t <= forgotten + 3 * 12; ++t)
+        {
+            EXPECT_TRUE(sameLive(early.live[t - 30], late.live[t - 80])) << t;
+            if (t > forgotten)
+            {
+                EXPECT_TRUE(sameWeights(early.decisions[t - 30], late.decisions[t - 80])) << t;
+                decisions += std::any_of(late.decisions[t - 80].begin(), late.decisions[t - 80].end(), [](Real w)
+                                         { return !std::isnan(w); })
+                                 ? 1
+                                 : 0;
+            }
+        }
+        EXPECT_GT(decisions, 10u);
+    }
+
+    // Acceptance test 10: each target is the sum of the open legs of the
+    // asset at their initial size, and nothing else trades.
+    TEST(PairsStrategy, ATargetIsTheSumOfTheOpenLegs)
+    {
+        const Eventful e = quiet();
+        const MarketData data = e.market.data();
+        const EventIndex events(data);
+        Watched strategy(allocation(e.pairs, e.calendar));
+        const BacktestResult r = run_backtest(data, strategy, backtest());
+        Index several = 0;
+        Index netted = 0;
+        for (Index t = 31; t < e.market.m.days; ++t)
+        {
+            std::vector<int> legs(data.assets, 0);
+            std::vector<int> count(data.assets, 0);
+            std::vector<bool> changed(data.assets, false);
+            for (Index formed = 30; formed < t; formed += 12)
+            {
+                const PairSet before = fold_pairs(data, events, e.pairs, e.calendar, formed, t - 1);
+                const PairSet after = fold_pairs(data, events, e.pairs, e.calendar, formed, t);
+                for (Index k = 0; k < after.pairs().size(); ++k)
+                {
+                    const PairState &p = after.pairs()[k];
+                    for (const auto &[asset, sign] : {std::pair{p.pair.first, 1}, std::pair{p.pair.second, -1}})
+                    {
+                        legs[asset] += sign * p.side;
+                        count[asset] += p.side != 0 ? 1 : 0;
+                        changed[asset] = changed[asset] || p.side != before.pairs()[k].side;
+                    }
+                }
+            }
+            for (Index i = 0; i < data.assets; ++i)
+            {
+                const Real expected = changed[i] ? static_cast<Real>(legs[i]) / 9.0 : NaN;
+                EXPECT_TRUE(sameBits(strategy.decisions[t][i], expected)) << t << " " << i;
+                several += count[i] > 1 ? 1 : 0;
+                netted += count[i] > 0 && legs[i] == 0 ? 1 : 0;
+            }
+        }
+        EXPECT_GT(several, 20u);
+        EXPECT_GT(netted, 0u);
+
+        // Between two orders the shares do not move, splits aside.
+        for (Index t = 1; t < e.market.m.days; ++t)
+        {
+            for (Index i = 0; i < data.assets; ++i)
+            {
+                const bool traded = std::any_of(r.journal.begin(), r.journal.end(), [&](const OrderRecord &o)
+                                                { return o.asset == i && o.execution_date == data.dates[t]; });
+                if (!traded)
+                {
+                    EXPECT_EQ(r.shares[t * data.assets + i], r.shares[(t - 1) * data.assets + i] * events.split_ratio(t, i));
+                }
+            }
+        }
+    }
+
+    // Acceptance test 11: the profit of one pair is the leg times the
+    // difference of the two returns (section 2.3, equations 2 and 3).
+    TEST(PairsStrategy, TheProfitOfOnePair)
+    {
+        Planted planted;
+        const std::array<Real, 10> z = {2.5, 3.1, 1.4, 0.3, -0.7, 0.0, 0.0, 0.0, 0.0, 0.0};
+        for (Index k = 0; k < z.size(); ++k)
+        {
+            planted.trade(k + 1, z[k]);
+            planted.market.close(Planted::Formed + 1 + k, 1) = 100.0;
+        }
+        const Index opened = Planted::Formed + 1;
+        const Index closed = Planted::Formed + 5;
+        for (const Index trading : {Index{1}, Index{4}})
+        {
+            const ProportionalCost free(0.0);
+            AllocationStrategy strategy(allocation(tradingDays(20, trading, 1, 2.0), planted.calendar()));
+            const BacktestResult r = run_backtest(planted.market.data(), strategy, backtest(ExecutionTiming::SameClose, 0, &free));
+            EXPECT_EQ(r.value[opened], 1e6);
+            const Real leg = 1e6 / static_cast<Real>(trading);
+            const Real higher = planted.market.close(closed, 0) / planted.market.close(opened, 0) - 1.0;
+            // Short the first asset, long the second, which does not move.
+            EXPECT_NEAR(r.value[closed] - 1e6, leg * (0.0 - higher), 1e-9);
+            EXPECT_GT(r.value[closed], 1e6);
+            EXPECT_EQ(r.value.back(), r.value[closed]);
+            ASSERT_EQ(strategy.pairs().size(), 2u);
+            const PairRecord &pair = strategy.pairs().front();
+            EXPECT_EQ(pair.formed, planted.market.m.dates[Planted::Formed]);
+            ASSERT_EQ(pair.openings.size(), 1u);
+            EXPECT_EQ(pair.openings[0].side, -1);
+            EXPECT_EQ(pair.openings[0].opened, planted.market.m.dates[opened]);
+            EXPECT_EQ(pair.openings[0].closed, planted.market.m.dates[closed]);
+            EXPECT_EQ(pair.openings[0].cause, RebalanceCause::PairClosed);
+        }
+    }
+
+    // Acceptance test 12: the timing moves the executions, never the
+    // decisions.
+    TEST(PairsStrategy, WaitingChangesNoDecision)
+    {
+        const Eventful e = quiet();
+        const ProportionalCost free(0.0);
+        const AllocationConfig config = allocation(e.pairs, e.calendar);
+        std::vector<std::vector<std::vector<Real>>> decisions;
+        Index delay = 0;
+        for (const auto &[timing, lag] : {std::pair{ExecutionTiming::SameClose, Index{0}}, std::pair{ExecutionTiming::NextClose, Index{0}},
+                                          std::pair{ExecutionTiming::NextClose, Index{1}}})
+        {
+            Watched strategy(config);
+            const BacktestResult r = run_backtest(e.market.data(), strategy, backtest(timing, lag, &free));
+            decisions.push_back(strategy.decisions);
+            ASSERT_FALSE(r.journal.empty());
+            const std::vector<Date> &dates = e.market.m.dates;
+            for (const OrderRecord &o : r.journal)
+            {
+                EXPECT_EQ(o.status, OrderStatus::Filled);
+                const auto row = std::lower_bound(dates.begin(), dates.end(), o.decision_date);
+                EXPECT_EQ(o.execution_date, *(row + static_cast<std::ptrdiff_t>(delay)));
+            }
+            ++delay;
+        }
+        for (Index t = 0; t < e.market.m.days; ++t)
+        {
+            EXPECT_TRUE(sameWeights(decisions[0][t], decisions[1][t])) << t;
+            EXPECT_TRUE(sameWeights(decisions[0][t], decisions[2][t])) << t;
+        }
+
+        // A crossing the day after an opening, while the opening waits.
+        Planted planted;
+        for (Index k = 1; k <= Planted::Every; ++k)
+        {
+            planted.trade(k, k == 1 ? 2.5 : -0.1);
+        }
+        Watched strategy(allocation(tradingDays(20, 1, 1, 2.0), planted.calendar()));
+        const BacktestResult r = run_backtest(planted.market.data(), strategy, backtest(ExecutionTiming::NextClose, 1));
+        const Index opened = Planted::Formed + 1;
+        EXPECT_TRUE(sameWeights(strategy.decisions[opened], {-1.0, 1.0}));
+        EXPECT_TRUE(sameWeights(strategy.decisions[opened + 1], {0.0, 0.0}));
+        EXPECT_LT(r.shares[2 * (opened + 2)], 0.0);
+        for (Index t = opened + 3; t < planted.market.m.days; ++t)
+        {
+            EXPECT_EQ(r.shares[2 * t], 0.0);
+            EXPECT_EQ(r.shares[2 * t + 1], 0.0);
+        }
+    }
+
+    // Acceptance test 13: each event closes the pair on its day, for the rest
+    // of its set.
+    TEST(PairsStrategy, AnEventClosesThePairUntilItsSetEnds)
+    {
+        const Index event = Planted::Formed + 4;
+        const Index next = Planted::Formed + Planted::Every;
+        const auto planted = []
+        {
+            Planted p(Planted::Formed + 2 * Planted::Every + 1);
+            for (Index k = 1; k < 2 * Planted::Every; ++k)
+            {
+                p.trade(k, 2.5);
+            }
+            return p;
+        };
+        // The short leg is the first asset; the second one is the long leg.
+        for (const char *what : {"short delisted", "long delisted", "long leaves", "short leaves", "recall", "long not borrowable"})
+        {
+            const std::string name = what;
+            Planted p = planted();
+            PairMarket &m = p.market;
+            if (name.ends_with("delisted"))
+            {
+                delist(m, name.starts_with("short") ? 0 : 1, event);
+            }
+            else if (name.ends_with("leaves"))
+            {
+                leaveUniverse(m, name.starts_with("short") ? 0 : 1, event);
+            }
+            else
+            {
+                m.fees[m.m.at(event, name == "recall" ? 0 : 1)] = NaN;
+            }
+            Watched strategy(allocation(tradingDays(20, 1, 1, 2.0), p.calendar(), OnUndefined::Hold));
+            const BacktestResult r = run_backtest(m.data(), strategy, backtest());
+            const auto open = [&](Index t)
+            { return r.shares[2 * t] != 0.0 || r.shares[2 * t + 1] != 0.0; };
+            EXPECT_TRUE(open(event - 1)) << name;
+            const std::vector<PairOpening> &openings = strategy.inner.pairs().front().openings;
+            ASSERT_EQ(openings.size(), 1u) << name;
+            if (name == "long not borrowable")
+            {
+                // Only the leg sold short has to be borrowed.
+                EXPECT_EQ(openings[0].closed, m.m.dates[next]) << name;
+                EXPECT_EQ(openings[0].cause, RebalanceCause::PairEnded) << name;
+                continue;
+            }
+            EXPECT_EQ(openings[0].closed, m.m.dates[event]) << name;
+            EXPECT_EQ(openings[0].cause, RebalanceCause::PairBroken) << name;
+            EXPECT_TRUE(sameWeights(strategy.decisions[event], {0.0, 0.0})) << name;
+            EXPECT_TRUE(strategy.live[event].empty()) << name;
+            for (Index t = event + 1; t <= next; ++t)
+            {
+                EXPECT_FALSE(open(t)) << name << " " << t;
+            }
+        }
+
+        // A flat pair with a delisted leg is out too, without a decision.
+        Planted flat;
+        for (Index k = 1; k <= Planted::Every; ++k)
+        {
+            flat.trade(k, 1.0);
+        }
+        leaveUniverse(flat.market, 1, event);
+        flat.market.m.universe[flat.market.m.at(event + 1, 1)] = 1;
+        flat.trade(6, 2.5);
+        Watched strategy(allocation(tradingDays(20, 1, 1, 2.0), flat.calendar(), OnUndefined::Hold));
+        (void)run_backtest(flat.market.data(), strategy, backtest());
+        EXPECT_EQ(strategy.live[event - 1].size(), 1u);
+        EXPECT_TRUE(strategy.live[event].empty());
+        EXPECT_TRUE(strategy.inner.history().empty());
+    }
+
+    // The last line of the events: the old side closes, the new one opens when
+    // its short leg can be borrowed.
+    TEST(PairsStrategy, AReversalWaitsForItsShortLeg)
+    {
+        Planted p;
+        for (Index k = 1; k <= Planted::Every; ++k)
+        {
+            p.trade(k, k < 4 ? 2.5 : -2.5);
+        }
+        const Index reversal = Planted::Formed + 4;
+        const AllocationConfig config = allocation(tradingDays(20, 1, 1, 2.0), p.calendar());
+        {
+            Watched strategy(config);
+            (void)run_backtest(p.market.data(), strategy, backtest());
+            EXPECT_TRUE(sameWeights(strategy.decisions[reversal], {1.0, -1.0}));
+            const std::vector<RebalanceReason> &reasons = strategy.inner.history()[1].reasons;
+            ASSERT_EQ(reasons.size(), 2u);
+            EXPECT_EQ(reasons[0].cause, RebalanceCause::PairClosed);
+            EXPECT_EQ(reasons[0].limit, 0.0);
+            EXPECT_EQ(reasons[1].cause, RebalanceCause::PairOpened);
+            EXPECT_EQ(reasons[1].asset, 0u);
+            EXPECT_EQ(reasons[1].other, 1u);
+            EXPECT_EQ(reasons[1].limit, -2.0);
+            EXPECT_NEAR(reasons[1].observed, -2.5, 1e-12);
+        }
+        p.market.fees[p.market.m.at(reversal, 1)] = NaN;
+        p.market.fees[p.market.m.at(reversal + 1, 1)] = NaN;
+        Watched strategy(config);
+        (void)run_backtest(p.market.data(), strategy, backtest());
+        EXPECT_TRUE(sameWeights(strategy.decisions[reversal], {0.0, 0.0}));
+        EXPECT_EQ(strategy.live[reversal].size(), 1u);
+        EXPECT_EQ(strategy.live[reversal + 1].front().side, 0);
+        EXPECT_TRUE(sameWeights(strategy.decisions[reversal + 2], {1.0, -1.0}));
+    }
+
+    // Acceptance test 14: the book reaches the target although the engine
+    // drops what it cannot fill.
+    TEST(PairsStrategy, AnOrderNotFilledIsSentAgain)
+    {
+        // Opens on the first day after the formation, closes on the sixth.
+        const auto planted = []
+        {
+            Planted p;
+            for (Index k = 1; k <= Planted::Every; ++k)
+            {
+                p.trade(k, k < 6 ? 2.5 : -0.5);
+            }
+            return p;
+        };
+        const Index opened = Planted::Formed + 1;
+        const Index closed = Planted::Formed + 6;
+        const auto resent = [](const AllocationStrategy &strategy)
+        {
+            std::vector<std::pair<Date, Index>> out;
+            for (const AllocationRecord &r : strategy.history())
+            {
+                for (const RebalanceReason &reason : r.reasons)
+                {
+                    if (reason.cause == RebalanceCause::Resent)
+                    {
+                        out.emplace_back(r.date, reason.asset);
+                    }
+                }
+            }
+            return out;
+        };
+        using Sent = std::vector<std::pair<Date, Index>>;
+        const PairsConfig config = tradingDays(20, 1, 1, 2.0);
+
+        // Neither leg quoted on its execution day, nor the day after for one.
+        for (const Index lag : {Index{0}, Index{1}})
+        {
+            Planted p = planted();
+            const std::vector<Date> &dates = p.market.m.dates;
+            p.market.close(opened + 1 + lag, 1) = NaN;
+            p.market.close(closed + 1 + lag, 0) = NaN;
+            Watched strategy(allocation(config, p.calendar(), OnUndefined::Hold));
+            const BacktestResult r = run_backtest(p.market.data(), strategy, backtest(ExecutionTiming::NextClose, lag));
+            // At the first close with a quote: the day after. With one more
+            // day of lag the order waits one day, and is sent once.
+            EXPECT_EQ(resent(strategy.inner), (Sent{{dates[opened + 2 + lag], 1}, {dates[closed + 2 + lag], 0}})) << lag;
+            const Index filled = opened + 3 + 2 * lag;
+            EXPECT_EQ(r.shares[2 * (filled - 1) + 1], 0.0) << lag;
+            EXPECT_NEAR(r.shares[2 * filled + 1] * 100.0 / r.value[filled], 1.0, 1e-12) << lag;
+            if (lag == 0)
+            {
+                EXPECT_LT(r.shares[2 * (closed + 2)], 0.0);
+                EXPECT_EQ(r.shares[2 * (closed + 3)], 0.0);
+                EXPECT_EQ(r.shares[2 * (closed + 3) + 1], 0.0);
+            }
+        }
+        // No quote for three days: nothing is sent on a day without one.
+        {
+            Planted p = planted();
+            for (Index t = opened + 1; t <= opened + 3; ++t)
+            {
+                p.market.close(t, 1) = NaN;
+            }
+            Watched strategy(allocation(config, p.calendar(), OnUndefined::Hold));
+            (void)run_backtest(p.market.data(), strategy, backtest());
+            EXPECT_EQ(resent(strategy.inner), (Sent{{p.market.m.dates[opened + 4], 1}}));
+        }
+        // No cost estimate: the volume of the 21 days before is missing on
+        // the execution day (costs impact).
+        {
+            Planted p = planted();
+            const Index rows = p.market.m.days;
+            std::vector<Real> volatility(2 * rows, 0.01);
+            std::vector<Real> volume(2 * rows, 1e9);
+            volume[p.market.m.at(opened + 1, 0)] = NaN;
+            volume[p.market.m.at(closed + 1, 1)] = NaN;
+            const SquareRootImpactCost impact({volatility.data(), rows, 2}, {volume.data(), rows, 2}, 0.5);
+            Watched strategy(allocation(config, p.calendar(), OnUndefined::Hold));
+            const BacktestResult r = run_backtest(p.market.data(), strategy, backtest(ExecutionTiming::NextClose, 0, &impact));
+            const std::vector<Date> &dates = p.market.m.dates;
+            EXPECT_EQ(resent(strategy.inner), (Sent{{dates[opened + 1], 0}, {dates[closed + 1], 1}}));
+            EXPECT_LT(r.shares[2 * (opened + 2)], 0.0);
+            EXPECT_EQ(r.shares[2 * (closed + 2)], 0.0);
+            EXPECT_EQ(r.shares[2 * (closed + 2) + 1], 0.0);
+        }
+        // Not enough cash: a reversal whose sale finds no quote. The purchase
+        // of two legs has the cash of one, and is completed the day after.
+        {
+            Planted p;
+            for (Index k = 1; k <= Planted::Every; ++k)
+            {
+                p.trade(k, k < 4 ? -2.5 : 2.5);
+            }
+            const Index reversal = Planted::Formed + 4;
+            p.market.close(reversal + 1, 0) = NaN;
+            Watched strategy(allocation(config, p.calendar(), OnUndefined::Hold));
+            const BacktestResult r = run_backtest(p.market.data(), strategy, backtest());
+            const auto partial = std::find_if(r.journal.begin(), r.journal.end(), [](const OrderRecord &o)
+                                              { return o.status == OrderStatus::PartiallyFilled; });
+            ASSERT_NE(partial, r.journal.end());
+            EXPECT_EQ(partial->asset, 1u);
+            const Date again = p.market.m.dates[reversal + 2];
+            EXPECT_EQ(resent(strategy.inner), (Sent{{p.market.m.dates[reversal + 1], 1}, {again, 0}, {again, 1}}));
+            const Index reached = reversal + 3;
+            EXPECT_NEAR(r.shares[2 * reached] * p.market.close(reached, 0) / r.value[reached], -1.0, 1e-12);
+            EXPECT_NEAR(r.shares[2 * reached + 1] * 100.0 / r.value[reached], 1.0, 1e-12);
+        }
+        // Rounded to zero shares, a leg is filled: it is not sent again.
+        {
+            Planted p = planted();
+            for (Index t = 0; t < p.market.m.days; ++t)
+            {
+                p.market.close(t, 1) = 3e6;
+            }
+            BacktestConfig c = backtest();
+            c.whole_shares = true;
+            Watched strategy(allocation(config, p.calendar(), OnUndefined::Hold));
+            const BacktestResult r = run_backtest(p.market.data(), strategy, c);
+            EXPECT_TRUE(resent(strategy.inner).empty());
+            EXPECT_EQ(r.shares[2 * (opened + 1) + 1], 0.0);
+            EXPECT_LT(r.shares[2 * (opened + 1)], 0.0);
+        }
+    }
+
+    // Acceptance test 15: a day when fewer pairs than asked can be formed.
+    TEST(PairsStrategy, TooFewPairs)
+    {
+        Eventful e = quiet();
+        // Three assets of four couples left on day 101, for the formation of
+        // day 102 only: with five days of formation the others do not see it.
+        const PairsConfig config = tradingDays(5, 3, 3, 0.8);
+        for (Index i = 3; i < e.market.m.assets; ++i)
+        {
+            e.market.close(101, i) = NaN;
+        }
+        const auto run = [&](OnUndefined rule)
+        {
+            Watched strategy(allocation(config, e.calendar, rule));
+            (void)run_backtest(e.market.data(), strategy, backtest());
+            return strategy;
+        };
+        try
+        {
+            run(OnUndefined::Fail);
+            FAIL() << "the run should stop";
+        }
+        catch (const Undefined &error)
+        {
+            EXPECT_NE(std::string(error.what()).find("of the 3 pairs asked can be formed on " + format_date(e.market.m.dates[102])), std::string::npos)
+                << error.what();
+        }
+
+        const MarketData data = e.market.data();
+        const EventIndex events(data);
+        const auto setsAt = [&](const Watched &strategy, Index t)
+        {
+            std::set<Date> out;
+            for (const LivePair &p : strategy.live[t])
+            {
+                out.insert(p.formed);
+            }
+            return out;
+        };
+        const std::vector<Date> &dates = e.market.m.dates;
+        const Watched hold = run(OnUndefined::Hold);
+        ASSERT_EQ(hold.inner.undefined_days().size(), 1u);
+        EXPECT_EQ(hold.inner.undefined_days().front().date, dates[102]);
+        EXPECT_EQ(setsAt(hold, 101), (std::set<Date>{dates[66], dates[78], dates[90]}));
+        EXPECT_EQ(setsAt(hold, 113), (std::set<Date>{dates[78], dates[90]}));
+        EXPECT_EQ(setsAt(hold, 114), (std::set<Date>{dates[90], dates[114]}));
+        for (Index t = 102; t < 114; ++t)
+        {
+            // The others are what the fold says.
+            std::vector<int> sides;
+            for (const Index formed : {Index{78}, Index{90}})
+            {
+                const PairSet set = fold_pairs(data, events, config, e.calendar, formed, t);
+                for (const PairState &p : set.pairs())
+                {
+                    sides.push_back(p.side);
+                }
+            }
+            std::vector<int> live;
+            for (const LivePair &p : hold.live[t])
+            {
+                live.push_back(p.side);
+            }
+            EXPECT_EQ(live, sides) << t;
+        }
+
+        const Watched cash = run(OnUndefined::Cash);
+        EXPECT_TRUE(sameWeights(cash.decisions[102], std::vector<Real>(data.assets, 0.0)));
+        const auto record = std::find_if(cash.inner.history().begin(), cash.inner.history().end(), [&](const AllocationRecord &r)
+                                         { return r.date == dates[102]; });
+        ASSERT_NE(record, cash.inner.history().end());
+        EXPECT_EQ(record->reasons.front().cause, RebalanceCause::Undefined);
+        ASSERT_GT(record->reasons.size(), 1u);
+        for (Index k = 1; k < record->reasons.size(); ++k)
+        {
+            EXPECT_EQ(record->reasons[k].cause, RebalanceCause::PairEnded);
+        }
+        EXPECT_TRUE(cash.live[102].empty());
+        EXPECT_TRUE(cash.live[113].empty());
+        EXPECT_EQ(setsAt(cash, 114), std::set<Date>{dates[114]});
+        for (Index i = 0; i < data.assets; ++i)
+        {
+            EXPECT_EQ(cash.held[104][i], 0.0) << i;
+        }
+        EXPECT_GT(cash.inner.history().back().date, dates[114]);
+    }
+
+    // What would block a closing, or act on the weights, is refused, and a run
+    // that does not allow short positions.
+    TEST(PairsStrategy, RefusesWhatDoesNotGoWithPairs)
+    {
+        const Planted p;
+        const AllocationConfig good = allocation(tradingDays(20, 1, 1, 2.0), p.calendar());
+        const auto refused = [&](auto &&change)
+        {
+            AllocationConfig bad = good;
+            change(bad);
+            EXPECT_THROW(AllocationStrategy{bad}, Error);
+        };
+        refused([](AllocationConfig &c)
+                { c.pairs.reset(); });
+        refused([](AllocationConfig &c)
+                { c.method = AllocationMethod::EqualWeight; });
+        refused([](AllocationConfig &c)
+                { c.max_weight = 0.1; });
+        refused([](AllocationConfig &c)
+                { c.min_weight = -0.1; });
+        refused([](AllocationConfig &c)
+                { c.max_gross = 1.0; });
+        refused([](AllocationConfig &c)
+                { c.cohorts = 2; });
+        refused([](AllocationConfig &c)
+                { c.rebalancing.min_trade = 0.01; });
+        refused([](AllocationConfig &c)
+                { c.rebalancing.calendar.anchor.reset(); });
+        EXPECT_TRUE(good.sells_short());
+        EXPECT_FALSE(good.borrows());
+        BacktestConfig c = backtest();
+        c.allow_short = false;
+        EXPECT_THROW(check_against(good, c), Error);
+        EXPECT_THROW(run_with_comparisons(p.market.data(), good, c), Error);
+        EXPECT_THROW(decide_at(p.market.data(), good, c), Error);
+        check_against(good, backtest());
+    }
+
+    // The conventions of a run hold the paper, every parameter and the two
+    // rules on which the paper is silent.
+    TEST(PairsStrategy, TheConventionsSayEveryRule)
+    {
+        const std::string text = AllocationStrategy(allocation({{12, true}, 6, 20, 2.0, PairNormalization::Trading}, {CalendarRule::FirstDayOfMonth, 0, {}},
+                                                               OnUndefined::Hold))
+                                     .describe();
+        for (const char *what : {"Gatev, Goetzmann and Rouwenhorst 2006", "12 months (formation)", "trading=6", "pairs=20", "open_at=2", "normalized=trading",
+                                 "end=next_rebalancing", "first=fixed_share", "outside=close", "shared=reset", kPairBrokenRule, kPairReversalRule,
+                                 "sent again", "first day of each month", "the set of that day is empty"})
+        {
+            EXPECT_NE(text.find(what), std::string::npos) << what << "\n"
+                                                          << text;
+        }
     }
 
 } // namespace quantBacktest
