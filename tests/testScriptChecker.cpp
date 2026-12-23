@@ -183,6 +183,49 @@ namespace quantBacktest::script
         EXPECT_EQ(errorsOf(kHead + "portfolio long_short(price(), long=top 150%)\n"), "line 4, column 40: a share of the assets is at most 100%\n");
     }
 
+    // Issue #102: a window that every run refuses is refused here, with its
+    // position. The runs themselves are in tests/python/test_corpus.py.
+    TEST(ScriptChecker, RefusesTheWindowsEveryRunRefuses)
+    {
+        const CheckOptions allowed{true, true};
+        const std::string score = "signal s = price()\n";
+        for (const std::string portfolio : {"equal_weight(", "minimum_variance(", "maximum_sharpe(", "risk_parity(", "long_short(s, long=top 10%, ",
+                                            "rank_weights(s, ", "proportional(s, ", "betting_against_beta(s, ",
+                                            "ts_momentum(lookback=12m, target=40%, center_of_mass=60d, "})
+        {
+            const std::string text = kHead + (portfolio.find("(s,") != std::string::npos ? score : "") + "portfolio " + portfolio;
+            const std::string name = portfolio.substr(0, portfolio.find('('));
+            const std::string errors = errorsOf(text + "window=1d)\n", allowed);
+            EXPECT_NE(errors.find("'window' of " + name + " must be at least 2d\n"), std::string::npos) << errors;
+            EXPECT_EQ(errorsOf(text + "window=2d)\n", allowed), "");
+        }
+
+        const std::string costs = kHead + "portfolio equal_weight()\ncosts ";
+        EXPECT_EQ(errorsOf(costs + "impact(sqrt, 0.1, window=1d)\n"), "line 5, column 32: 'window' of impact must be at least 2d\n");
+        EXPECT_EQ(errorsOf(costs + "impact(sqrt, 0.1, window=2d)\n"), "");
+        EXPECT_EQ(errorsOf(costs + "spread(abdi_ranaldo, window=1d, min_pairs=1)\n"), "line 5, column 35: 'window' of spread must be at least 2d\n");
+        EXPECT_EQ(errorsOf(costs + "spread(abdi_ranaldo, window=2d, min_pairs=1)\n"), "");
+        // Ten days hold nine pairs of days; the default asks for ten.
+        EXPECT_EQ(errorsOf(costs + "spread(abdi_ranaldo, window=10d)\n"),
+                  "line 5, column 35: a window of 10 days holds 9 pairs of days, and min_pairs asks for 10\n");
+        EXPECT_EQ(errorsOf(costs + "spread(abdi_ranaldo, window=11d)\n"), "");
+
+        // A regression on a constant and K factors leaves a residual from
+        // K + 2 days on.
+        for (const std::string op : {"residual_volatility", "low_idiosyncratic_volatility"})
+        {
+            const auto script = [&](const std::string &window)
+            { return kHead + "signal v = " + op + "([\"a\", \"b\", \"c\"], window=" + window + ")\nportfolio long_short(v, long=top 10%)\n"; };
+            const std::string errors = errorsOf(script("4d"));
+            EXPECT_NE(errors.find("a regression on 3 factors and a constant needs at least 5 daily returns to leave a residual: write window=5d or more\n"),
+                      std::string::npos)
+                << errors;
+            EXPECT_EQ(errorsOf(script("5d")), "");
+        }
+        // One day is a window where a mean is all it takes.
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight(where=min_dollar_volume(1e6, window=1d))\n"), "");
+    }
+
     TEST(ScriptChecker, ReportsUnusedAndUnknownDeclarations)
     {
         EXPECT_EQ(errorsOf(kHead + "signal a = momentum(12m, 1m)\nsignal b = volatility()\nportfolio equal_weight(where=top(a, 10%))\n"),

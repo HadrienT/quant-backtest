@@ -858,6 +858,31 @@ namespace quantBacktest::script
                 {
                     sizeRule(node.argument("size"));
                 }
+                if (op == "residual_volatility" || op == "low_idiosyncratic_volatility")
+                {
+                    // Least squares on a constant and K factors leaves
+                    // window - K - 1 degrees of freedom: at zero, the operator
+                    // has no value on any day.
+                    const std::size_t factors = node.argument("factors").items.size();
+                    const Node &window = node.argument("window");
+                    if (window.number < static_cast<double>(factors + 2))
+                    {
+                        const std::string least = std::to_string(factors + 2);
+                        error(window.at, "a regression on " + std::to_string(factors) + " factors and a constant needs at least " + least +
+                                             " daily returns to leave a residual: write window=" + least + "d or more");
+                    }
+                }
+                if (op == "spread")
+                {
+                    // A window of n days holds n - 1 pairs of days.
+                    const Node &window = node.argument("window");
+                    const Node &pairs = node.argument("min_pairs");
+                    if (pairs.number > window.number - 1.0)
+                    {
+                        error(window.at, "a window of " + numberText(window.number) + " days holds " + numberText(window.number - 1.0) +
+                                             " pairs of days, and min_pairs asks for " + numberText(pairs.number));
+                    }
+                }
                 if (op == "every" && !node.argument("anchor").is_none() && !parse_date(node.argument("anchor").text))
                 {
                     error(node.argument("anchor").at, "the anchor \"" + node.argument("anchor").text + "\" is not a date: write it \"YYYY-MM-DD\"");

@@ -160,7 +160,7 @@ latest filing made **on or before** the decision date (`sec_fundamentals.filed` 
 2. **Type checker** → typed tree, or a list of errors, each with its position and a message written
    for a reader. The assistant of `quant-modeling` feeds them back to the language model.
 3. **Domain checker** → refuses what is well typed but meaningless: a short leg without
-   `allow_short`, a signal or score that the portfolio does not use, an operator of a later work
+   `allow_short`, a window that no run can use, a signal or score that the portfolio does not use, an operator of a later work
    package, two risk rules with different estimators, bounds on risk parity. With the data (at run
    time): a warm-up longer than the data, a name the data do not hold.
 4. **Canonical form** → the tree in JSON: keys sorted, every argument named, defaults written out,

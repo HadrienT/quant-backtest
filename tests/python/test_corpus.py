@@ -39,6 +39,9 @@ def stocks():
         close,
         dict(
             open=close * (1.0 + rng.normal(0.0, 0.001, close.shape)),
+            high=close * 1.01,
+            low=close * 0.99,
+            volume=rng.uniform(1e5, 1e6, close.shape),
             universes={"sp500_members": members},
             factors=factors,
             groups={"sector": np.arange(STOCKS) % 4},
@@ -169,3 +172,57 @@ def test_every_overlay_runs_with_its_comparisons(name):
     assert result["first_decision"] is not None
     equal = result["equal_weight"]
     assert (equal["shares"] >= 0.0).all() and (equal["shares"] != 0.0).any()
+
+
+RETURN = MONTHLY + "signal s = return(5d)\n"
+MARKET_BETA = MONTHLY + 'signal s = beta(factor("mkt_rf"), 60d)\n'
+TS_MOMENTUM = (
+    "portfolio ts_momentum(lookback=3m, target=1%, center_of_mass=20d, window={})\n"
+)
+RESIDUAL = (
+    MONTHLY
+    + 'signal s = {}(["mkt_rf", "smb", "hml"], {{}})\n'
+    + "portfolio long_short(s, long=top 20%, window=21d)\n"
+)
+CASH = "on_undefined cash\n"
+
+# A script with a window left out, the longest window that no run can use and
+# the shortest that one can. Two returns are too few for a covariance without
+# shrinkage or for an ex-ante volatility on some days: on_undefined cash.
+SHORTEST = {
+    "equal_weight": (MONTHLY + "portfolio equal_weight(window={})\n", 1),
+    "long_short": (RETURN + "portfolio long_short(s, long=top 20%, window={})\n", 1),
+    "rank_weights": (RETURN + "portfolio rank_weights(s, window={})\n", 1),
+    "proportional": (RETURN + "portfolio proportional(s, window={})\n" + CASH, 1),
+    "betting_against_beta": (
+        MARKET_BETA + "portfolio betting_against_beta(s, window={})\n" + CASH,
+        1,
+    ),
+    "ts_momentum": (
+        MONTHLY + TS_MOMENTUM + "overlay max_gross(100%)\n" + CASH,
+        1,
+    ),
+    "spread": (EQUAL + "costs spread(abdi_ranaldo, window={}, min_pairs=1)\n", 1),
+    "min_pairs": (EQUAL + "costs spread(corwin_schultz, window={})\n", 10),
+    "impact": (EQUAL + "costs impact(sqrt, 0.1, window={})\n", 1),
+    "residual_volatility": (RESIDUAL.format("residual_volatility"), 4),
+    "low_idiosyncratic_volatility": (
+        RESIDUAL.format("low_idiosyncratic_volatility"),
+        4,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", SHORTEST)
+def test_a_window_that_no_run_can_use_is_not_valid(name):
+    """Issue #102: such a script was valid, and failed on its first day."""
+    script, refused = SHORTEST[name]
+    allowed = dict(allow_short=True, allow_borrowing=True)
+    checked = qb.validate_strategy(script.format(f"{refused}d"), **allowed)
+    assert not checked["ok"]
+    assert all(e["line"] >= 4 for e in checked["errors"])
+    dates, close, kwargs = arguments(script)
+    shortest = script.format(f"{refused + 1}d")
+    assert qb.validate_strategy(shortest, **allowed)["ok"]
+    result = qb.run_strategy(shortest, dates, close, **kwargs)
+    assert result["first_decision"] is not None
