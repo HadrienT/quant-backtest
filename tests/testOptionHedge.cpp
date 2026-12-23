@@ -375,7 +375,7 @@ namespace quantBacktest
     // in the variance.
     TEST(OptionHedge, TheTrueModelGreeksHaveTheirBlackScholesLimit)
     {
-        HedgingConfig c = hestonWorld(HedgeKind::TrueModel, 2, 2);
+        HedgingConfig c = hestonWorld(HedgeKind::TrueModel, 2, 3);
         c.world.heston = {0.04, 2.0, 0.04, 1e-3, -0.7};
         const HedgedOption hedging = {110.0, 0.75, false};
         const Greeks target = closedForm(c.option, 100.0, 0.01, 0.0, 0.25, 0.2);
@@ -576,6 +576,20 @@ namespace quantBacktest
         EXPECT_EQ(one.option_hedge->option_costs.value, seven.option_hedge->option_costs.value);
         EXPECT_EQ(one.option_hedge->largest_net_vega, seven.option_hedge->largest_net_vega);
         EXPECT_EQ(one.option_hedge->explanation.vega.value, seven.option_hedge->explanation.vega.value);
+    }
+
+    // The coefficients of the minimum-variance delta are those of the hedged
+    // option: a configuration that also declares hedging options gives them too.
+    TEST(OptionHedge, TheFittedDeltaIgnoresTheHedgingOptions)
+    {
+        const HedgingConfig c = hestonWorld(HedgeKind::MinimumVariance, 12, 50);
+        HedgingConfig options = with(c, NeutralGreeks::Vega, {{100.0, 0.5, true}});
+        options.option_cost_rate = 0.01;
+        const MinimumVarianceCoefficients a = fit_minimum_variance_delta(c);
+        const MinimumVarianceCoefficients b = fit_minimum_variance_delta(options);
+        EXPECT_EQ(a.a, b.a);
+        EXPECT_EQ(a.b, b.b);
+        EXPECT_EQ(a.c, b.c);
     }
 
     TEST(OptionHedge, TheResultSaysWhatItIs)
