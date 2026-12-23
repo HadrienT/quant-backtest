@@ -161,6 +161,7 @@ graph LR
 | B16 | Costs and capacity | #38 | [`wp/B16-costs-capacity.md`](wp/B16-costs-capacity.md) | Capacity curve (net Sharpe against capital, square-root impact), break-even capital, trading rules that cut costs (buy/hold spread), borrow cost from data |
 | B17 | Data biases | #9 | delivered (ADR-021) | Delisting returns once the data exists, fundamentals read at their filing date, liquidity filters as script operators |
 | B18 | Listed option strategies on historical chains | #15 | [`wp/B18-option-strategies.md`](wp/B18-option-strategies.md) | Option book accounting, put-write and buy-write against the Cboe benchmarks, delta-hedged options, costs as a share of the quoted spread |
+| B19 | Pairs and residual statistical arbitrage | #61 | [ADR-022](decisions.md), **proposed** | The state of a position opened at one threshold and closed at another; `pairs_distance` (Gatev, Goetzmann & Rouwenhorst 2006), then `stat_arb_residual` (Avellaneda & Lee 2010) |
 
 **B13**. Accepted when: a quantile long-short portfolio on a synthetic signal has weights that sum
 to zero and gross exposure equal to the declared one; a beta-neutral portfolio has an ex-ante beta
@@ -194,6 +195,7 @@ graph TD
     B16[B16 · Costs and capacity]
     B17[B17 · Data biases]
     B18[B18 · Option strategies]
+    B19[B19 · Pairs, residual arbitrage]
     QMa[["quant-modeling<br/>assistant and read-back"]]
     QMb[["quant-modeling<br/>trial ledger"]]
     QMc[["quant-modeling<br/>report page"]]
@@ -223,12 +225,14 @@ graph TD
     DId --> B17
     DIo --> B18
     B10 --> B18
+    B12 --> B19
+    B13 --> B19
 ```
 
 How to read it:
 
 - **B9 to B16 are delivered ([`wp/B16-costs-capacity.md`](wp/B16-costs-capacity.md); the borrow fees on real data wait for HadrienT/data-ingest#91).** Pairs and residual statistical arbitrage, taken out of
-  B12, wait for an ADR on state in the language.
+  B12, are B19 (issue #61): ADR-022, on state in the language, is proposed and waits for the maintainer.
 - **B11 is the keystone** of the natural-language path. The assistant, the read-back, the
   promotion and the live decision all go through the script.
 - **B12 needs data that partly exists**: prices, `sec_fundamentals` with its `filed` date, and the
