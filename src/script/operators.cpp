@@ -190,9 +190,11 @@ namespace quantBacktest::script
                                                std::move(P("within", Type::Number, "for strike=delta: the largest gap to the target delta").choices({"none"}).otherwise("none").above(0.0))})));
         }
 
-        P window(const char *otherwise, const char *description)
+        // `least`: the shortest window the run can use. The return, the pair of
+        // days and the standard deviation of the engine need two days.
+        P window(const char *otherwise, const char *description, double least = 2)
         {
-            return std::move(P("window", Type::Days, description).otherwise(otherwise).atLeast(1).whole());
+            return std::move(P("window", Type::Days, description).otherwise(otherwise).atLeast(least).whole());
         }
 
         P estimation()
@@ -390,7 +392,7 @@ namespace quantBacktest::script
                 O("min_price", Context::Expression, "selection", Type::Mask, "the assets whose close is at least the minimum")
                     .with(params({std::move(P("minimum", Type::Number, "the lowest close").atLeast(0.0))})),
                 O("min_dollar_volume", Context::Expression, "selection", Type::Mask, "the assets whose mean daily amount traded over the window is at least the minimum")
-                    .with(params({std::move(P("minimum", Type::Number, "the lowest mean amount, in currency").atLeast(0.0)), window("21d", "the days averaged")})),
+                    .with(params({std::move(P("minimum", Type::Number, "the lowest mean amount, in currency").atLeast(0.0)), window("21d", "the days averaged", 1)})),
 
                 // ---- Portfolios ----
                 O("equal_weight", Context::Portfolio, "portfolio", Type::Portfolio, "the same weight in every asset that can be held")

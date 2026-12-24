@@ -2916,12 +2916,12 @@ namespace
         return out;
     }
 
-    py::dict toWarmUp(const qs::Lookback &lookback)
+    py::dict toWarmUp(const qs::Program &program)
     {
         py::dict out;
-        out["months"] = lookback.months;
-        out["days"] = lookback.days;
-        out["text"] = qs::describe(lookback);
+        out["months"] = program.warm_up.months;
+        out["days"] = program.warm_up.days;
+        out["text"] = qs::describe(program.warm_up_paths);
         return out;
     }
 
@@ -2936,7 +2936,7 @@ namespace
         out["errors"] = toErrors(v.errors);
         out["canonical"] = v.ok ? py::object(py::str(v.canonical)) : py::object(py::none());
         out["fingerprint"] = v.ok ? py::object(py::str(v.fingerprint)) : py::object(py::none());
-        out["warm_up"] = v.ok ? py::object(toWarmUp(v.program->warm_up)) : py::object(py::none());
+        out["warm_up"] = v.ok ? py::object(toWarmUp(*v.program)) : py::object(py::none());
         out["read_back"] = v.ok ? py::object(py::str(v.read_back)) : py::object(py::none());
         return out;
     }
@@ -2968,9 +2968,12 @@ namespace
     }
 #endif
 
-    std::string describeStrategy(const std::string &script)
+    std::string describeStrategy(const std::string &script, bool allowShort, bool allowBorrowing)
     {
-        const qs::Validation v = qs::validate(script, {});
+        qs::CheckOptions options;
+        options.allow_short = allowShort;
+        options.allow_borrowing = allowBorrowing;
+        const qs::Validation v = qs::validate(script, options);
         if (!v.ok)
         {
             refuse(v.errors);
@@ -3264,7 +3267,7 @@ namespace
         out["fingerprint"] = v.fingerprint;
         out["canonical"] = v.canonical;
         out["read_back"] = v.read_back;
-        out["warm_up"] = toWarmUp(v.program->warm_up);
+        out["warm_up"] = toWarmUp(*v.program);
     }
 
     qs::Validation checked(const std::string &script, bool allowShort, bool allowBorrowing)
@@ -3630,7 +3633,11 @@ PYBIND11_MODULE(quantbacktest, m)
 
     m.def("describe_strategy", &describeStrategy,
           py::arg("script"),
-          "The read-back of a valid script; raises Error with every located error otherwise.");
+          py::kw_only(),
+          py::arg("allow_short") = false, py::arg("allow_borrowing") = false,
+          "The read-back of a valid script; raises Error with every located error otherwise.\n"
+          "The two flags are those of validate_strategy: what the account allows. A script\n"
+          "that sells short or borrows is refused without them.");
 
     m.def("strategy_grammar", &strategyGrammar,
           "The strategy language as data, for the assistant that writes scripts: {version,\n"

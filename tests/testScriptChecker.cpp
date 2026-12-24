@@ -183,6 +183,46 @@ namespace quantBacktest::script
         EXPECT_EQ(errorsOf(kHead + "portfolio long_short(price(), long=top 150%)\n"), "line 4, column 40: a share of the assets is at most 100%\n");
     }
 
+    // Issue #102: a window that every run refuses is refused here, with its
+    // position. The runs themselves are in tests/python/test_corpus.py.
+    TEST(ScriptChecker, RefusesTheWindowsEveryRunRefuses)
+    {
+        const CheckOptions allowed{true, true};
+        const std::string score = "signal s = price()\n";
+        for (const std::string portfolio : {"equal_weight(", "minimum_variance(", "maximum_sharpe(", "risk_parity(", "long_short(s, long=top 10%, ",
+                                            "rank_weights(s, ", "proportional(s, ", "betting_against_beta(s, ",
+                                            "ts_momentum(lookback=12m, target=40%, center_of_mass=60d, "})
+        {
+            const std::string text = kHead + (portfolio.find("(s,") != std::string::npos ? score : "") + "portfolio " + portfolio;
+            const std::string name = portfolio.substr(0, portfolio.find('('));
+            const std::string errors = errorsOf(text + "window=1d)\n", allowed);
+            EXPECT_NE(errors.find("'window' of " + name + " must be at least 2d\n"), std::string::npos) << errors;
+            EXPECT_EQ(errorsOf(text + "window=2d)\n", allowed), "");
+        }
+
+        const std::string costs = kHead + "portfolio equal_weight()\ncosts ";
+        EXPECT_EQ(errorsOf(costs + "impact(sqrt, 0.1, window=1d)\n"), "line 5, column 32: 'window' of impact must be at least 2d\n");
+        EXPECT_EQ(errorsOf(costs + "impact(sqrt, 0.1, window=2d)\n"), "");
+        EXPECT_EQ(errorsOf(costs + "spread(abdi_ranaldo, window=1d, min_pairs=1)\n"), "line 5, column 35: 'window' of spread must be at least 2d\n");
+        EXPECT_EQ(errorsOf(costs + "spread(abdi_ranaldo, window=2d, min_pairs=1)\n"), "");
+        // Ten days hold nine pairs of days; the default asks for ten.
+        EXPECT_EQ(errorsOf(costs + "spread(abdi_ranaldo, window=10d)\n"),
+                  "line 5, column 35: a window of 10 days holds 9 pairs of days, and min_pairs asks for 10\n");
+        EXPECT_EQ(errorsOf(costs + "spread(abdi_ranaldo, window=11d)\n"), "");
+
+        // A regression on a constant and K factors leaves no residual under
+        // K + 2 days: the operator then has no value on any day, which is no
+        // error. A comparison with it is false, and `not (v > 1%)` holds.
+        for (const std::string op : {"residual_volatility", "low_idiosyncratic_volatility"})
+        {
+            const auto script = [&](const std::string &window)
+            { return kHead + "signal v = " + op + "([\"a\", \"b\", \"c\"], window=" + window + ")\nportfolio long_short(v, long=top 10%)\n"; };
+            EXPECT_EQ(errorsOf(script("4d")), "");
+        }
+        // One day is a window where a mean is all it takes.
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight(where=min_dollar_volume(1e6, window=1d))\n"), "");
+    }
+
     TEST(ScriptChecker, ReportsUnusedAndUnknownDeclarations)
     {
         EXPECT_EQ(errorsOf(kHead + "signal a = momentum(12m, 1m)\nsignal b = volatility()\nportfolio equal_weight(where=top(a, 10%))\n"),
@@ -405,6 +445,31 @@ namespace quantBacktest::script
         const Program p = programOf(kHead + "signal a = moving_average(lag(volatility(63d), by=1m), 21d)\nportfolio equal_weight(where=top(a, 10%), window=21d)\n");
         EXPECT_EQ(describe(lookback_of(p.signals[0].expression, p)), "1 month and 83 trading days");
         EXPECT_EQ(describe(p.warm_up), "1 month and 83 trading days");
+        EXPECT_EQ(describe(p.warm_up_paths), "1 month and 83 trading days");
+        // Each path on its own (issue #101): the sum along it, and those that
+        // another one covers left out.
+        const auto paths = [](const std::string &rest)
+        { return describe(programOf(kHead + rest).warm_up_paths); };
+        EXPECT_EQ(paths("signal r = return(12m)\nportfolio equal_weight(where=r > 0, window=20d)\n"), "12 months, or 20 trading days, whichever is longer");
+        EXPECT_EQ(paths("signal r = lag(return(12m), 5d)\nsignal v = volatility(63d)\nportfolio long_short(r / v, long=top 10%, window=21d)\n"),
+                  "12 months and 5 trading days, or 63 trading days, whichever is longer");
+        EXPECT_EQ(paths("signal r = momentum(6m, 5d)\nportfolio long_short(r, long=top 10%, window=63d)\noverlay risk_managed(12%, 126d, 100%)\n"),
+                  "6 months and 126 trading days, or 189 trading days, whichever is longer");
+        EXPECT_EQ(paths("portfolio equal_weight(window=20d)\n"), "20 trading days");
+        // The betas of a neutrality come before the window of the scaling,
+        // like the portfolio itself.
+        const std::string scaled = "portfolio minimum_variance(window=21d)\noverlay neutral(beta, by=beta(factor(\"m\"), 60d)), volatility_managed(10%, 20d, 100%)\n";
+        EXPECT_EQ(paths(scaled), "80 trading days");
+        EXPECT_EQ(describe(programOf(kHead + scaled).warm_up), "80 trading days");
+        // A regression over 60 days reads 60 returns, so 61 closes, and 60
+        // values of its series: a lag of 5 days reaches 64 days back.
+        EXPECT_EQ(paths("signal b = beta(lag(factor(\"m\"), 5d), 60d)\nportfolio long_short(b, long=top 10%, window=21d)\n"), "64 trading days");
+        EXPECT_EQ(paths("signal b = beta(lag(factor(\"m\"), 1d), 60d)\nportfolio long_short(b, long=top 10%, window=21d)\n"), "60 trading days");
+        // A shrunk beta reads max(20, 60 + 2) returns.
+        EXPECT_EQ(paths("signal b = shrunk_beta(lag(factor(\"m\"), 5d), 20d, 60d, 0.6)\nportfolio long_short(b, long=top 10%, window=21d)\n"), "66 trading days");
+        // In a sentence.
+        EXPECT_EQ(describe_need({{12, 0}, {0, 252}}), "12 months, or 252 trading days, whichever is longer, of data");
+        EXPECT_EQ(describe_need({{12, 5}}), "12 months and 5 trading days of data");
     }
 
     TEST(ScriptChecker, EveryOperatorHasDefaultsThatCheck)

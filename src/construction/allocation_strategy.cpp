@@ -607,6 +607,14 @@ namespace quantBacktest
         return out;
     }
 
+    void AllocationStrategy::require_decision() const
+    {
+        if (history_.empty() && !config_.no_decision_error.empty())
+        {
+            throw Error(config_.no_decision_error);
+        }
+    }
+
     // The return of the unscaled portfolio over day t, from the close before:
     // each weight times the total return of its asset, the rest at the cash
     // rate; an asset without both closes adds nothing that day. The weights
@@ -1470,6 +1478,7 @@ namespace quantBacktest
         AllocationStrategy strategy(allocation);
         out.description = strategy.describe();
         out.strategy = run_strategy(market, strategy, roots.get(), backtest, share(control, 0.0, 1.0 / runs));
+        strategy.require_decision();
         out.allocations = strategy.history();
         out.undefined_days = strategy.undefined_days();
         out.pairs = strategy.pairs();
@@ -1497,6 +1506,7 @@ namespace quantBacktest
             equal.max_gross.reset();
             equal.leg_beta.reset();
             equal.cohorts = 1;
+            equal.band.reset();
             AllocationStrategy equalWeight(equal);
             out.equal_weight = run_strategy(market, equalWeight, roots.get(), again, share(control, done++ / runs, 1.0 / runs));
 
@@ -1536,6 +1546,7 @@ namespace quantBacktest
         AllocationStrategy strategy(allocation);
         out.description = strategy.describe();
         out.run = run_strategy(market, strategy, roots.get(), backtest, control);
+        strategy.require_decision();
         out.as_of = market.dates.back();
         out.held = strategy.held();
         out.undefined_days = strategy.undefined_days();

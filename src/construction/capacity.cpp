@@ -107,7 +107,9 @@ namespace quantBacktest
             BacktestResult run(const BacktestConfig &each) const
             {
                 AllocationStrategy strategy(allocation_);
-                return run_strategy(market_, strategy, roots_.get(), each, inner_);
+                BacktestResult result = run_strategy(market_, strategy, roots_.get(), each, inner_);
+                strategy.require_decision();
+                return result;
             }
 
             const BacktestConfig &backtest() const noexcept { return backtest_; }

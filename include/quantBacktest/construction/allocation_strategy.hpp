@@ -204,6 +204,13 @@ namespace quantBacktest
         /// the weights being refused.
         std::optional<PairsConfig> pairs;
 
+        /// Not empty: the data are too short for a decision, unless a day
+        /// without a portfolio sells everything (`OnUndefined::Cash`) before a
+        /// scaling by the realized volatility has its window. A run or a
+        /// decision at a date that ends without any decision then throws an
+        /// `Error` with this text. Set by `script::plan`.
+        std::string no_decision_error;
+
         /// True when the portfolio may hold short positions.
         bool sells_short() const noexcept;
         /// True when the portfolio may hold more than its capital: levered
@@ -252,6 +259,9 @@ namespace quantBacktest
         void decide(const MarketView &market, const BookView &book, Decision &decision) override;
 
         const std::vector<AllocationRecord> &history() const noexcept { return history_; }
+        /// To call after a run: throws `AllocationConfig::no_decision_error`,
+        /// when there is one and the run has decided nothing.
+        void require_decision() const;
 
         /// The rebalancing days without a portfolio, when the strategy holds
         /// or goes to cash on them; with `fail` the run stops on the first.

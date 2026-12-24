@@ -316,6 +316,23 @@ namespace quantBacktest::script
             }
         }
 
+        // The betas of a beta neutrality or of betting against beta, or null.
+        const Node *betasOf(const Program &program)
+        {
+            if (program.portfolio.text == "betting_against_beta")
+            {
+                return &program.portfolio.argument("beta");
+            }
+            for (const Node &o : program.overlays)
+            {
+                if (o.text == "neutral" && o.argument("to").text == "beta")
+                {
+                    return &o.argument("by");
+                }
+            }
+            return nullptr;
+        }
+
         bool anyDated(const std::set<std::string> &names, const Prepared &data)
         {
             return std::any_of(names.begin(), names.end(), [&](const std::string &name)
@@ -405,6 +422,40 @@ namespace quantBacktest::script
                     default:
                         throw Error(located(node.at, "internal: this value cannot be evaluated"));
                 }
+            }
+
+            // ---- The first day of a decision ----
+
+            // True when every path of the script reads only days inside the
+            // data, each on its own, on day s (B11, section 4): the run
+            // decides nothing before, and `plan` refuses data that never get
+            // there. The window of the assets that can be held is one path,
+            // each expression of the portfolio another.
+            bool inside(Index s)
+            {
+                const Node &portfolio = program_.portfolio;
+                if (portfolio.text == "pairs_distance")
+                {
+                    return back(s, portfolio.argument("formation")) >= 0;
+                }
+                if (back(s, portfolio.argument("window")) < 0)
+                {
+                    return false;
+                }
+                const auto t = static_cast<std::int64_t>(s);
+                for (const auto &[name, value] : portfolio.arguments)
+                {
+                    if ((name == "where" || name == "score") && !value.is_none() && reach(value, t) < 0)
+                    {
+                        return false;
+                    }
+                }
+                if (portfolio.text == "ts_momentum" && reach(portfolio, t) < 0)
+                {
+                    return false;
+                }
+                const Node *betas = betasOf(program_);
+                return betas == nullptr || reach(*betas, t) >= 0;
             }
 
             // ---- The earliest day a node reads ----
@@ -1508,22 +1559,7 @@ namespace quantBacktest::script
 
             bool ready(const MarketView &market) const override
             {
-                Evaluator e(program_, data_, market, ppy_);
-                const auto t = static_cast<std::int64_t>(market.day());
-                for (const char *argument : {"where", "score"})
-                {
-                    const Node *node = find(argument);
-                    if (node != nullptr && !node->is_none() && e.reach(*node, t) < 0)
-                    {
-                        return false;
-                    }
-                }
-                if (program_.portfolio.text == "ts_momentum" && e.reach(program_.portfolio, t) < 0)
-                {
-                    return false;
-                }
-                const Node *betas = this->betas();
-                return betas == nullptr || e.reach(*betas, t) >= 0;
+                return Evaluator(program_, data_, market, ppy_).inside(market.day());
             }
 
             void signal(const MarketView &market, std::span<const std::uint8_t> flags, SignalDay &day) const override
@@ -1532,7 +1568,7 @@ namespace quantBacktest::script
                 const Index t = market.day();
                 const Index assets = flags.size();
                 std::vector<std::uint8_t> kept(flags.begin(), flags.end());
-                if (const Node *betas = this->betas())
+                if (const Node *betas = betasOf(program_))
                 {
                     const Value beta = e.eval(*betas, t);
                     day.beta = beta.values;
@@ -1681,24 +1717,6 @@ namespace quantBacktest::script
                 return candidates;
             }
 
-            // The betas of a beta neutrality or of betting against beta, or
-            // null.
-            const Node *betas() const
-            {
-                if (program_.portfolio.text == "betting_against_beta")
-                {
-                    return &program_.portfolio.argument("beta");
-                }
-                for (const Node &o : program_.overlays)
-                {
-                    if (o.text == "neutral" && o.argument("to").text == "beta")
-                    {
-                        return &o.argument("by");
-                    }
-                }
-                return nullptr;
-            }
-
             const Node *find(const char *argument) const
             {
                 for (const auto &[name, value] : program_.portfolio.arguments)
@@ -1778,6 +1796,37 @@ namespace quantBacktest::script
             {
                 requirePublishedDays(item, program, data, dates);
             }
+        }
+
+        // Why the run decides nothing on these dates for want of data, or an
+        // empty text. The rule is the one of the run, on the same dates: a
+        // decision taken at a date is refused on no day the backtest decides
+        // (issue #101), and is not taken with less data than the backtest
+        // waits for. `unscaled` days pass between the first target and the
+        // first decision.
+        std::string missingWarmUp(const Program &program, const Prepared &data, Index assets, std::span<const Date> dates, Real periodsPerYear, Index unscaled)
+        {
+            // The rule reads the dates and the factors, never a price.
+            MarketData calendar;
+            calendar.dates = dates;
+            calendar.assets = assets;
+            const EventIndex noEvent{MarketData{}};
+            // The last day is inside as soon as one is, except when a factor
+            // is revised to no value: hence the days before it.
+            for (Index rows = dates.size(); rows > unscaled; --rows)
+            {
+                const MarketView view(calendar, noEvent, rows - 1 - unscaled);
+                if (Evaluator(program, data, view, periodsPerYear).inside(view.day()))
+                {
+                    return "";
+                }
+            }
+            return "the script needs " + describe_need(program.warm_up_paths) + " before its first decision, and the data run from " +
+                   format_date(dates.front()) + " to " + format_date(dates.back()) +
+                   (std::any_of(data.factors.begin(), data.factors.end(), [](const auto &f)
+                                { return f.second.dated; })
+                        ? "; a regression counts the days whose factor values are available"
+                        : "");
         }
 
         // How the factors given with their availability dates are read.
@@ -2037,6 +2086,22 @@ namespace quantBacktest::script
                 a.band = BuyHoldBand{o.argument("buy").number, o.argument("hold").number};
             }
         }
+        if (!dates.empty())
+        {
+            // A portfolio scaled by its own realized volatility is formed
+            // unscaled over that window before the first target.
+            const Index unscaled = policy.realized_scaling ? policy.realized_scaling->window : 0;
+            const std::string missing = missingWarmUp(program, prepared, assets, dates, periodsPerYear, unscaled);
+            // Selling everything on a day without a portfolio does not wait
+            // for the measure. Only the run knows whether there is such a day.
+            const bool mayDecide = !missing.empty() && unscaled > 0 && a.on_undefined == OnUndefined::Cash &&
+                                   missingWarmUp(program, prepared, assets, dates, periodsPerYear, 0).empty();
+            if (!missing.empty() && !mayDecide)
+            {
+                throw Error(missing);
+            }
+            a.no_decision_error = missing;
+        }
         const bool legs = p.text == "long_short" && a.method == AllocationMethod::EqualWeight;
         if (p.text == "long_short" || p.text == "rank_weights" || p.text == "proportional" || p.text == "betting_against_beta" || p.text == "ts_momentum" ||
             (!a.pairs && !p.argument("where").is_none()) || a.neutral.beta)
@@ -2063,19 +2128,6 @@ namespace quantBacktest::script
             {
                 out.impact_coefficient = c.argument("coefficient").number;
                 out.impact_window = whole(c.argument("window"));
-            }
-        }
-
-        // The warm-up must end inside the data.
-        if (!dates.empty())
-        {
-            const Lookback warm = program.warm_up;
-            const Index base = months_before(dates, dates.size() - 1, static_cast<Index>(warm.months));
-            const std::int64_t available = base == npos ? -1 : static_cast<std::int64_t>(base);
-            if (available < warm.days)
-            {
-                throw Error("the script needs " + describe(warm) + " of data before its first decision, and the data run from " + format_date(dates.front()) +
-                            " to " + format_date(dates.back()));
             }
         }
         return out;
