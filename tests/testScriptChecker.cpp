@@ -465,6 +465,8 @@ namespace quantBacktest::script
         // values of its series: a lag of 5 days reaches 64 days back.
         EXPECT_EQ(paths("signal b = beta(lag(factor(\"m\"), 5d), 60d)\nportfolio long_short(b, long=top 10%, window=21d)\n"), "64 trading days");
         EXPECT_EQ(paths("signal b = beta(lag(factor(\"m\"), 1d), 60d)\nportfolio long_short(b, long=top 10%, window=21d)\n"), "60 trading days");
+        // A shrunk beta reads max(20, 60 + 2) returns.
+        EXPECT_EQ(paths("signal b = shrunk_beta(lag(factor(\"m\"), 5d), 20d, 60d, 0.6)\nportfolio long_short(b, long=top 10%, window=21d)\n"), "66 trading days");
         // In a sentence.
         EXPECT_EQ(describe_need({{12, 0}, {0, 252}}), "12 months, or 252 trading days, whichever is longer, of data");
         EXPECT_EQ(describe_need({{12, 5}}), "12 months and 5 trading days of data");
