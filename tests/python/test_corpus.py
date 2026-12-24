@@ -1,5 +1,7 @@
 """Every script of the corpus, through the engine that runs it."""
 
+import re
+
 import numpy as np
 import pytest
 
@@ -179,11 +181,6 @@ MARKET_BETA = MONTHLY + 'signal s = beta(factor("mkt_rf"), 60d)\n'
 TS_MOMENTUM = (
     "portfolio ts_momentum(lookback=3m, target=1%, center_of_mass=20d, window={})\n"
 )
-RESIDUAL = (
-    MONTHLY
-    + 'signal s = {}(["mkt_rf", "smb", "hml"], {{}})\n'
-    + "portfolio long_short(s, long=top 20%, window=21d)\n"
-)
 CASH = "on_undefined cash\n"
 
 # A script with a window left out, the longest window that no run can use and
@@ -205,11 +202,6 @@ SHORTEST = {
     "spread": (EQUAL + "costs spread(abdi_ranaldo, window={}, min_pairs=1)\n", 1),
     "min_pairs": (EQUAL + "costs spread(corwin_schultz, window={})\n", 10),
     "impact": (EQUAL + "costs impact(sqrt, 0.1, window={})\n", 1),
-    "residual_volatility": (RESIDUAL.format("residual_volatility"), 4),
-    "low_idiosyncratic_volatility": (
-        RESIDUAL.format("low_idiosyncratic_volatility"),
-        4,
-    ),
 }
 
 
@@ -226,6 +218,26 @@ def test_a_window_that_no_run_can_use_is_not_valid(name):
     assert qb.validate_strategy(shortest, **allowed)["ok"]
     result = qb.run_strategy(shortest, dates, close, **kwargs)
     assert result["first_decision"] is not None
+
+
+NO_RESIDUAL = '(["mkt_rf", "smb", "hml"], 4d)'
+# A regression on three factors and a constant over four days leaves no
+# residual: the operator has no value on any day.
+WITHOUT_A_VALUE = {
+    "not": f"where=not (residual_volatility{NO_RESIDUAL} > 1%)",
+    "or": f"where=(residual_volatility{NO_RESIDUAL} > 1%) or (return(5d) > 0)",
+    "not top": f"where=not top(low_idiosyncratic_volatility{NO_RESIDUAL}, 20%)",
+}
+
+
+@pytest.mark.parametrize("name", WITHOUT_A_VALUE)
+def test_an_operator_without_a_value_is_no_error(name):
+    """A comparison with no value is false: these scripts choose assets."""
+    script = MONTHLY + f"portfolio equal_weight({WITHOUT_A_VALUE[name]}, window=21d)\n"
+    assert qb.validate_strategy(script)["ok"]
+    dates, close, kwargs = arguments(script)
+    result = qb.run_strategy(script, dates, close, **kwargs)
+    assert (result["strategy"]["shares"] != 0.0).any()
 
 
 def first_rows(table, rows):
@@ -333,6 +345,23 @@ PATHS = {
         + "overlay volatility_managed(10%, 42d, 100%)\n",
         "3 months and 42 trading days, or 63 trading days, whichever is longer",
     ),
+    # So are the betas of its neutrality.
+    "betas, scaled": (
+        DAILY.format("every(1d)")
+        + "signal s = return(1m)\n"
+        + 'signal b = beta(factor("mkt_rf"), 60d)\n'
+        + "portfolio long_short(s, long=top 20%, short=bottom 20%, window=21d)\n"
+        + "overlay neutral(beta, by=b), risk_managed(10%, 20d, 100%)\n",
+        "1 month and 20 trading days, or 80 trading days, whichever is longer",
+    ),
+    # With a portfolio on every day, on_undefined cash waits like the others.
+    "scaled, cash never used": (
+        DAILY.format("every(1d)")
+        + "portfolio equal_weight(window=20d)\n"
+        + "overlay risk_managed(10%, 63d, 100%)\n"
+        + CASH,
+        "83 trading days",
+    ),
     # Selling everything on a day without a portfolio (here, every day) does
     # not wait for the measure.
     "scaled, cash": (
@@ -346,6 +375,24 @@ PATHS = {
 }
 
 
+def stated_row(dates, text):
+    """The first row that has behind it all the data a warm-up text names."""
+    paths = []
+    for path in text.removesuffix(", whichever is longer").split(", or "):
+        months = re.search(r"(\d+) month", path)
+        days = re.search(r"(\d+) trading day", path)
+        paths.append((int(months[1]) if months else 0, int(days[1]) if days else 0))
+
+    def full(row):
+        return all(
+            np.searchsorted(dates, months_after(dates[row], -months), "right") - 1
+            >= days
+            for months, days in paths
+        )
+
+    return next(row for row in range(len(dates)) if full(row))
+
+
 @pytest.mark.parametrize("name", PATHS)
 def test_the_first_decision_waits_for_the_longest_path(name):
     script, needs = PATHS[name]
@@ -354,14 +401,17 @@ def test_the_first_decision_waits_for_the_longest_path(name):
     kwargs = first_rows(kwargs, rows)
     checked = qb.validate_strategy(script, allow_short=True)
     assert checked["warm_up"]["text"] == needs
-    assert f"The first decision needs {needs} of data" in checked["read_back"]
+    needs += ", of data" if "whichever" in needs else " of data"
+    assert f"The first decision needs {needs} before it." in checked["read_back"]
     ready = check_every_decision(script, dates[:rows], close[:rows], kwargs)
     result = qb.run_strategy(script, dates[:rows], close[:rows], **kwargs)
     # Rebalanced every day, the run decides on the first day it can.
     assert result["first_decision"] == dates[ready]
     assert ready > 0
+    if name != "scaled, cash":
+        assert ready == stated_row(dates, checked["warm_up"]["text"])
     # A run on data that stop the day before is refused too.
-    with pytest.raises(qb.Error, match=f"the script needs {needs} of data"):
+    with pytest.raises(qb.Error, match=f"the script needs {needs} before"):
         qb.run_strategy(
             script,
             dates[:ready],
@@ -389,3 +439,62 @@ def test_a_published_factor_delays_the_first_decision(late):
     ready = check_every_decision(script, dates[:rows], close[:rows], kwargs)
     # The first return is that of the second day.
     assert ready == np.searchsorted(dates, available[42])
+
+
+def test_a_factor_revised_to_no_value_does_not_undo_the_first_decision():
+    """The last day may hold less than an earlier one: after a revision that
+    takes values away, there is no rebalancing, which is not a lack of data."""
+    script = (
+        DAILY.format("every(1d)")
+        + 'signal b = beta(factor("mkt_rf"), 42d)\n'
+        + "portfolio long_short(b, long=bottom 20%, window=21d)\n"
+    )
+    dates, close, kwargs = arguments(script)
+    rows = 60
+    kwargs = first_rows(kwargs, rows)
+    days, values = dates[:rows], kwargs["factors"]["mkt_rf"]
+    # Thirty values are withdrawn on day 55: 30 are left, for a window of 42.
+    withdrawn = slice(10, 40)
+    kwargs["factors"] = {
+        "mkt_rf": (
+            np.concatenate([days, days[withdrawn]]),
+            np.concatenate([values, np.full(30, np.nan)]),
+            np.concatenate([days, np.full(30, days[55])]),
+        )
+    }
+    ready = check_every_decision(script, days, close[:rows], kwargs)
+    assert ready == 42
+    decided = qb.run_strategy(script, days, close[:rows], **kwargs)["allocations"]
+    assert decided["dates"][-1] == days[54]
+
+
+CURVES = {
+    "capacity": lambda script, dates, close, kwargs: qb.strategy_capacity_curve(
+        script, dates, close, capitals=[1e6, 1e8], **kwargs
+    ),
+    "sensitivity": lambda script, dates, close, kwargs: qb.strategy_cost_sensitivity(
+        script,
+        dates,
+        close,
+        initial_capital=1e8,
+        proportional_costs=[0.0, 0.001],
+        **kwargs,
+    ),
+}
+
+
+@pytest.mark.parametrize("curve", CURVES)
+def test_the_cost_curves_follow_the_rules_of_the_run(curve):
+    """A banded script has its curves (#88), and data too short for a decision
+    are refused there too, on_undefined cash included (#101)."""
+    impact = "costs impact(sqrt, 0.1, window=21d)\n"
+    banded = OVERLAYS["buy_hold_band"] + impact
+    dates, close, kwargs = arguments(banded)
+    del kwargs["initial_capital"]
+    points = CURVES[curve](banded, dates, close, kwargs)["points"]
+    assert len(points) == 2 and points[0]["annualized_turnover"] > 0.0
+
+    scaled = PATHS["scaled, cash never used"][0].replace(CASH, impact + CASH)
+    with pytest.raises(qb.Error, match="the script needs 83 trading days of data"):
+        CURVES[curve](scaled, dates[:83], close[:83], first_rows(kwargs, 83))
+    assert CURVES[curve](scaled, dates[:120], close[:120], first_rows(kwargs, 120))

@@ -1798,23 +1798,14 @@ namespace quantBacktest::script
             }
         }
 
-        // Throws when the run would decide nothing on these dates for want of
-        // data. The rule is the one of the run, on the same dates: a decision
-        // taken at a date is refused on no day the backtest decides (issue
-        // #101), and is not taken with less data than the backtest waits for.
-        void requireWarmUp(const Program &program, const Prepared &data, Index assets, std::span<const Date> dates, Real periodsPerYear)
+        // Why the run decides nothing on these dates for want of data, or an
+        // empty text. The rule is the one of the run, on the same dates: a
+        // decision taken at a date is refused on no day the backtest decides
+        // (issue #101), and is not taken with less data than the backtest
+        // waits for. `unscaled` days pass between the first target and the
+        // first decision.
+        std::string missingWarmUp(const Program &program, const Prepared &data, Index assets, std::span<const Date> dates, Real periodsPerYear, Index unscaled)
         {
-            // A portfolio scaled by its own realized volatility is formed
-            // unscaled for that long before the first target. Selling
-            // everything on a day without a portfolio does not wait for it.
-            Index unscaled = 0;
-            for (const Node &o : program.overlays)
-            {
-                if ((o.text == "volatility_managed" || o.text == "risk_managed") && program.on_undefined != "cash")
-                {
-                    unscaled = whole(o.argument("window"));
-                }
-            }
             // The rule reads the dates and the factors, never a price.
             MarketData calendar;
             calendar.dates = dates;
@@ -1827,15 +1818,15 @@ namespace quantBacktest::script
                 const MarketView view(calendar, noEvent, rows - 1 - unscaled);
                 if (Evaluator(program, data, view, periodsPerYear).inside(view.day()))
                 {
-                    return;
+                    return "";
                 }
             }
-            throw Error("the script needs " + describe(program.warm_up_paths) + " of data before its first decision, and the data run from " +
-                        format_date(dates.front()) + " to " + format_date(dates.back()) +
-                        (std::any_of(data.factors.begin(), data.factors.end(), [](const auto &f)
-                                     { return f.second.dated; })
-                             ? "; a regression counts the days whose factor values are available"
-                             : ""));
+            return "the script needs " + describe_need(program.warm_up_paths) + " before its first decision, and the data run from " +
+                   format_date(dates.front()) + " to " + format_date(dates.back()) +
+                   (std::any_of(data.factors.begin(), data.factors.end(), [](const auto &f)
+                                { return f.second.dated; })
+                        ? "; a regression counts the days whose factor values are available"
+                        : "");
         }
 
         // How the factors given with their availability dates are read.
@@ -2097,7 +2088,19 @@ namespace quantBacktest::script
         }
         if (!dates.empty())
         {
-            requireWarmUp(program, prepared, assets, dates, periodsPerYear);
+            // A portfolio scaled by its own realized volatility is formed
+            // unscaled over that window before the first target.
+            const Index unscaled = policy.realized_scaling ? policy.realized_scaling->window : 0;
+            const std::string missing = missingWarmUp(program, prepared, assets, dates, periodsPerYear, unscaled);
+            // Selling everything on a day without a portfolio does not wait
+            // for the measure. Only the run knows whether there is such a day.
+            const bool mayDecide = !missing.empty() && unscaled > 0 && a.on_undefined == OnUndefined::Cash &&
+                                   missingWarmUp(program, prepared, assets, dates, periodsPerYear, 0).empty();
+            if (!missing.empty() && !mayDecide)
+            {
+                throw Error(missing);
+            }
+            a.no_decision_error = missing;
         }
         const bool legs = p.text == "long_short" && a.method == AllocationMethod::EqualWeight;
         if (p.text == "long_short" || p.text == "rank_weights" || p.text == "proportional" || p.text == "betting_against_beta" || p.text == "ts_momentum" ||

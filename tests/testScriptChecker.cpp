@@ -210,17 +210,14 @@ namespace quantBacktest::script
                   "line 5, column 35: a window of 10 days holds 9 pairs of days, and min_pairs asks for 10\n");
         EXPECT_EQ(errorsOf(costs + "spread(abdi_ranaldo, window=11d)\n"), "");
 
-        // A regression on a constant and K factors leaves a residual from
-        // K + 2 days on.
+        // A regression on a constant and K factors leaves no residual under
+        // K + 2 days: the operator then has no value on any day, which is no
+        // error. A comparison with it is false, and `not (v > 1%)` holds.
         for (const std::string op : {"residual_volatility", "low_idiosyncratic_volatility"})
         {
             const auto script = [&](const std::string &window)
             { return kHead + "signal v = " + op + "([\"a\", \"b\", \"c\"], window=" + window + ")\nportfolio long_short(v, long=top 10%)\n"; };
-            const std::string errors = errorsOf(script("4d"));
-            EXPECT_NE(errors.find("a regression on 3 factors and a constant needs at least 5 daily returns to leave a residual: write window=5d or more\n"),
-                      std::string::npos)
-                << errors;
-            EXPECT_EQ(errorsOf(script("5d")), "");
+            EXPECT_EQ(errorsOf(script("4d")), "");
         }
         // One day is a window where a mean is all it takes.
         EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight(where=min_dollar_volume(1e6, window=1d))\n"), "");
@@ -459,6 +456,14 @@ namespace quantBacktest::script
         EXPECT_EQ(paths("signal r = momentum(6m, 5d)\nportfolio long_short(r, long=top 10%, window=63d)\noverlay risk_managed(12%, 126d, 100%)\n"),
                   "6 months and 126 trading days, or 189 trading days, whichever is longer");
         EXPECT_EQ(paths("portfolio equal_weight(window=20d)\n"), "20 trading days");
+        // The betas of a neutrality come before the window of the scaling,
+        // like the portfolio itself.
+        const std::string scaled = "portfolio minimum_variance(window=21d)\noverlay neutral(beta, by=beta(factor(\"m\"), 60d)), volatility_managed(10%, 20d, 100%)\n";
+        EXPECT_EQ(paths(scaled), "80 trading days");
+        EXPECT_EQ(describe(programOf(kHead + scaled).warm_up), "80 trading days");
+        // In a sentence.
+        EXPECT_EQ(describe_need({{12, 0}, {0, 252}}), "12 months, or 252 trading days, whichever is longer, of data");
+        EXPECT_EQ(describe_need({{12, 5}}), "12 months and 5 trading days of data");
     }
 
     TEST(ScriptChecker, EveryOperatorHasDefaultsThatCheck)

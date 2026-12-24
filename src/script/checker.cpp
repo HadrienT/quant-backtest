@@ -121,6 +121,11 @@ namespace quantBacktest::script
         return paths.empty() ? "none" : out.substr(0, out.size() - 3) + "whichever is longer";
     }
 
+    std::string describe_need(const std::vector<Lookback> &paths)
+    {
+        return describe(paths) + (paths.size() > 1 ? ", of data" : " of data");
+    }
+
     namespace
     {
 
@@ -525,15 +530,24 @@ namespace quantBacktest::script
                 }
                 else if (errors_.empty() && hasSchedule && hasPortfolio && !program.universe.empty())
                 {
-                    const Paths portfolioWarm = walk(program.portfolio, program);
-                    Paths warm = portfolioWarm;
+                    // What the target of one day reads, then the window over
+                    // which the unscaled portfolio is measured: every path of
+                    // the target comes before it, the betas of a neutrality
+                    // included.
+                    Paths warm = walk(program.portfolio, program);
+                    Paths measured{Lookback{}};
                     for (const Node &o : program.overlays)
                     {
-                        // The unscaled portfolio is measured over the window
-                        // after its first target.
-                        add(warm, o.text == "volatility_managed" || o.text == "risk_managed" ? plus(portfolioWarm, {span(o.argument("window"))})
-                                                                                             : walk(o, program));
+                        if (o.text == "volatility_managed" || o.text == "risk_managed")
+                        {
+                            measured = {span(o.argument("window"))};
+                        }
+                        else
+                        {
+                            add(warm, walk(o, program));
+                        }
                     }
+                    warm = plus(warm, measured);
                     program.warm_up = bound(warm);
                     program.warm_up_paths = std::move(warm);
                     result.program = std::move(program);
@@ -922,20 +936,6 @@ namespace quantBacktest::script
                 if ((op == "top" || op == "bottom") && node.arguments.size() > 0)
                 {
                     sizeRule(node.argument("size"));
-                }
-                if (op == "residual_volatility" || op == "low_idiosyncratic_volatility")
-                {
-                    // Least squares on a constant and K factors leaves
-                    // window - K - 1 degrees of freedom: at zero, the operator
-                    // has no value on any day.
-                    const std::size_t factors = node.argument("factors").items.size();
-                    const Node &window = node.argument("window");
-                    if (window.number < static_cast<double>(factors + 2))
-                    {
-                        const std::string least = std::to_string(factors + 2);
-                        error(window.at, "a regression on " + std::to_string(factors) + " factors and a constant needs at least " + least +
-                                             " daily returns to leave a residual: write window=" + least + "d or more");
-                    }
                 }
                 if (op == "spread")
                 {

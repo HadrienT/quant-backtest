@@ -131,6 +131,9 @@ namespace quantBacktest::script
     /// paths need, each on its own.
     std::string describe(const std::vector<Lookback> &paths);
 
+    /// The same, followed by "of data", for a sentence.
+    std::string describe_need(const std::vector<Lookback> &paths);
+
     struct Declared
     {
         std::string name;

@@ -103,7 +103,8 @@ namespace quantBacktest::script
     /// Turns a checked program into what the engine runs, against the data it
     /// will read. Throws an `Error`, located in the script, when a name the
     /// script reads is not in the data, or when the data hold fewer days than
-    /// the warm-up. `data` must outlive the plan.
+    /// the warm-up; when only the run can tell whether it decides sooner, in
+    /// `allocation.no_decision_error` instead. `data` must outlive the plan.
     ScriptPlan plan(const Program &program, const ScriptData &data, Index assets, std::span<const Date> dates, Real periods_per_year);
 
     /// The values of the signal or score `name` on the last day of `market`,

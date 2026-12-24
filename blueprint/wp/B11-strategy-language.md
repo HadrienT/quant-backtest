@@ -131,7 +131,10 @@ the largest number of months and of days over the paths. When the script runs, t
 which every path reaches only data inside the data is computed from the dates; the run decides
 nothing before, and the check of the data length, in a run and in a decision at a date, is that same
 rule. A portfolio scaled by its realized volatility is first formed unscaled over that window: it
-comes after every path (except to sell everything on a day without a portfolio, `on_undefined cash`).
+comes after every path, the betas of a neutrality included. One exception, `on_undefined cash`: on a day
+without a portfolio, selling everything does not wait for that window. Only the run knows whether there
+is such a day, so a run or a decision at a date on data too short for the window raises the same error
+at its end, when it has decided nothing.
 
 | Family | Operators | Runs in |
 |---|---|---|
