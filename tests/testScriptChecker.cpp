@@ -461,6 +461,10 @@ namespace quantBacktest::script
         const std::string scaled = "portfolio minimum_variance(window=21d)\noverlay neutral(beta, by=beta(factor(\"m\"), 60d)), volatility_managed(10%, 20d, 100%)\n";
         EXPECT_EQ(paths(scaled), "80 trading days");
         EXPECT_EQ(describe(programOf(kHead + scaled).warm_up), "80 trading days");
+        // A regression over 60 days reads 60 returns, so 61 closes, and 60
+        // values of its series: a lag of 5 days reaches 64 days back.
+        EXPECT_EQ(paths("signal b = beta(lag(factor(\"m\"), 5d), 60d)\nportfolio long_short(b, long=top 10%, window=21d)\n"), "64 trading days");
+        EXPECT_EQ(paths("signal b = beta(lag(factor(\"m\"), 1d), 60d)\nportfolio long_short(b, long=top 10%, window=21d)\n"), "60 trading days");
         // In a sentence.
         EXPECT_EQ(describe_need({{12, 0}, {0, 252}}), "12 months, or 252 trading days, whichever is longer, of data");
         EXPECT_EQ(describe_need({{12, 5}}), "12 months and 5 trading days of data");

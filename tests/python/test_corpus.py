@@ -354,6 +354,13 @@ PATHS = {
         + "overlay neutral(beta, by=b), risk_managed(10%, 20d, 100%)\n",
         "1 month and 20 trading days, or 80 trading days, whichever is longer",
     ),
+    # A window of 60 returns reads 60 values of the series, 59 days back.
+    "lagged series": (
+        DAILY.format("every(1d)")
+        + 'signal b = beta(lag(factor("mkt_rf"), 5d), 60d)\n'
+        + "portfolio long_short(b, long=bottom 20%, window=21d)\n",
+        "64 trading days",
+    ),
     # With a portfolio on every day, on_undefined cash waits like the others.
     "scaled, cash never used": (
         DAILY.format("every(1d)")

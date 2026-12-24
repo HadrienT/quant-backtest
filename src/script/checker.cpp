@@ -286,9 +286,17 @@ namespace quantBacktest::script
             // A time series of an expression reads that expression in the
             // past: the lookbacks add up. Anything else reads its arguments
             // on the day, each on a path of its own.
-            if (node.kind == Node::Kind::Call && (node.text == "moving_average" || node.text == "lag" || node.text == "beta" || node.text == "shrunk_beta"))
+            if (node.kind == Node::Kind::Call && (node.text == "moving_average" || node.text == "lag"))
             {
                 return plus(own(node), children);
+            }
+            if (node.kind == Node::Kind::Call && (node.text == "beta" || node.text == "shrunk_beta"))
+            {
+                // The first return of the window starts at the close of the
+                // day before it; the series is read from the first return on.
+                Paths out = own(node);
+                add(out, plus({Lookback{0, out.front().days - 1}}, children));
+                return out;
             }
             add(children, own(node));
             return children;
