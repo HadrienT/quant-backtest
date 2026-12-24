@@ -416,7 +416,12 @@ def test_the_first_decision_waits_for_the_longest_path(name):
     assert result["first_decision"] == dates[ready]
     assert ready > 0
     if name != "scaled, cash":
-        assert ready == stated_row(dates, checked["warm_up"]["text"])
+        # The text counts the months first, the engine the order of the path:
+        # a few consecutive months differ by at most 3 days with their place
+        # in the year (89 to 92 days for three).
+        mixed = "month and" in needs or "months and" in needs
+        stated = stated_row(dates, checked["warm_up"]["text"])
+        assert abs(ready - stated) <= (3 if mixed else 0)
     # A run on data that stop the day before is refused too.
     with pytest.raises(qb.Error, match=f"the script needs {needs} before"):
         qb.run_strategy(
@@ -450,7 +455,8 @@ def test_a_published_factor_delays_the_first_decision(late):
 
 def test_a_factor_revised_to_no_value_does_not_undo_the_first_decision():
     """The last day may hold less than an earlier one: after a revision that
-    takes values away, there is no rebalancing, which is not a lack of data."""
+    takes a value away, the window starts on the first day, which has no
+    return. There is no rebalancing then, which is not a lack of data."""
     script = (
         DAILY.format("every(1d)")
         + 'signal b = beta(factor("mkt_rf"), 42d)\n'
@@ -459,20 +465,19 @@ def test_a_factor_revised_to_no_value_does_not_undo_the_first_decision():
     dates, close, kwargs = arguments(script)
     rows = 60
     kwargs = first_rows(kwargs, rows)
-    days, values = dates[:rows], kwargs["factors"]["mkt_rf"]
-    # Thirty values are withdrawn on day 55: 30 are left, for a window of 42.
-    withdrawn = slice(10, 40)
+    days, values = dates[:rows], kwargs["factors"]["mkt_rf"][:43]
+    # The factor ends on day 42; the value of day 10 is withdrawn on day 50.
     kwargs["factors"] = {
         "mkt_rf": (
-            np.concatenate([days, days[withdrawn]]),
-            np.concatenate([values, np.full(30, np.nan)]),
-            np.concatenate([days, np.full(30, days[55])]),
+            np.append(days[:43], days[10]),
+            np.append(values, np.nan),
+            np.append(days[:43], days[50]),
         )
     }
     ready = check_every_decision(script, days, close[:rows], kwargs)
     assert ready == 42
     decided = qb.run_strategy(script, days, close[:rows], **kwargs)["allocations"]
-    assert decided["dates"][-1] == days[54]
+    assert decided["dates"][-1] == days[49]
 
 
 CURVES = {
