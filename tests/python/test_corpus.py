@@ -369,6 +369,14 @@ PATHS = {
         + CASH,
         "83 trading days",
     ),
+    # Nor is holding a decision.
+    "scaled, hold": (
+        DAILY.format("every(1d)")
+        + "portfolio equal_weight(window=20d)\n"
+        + "overlay risk_managed(10%, 63d, 100%)\n"
+        + "on_undefined hold\n",
+        "83 trading days",
+    ),
     # Selling everything on a day without a portfolio (here, every day) does
     # not wait for the measure.
     "scaled, cash": (
