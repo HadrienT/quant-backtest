@@ -1770,6 +1770,11 @@ namespace quantBacktest::script
                         {
                             error(o.at, "the maximum weight is given twice: in the portfolio and in this overlay");
                         }
+                        else if ((portfolio.text == "minimum_variance" || portfolio.text == "maximum_sharpe") &&
+                                 portfolio.argument("min_weight").number > o.argument("maximum").number)
+                        {
+                            error(o.argument("maximum").at, "the maximum weight is below the minimum weight of the portfolio");
+                        }
                         continue;
                     }
                     if (o.text != "target_volatility" && o.text != "volatility_cap" && o.text != "risk_contribution_cap")

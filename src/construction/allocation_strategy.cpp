@@ -772,6 +772,13 @@ namespace quantBacktest
         const Index n = eligible.size();
         if (n == 0 && config_.idle_without_assets)
         {
+            // The unscaled portfolio holds nothing either, even when its
+            // scaling has decided nothing yet.
+            if (!shadow_.empty())
+            {
+                shadow_.assign(assets, 0.0);
+                shadowDay_ = t;
+            }
             // A sale that was not filled is asked again.
             const bool holds = std::any_of(held_.begin(), held_.end(), [](Real w)
                                            { return w != 0.0; });

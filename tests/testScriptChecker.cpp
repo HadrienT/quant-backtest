@@ -287,6 +287,10 @@ namespace quantBacktest::script
             EXPECT_EQ(errorsOf(text + "min_weight=101%, max_weight=200%)\n", shorts),
                       at(11) + "'min_weight' of " + name + " must be at least -100% and at most 100%\n");
             EXPECT_EQ(errorsOf(text + "min_weight=100%, max_weight=200%)\n", shorts), "");
+            // The upper bound may come from the overlay.
+            EXPECT_EQ(errorsOf(text + "min_weight=30%)\noverlay max_weight(10%)\n"),
+                      "line 5, column 20: the maximum weight is below the minimum weight of the portfolio\n");
+            EXPECT_EQ(errorsOf(text + "min_weight=10%)\noverlay max_weight(10%)\n"), "");
         }
     }
 

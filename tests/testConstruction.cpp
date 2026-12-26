@@ -1450,6 +1450,68 @@ namespace quantBacktest
         check(run_backtest(data, triggered, backtest(&cost)), 5);
     }
 
+    // The unscaled portfolio behind a scaling holds nothing without an asset
+    // either: prices it cannot trade do not change the size of the next one.
+    TEST(ComparedRuns, AnIdleDayStopsTheUnscaledPortfolio)
+    {
+        testing::SyntheticMarket m = testing::makeMarket(300, 6, 40);
+        std::vector<std::uint8_t> members(m.days * m.assets, 1);
+        for (Index t = 80; t < 170; ++t)
+        {
+            std::fill_n(members.begin() + static_cast<std::ptrdiff_t>(t * m.assets), m.assets, std::uint8_t{0});
+        }
+        AllocationConfig config = allocation(AllocationMethod::EqualWeight);
+        config.lookback = 20;
+        config.rebalancing = every_n_days(10);
+        config.rebalancing.realized_scaling = RealizedScaling{0.03, 63, 1, false, 1.0};
+        config.idle_without_assets = true;
+        BacktestConfig run = backtest();
+        run.data_already_checked = true;
+        const auto shares = [&]
+        {
+            MarketData data = m.data();
+            data.universe = members;
+            AllocationStrategy strategy(config);
+            return run_backtest(data, strategy, run).shares;
+        };
+        const std::vector<Real> calm = shares();
+        for (Index t = 91; t < 165; t += 2)
+        {
+            for (Index i = 0; i < m.assets; ++i)
+            {
+                m.close[m.at(t, i)] *= 1.2;
+            }
+        }
+        EXPECT_NE(calm[m.at(299, 0)], 0.0);
+        EXPECT_EQ(shares(), calm);
+    }
+
+    // A sale that finds no quote is dropped by the engine: the next
+    // rebalancing day without an asset asks for it again.
+    TEST(ComparedRuns, AnUnfilledSaleIsAskedAgain)
+    {
+        testing::SyntheticMarket m = testing::makeMarket(200, 4, 41);
+        for (Index t = 40; t < 90; ++t)
+        {
+            for (Index i = 0; i < m.assets; ++i)
+            {
+                m.close[m.at(t, i)] = std::numeric_limits<Real>::quiet_NaN();
+            }
+        }
+        AllocationConfig config = allocation(AllocationMethod::EqualWeight);
+        config.lookback = 20;
+        config.rebalancing = every_n_days(10);
+        config.idle_without_assets = true;
+        BacktestConfig run = backtest();
+        run.data_already_checked = true;
+        AllocationStrategy strategy(config);
+        const BacktestResult result = run_backtest(m.data(), strategy, run);
+        EXPECT_NE(result.shares[m.at(39, 0)], 0.0);
+        // The window of day 100 still holds days without a quote.
+        EXPECT_EQ(result.shares[m.at(102, 0)], 0.0);
+        EXPECT_NE(result.shares[m.at(125, 0)], 0.0);
+    }
+
     // Finding 13: the comparison points come with the strategy, on the same
     // assets, the same days and the same costs.
     TEST(ComparedRuns, EqualWeightAndBuyAndHoldAreAlwaysReturned)
