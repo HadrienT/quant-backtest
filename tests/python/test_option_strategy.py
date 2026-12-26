@@ -221,6 +221,11 @@ def test_scripts_and_engines_do_not_cross():
     [
         ({"spec": 3}, "'spec' must be a dict"),
         ({"script": 3}, "'script' must be a string"),
+        ({"script": "\ud800"}, "'script' must be a string"),
+        (
+            {"script": PUT_WRITE_SCRIPT, "facts": {"\ud800": 1}},
+            "a key of 'facts' must be a string",
+        ),
         ({"script": PUT_WRITE_SCRIPT, "facts": 3}, "'facts' must be a dict"),
         ({"script": PUT_WRITE_SCRIPT, "facts": {1: 2}}, "'facts' has no key '1'"),
         (

@@ -146,7 +146,7 @@ def test_coefficients_hedge_only_the_type_they_were_estimated_on(is_call):
         (HESTON, {"rho": None}, "'rho' of 'world' must be a number"),
         *[
             (HESTON, {"model": x}, "'model' of 'world' must be a string")
-            for x in (None, 1)
+            for x in (None, 1, "\ud800")
         ],
         *[
             (HESTON, {"substeps": x}, "'substeps' of 'world' must be a non-negative")

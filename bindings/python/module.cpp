@@ -1891,11 +1891,13 @@ namespace
 
     std::string asText(const py::handle &value, const std::string &name)
     {
-        if (!py::isinstance<py::str>(value))
+        // A str can still fail to load: a lone surrogate has no UTF-8 form.
+        py::detail::make_caster<std::string> caster;
+        if (!py::isinstance<py::str>(value) || !caster.load(value, false))
         {
-            throw qb::Error(name + " must be a string");
+            throw qb::Error(name + " must be a string of valid Unicode text");
         }
-        return py::cast<std::string>(value);
+        return py::detail::cast_op<std::string>(caster);
     }
 
     // A dict, or what dict() reads as one.
@@ -2108,7 +2110,8 @@ namespace
         const py::dict facts = asDict(factsObject, "'facts'");
         for (const auto &[key, unused] : facts)
         {
-            const std::string name = py::str(key);
+            const std::string name = asText(py::isinstance<py::str>(key) ? py::reinterpret_borrow<py::object>(key) : py::object(py::str(key)),
+                                            "a key of 'facts'");
             if (std::find(std::begin(kOptionFacts), std::end(kOptionFacts), name) == std::end(kOptionFacts))
             {
                 throw qb::Error("'facts' has no key '" + name + "': it holds the facts of the data a script leaves out (multiplier, "
