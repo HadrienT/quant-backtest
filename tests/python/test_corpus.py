@@ -220,6 +220,32 @@ def test_a_window_that_no_run_can_use_is_not_valid(name):
     assert result["first_decision"] is not None
 
 
+# The two methods whose weights add up to 100 %, with a bound that no
+# portfolio satisfies (issue #104), then the nearest one that some data do.
+BOUNDS = {
+    "max_weight": (
+        "min_weight=-100%, max_weight=0%",
+        "min_weight=-100%, max_weight=5%",
+    ),
+    "min_weight": (
+        "min_weight=101%, max_weight=200%",
+        "min_weight=100%, max_weight=200%",
+    ),
+}
+
+
+@pytest.mark.parametrize("method", ["minimum_variance", "maximum_sharpe"])
+@pytest.mark.parametrize("name", BOUNDS)
+def test_a_bound_that_no_portfolio_satisfies_is_not_valid(method, name):
+    refused, accepted = BOUNDS[name]
+    script = f"{MONTHLY}portfolio {method}(window=21d, {{}})\n"
+    checked = qb.validate_strategy(script.format(refused), allow_short=True)
+    assert not checked["ok"]
+    assert [e["line"] for e in checked["errors"]] == [4]
+    assert f"'{name}' of {method}" in checked["errors"][0]["message"]
+    assert qb.validate_strategy(script.format(accepted), allow_short=True)["ok"]
+
+
 NO_RESIDUAL = '(["mkt_rf", "smb", "hml"], 4d)'
 # A regression on three factors and a constant over four days leaves no
 # residual: the operator has no value on any day.

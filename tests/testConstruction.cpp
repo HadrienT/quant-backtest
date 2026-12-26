@@ -1393,6 +1393,63 @@ namespace quantBacktest
         EXPECT_GT(inSample, realised + 2.0);
     }
 
+    // Issue #103: the equal-weight comparison holds nothing on a rebalancing
+    // day without an asset, sells what it held, and starts again.
+    TEST(ComparedRuns, EqualWeightHoldsNothingWithoutAnAsset)
+    {
+        const testing::SyntheticMarket m = testing::makeMarket(300, 6, 39);
+        std::vector<std::uint8_t> members(m.days * m.assets, 1);
+        const auto open = [](Index t)
+        { return (t >= 80 && t < 140) || t >= 200; };
+        for (Index t = 0; t < m.days; ++t)
+        {
+            for (Index i = 0; i < m.assets; ++i)
+            {
+                members[t * m.assets + i] = open(t) ? 1 : 0;
+            }
+        }
+        MarketData data = m.data();
+        data.universe = members;
+        const ProportionalCost cost(0.001);
+
+        AllocationConfig config = allocation(AllocationMethod::EqualWeight);
+        config.lookback = 20;
+        config.rebalancing = every_n_days(10);
+        AllocationStrategy strict(config);
+        EXPECT_THROW(run_backtest(data, strict, backtest(&cost)), Error);
+
+        config.idle_without_assets = true;
+        const auto check = [&](const BacktestResult &run, Index delay)
+        {
+            for (Index t = 0; t < m.days; ++t)
+            {
+                // Between a change of the universe and the next execution, the
+                // book still follows the last decision.
+                bool settled = t >= delay;
+                for (Index s = t >= delay ? t - delay : 0; settled && s <= t; ++s)
+                {
+                    settled = open(s) == open(t);
+                }
+                for (Index i = 0; settled && i < m.assets; ++i)
+                {
+                    EXPECT_EQ(run.shares[m.at(t, i)] != 0.0, open(t)) << t;
+                }
+            }
+        };
+        AllocationStrategy calendar(config);
+        check(run_backtest(data, calendar, backtest(&cost)), 11);
+
+        // Built once, then moved by its triggers only: the portfolio is built
+        // on the first day with an asset, and again after a day without one.
+        config.rebalancing = RebalancePolicy{};
+        config.rebalancing.calendar.rule = CalendarRule::None;
+        config.rebalancing.drift = DriftBand{};
+        config.rebalancing.drift->absolute = 1e-6;
+        config.rebalancing.drift->action = DriftAction::Reestimate;
+        AllocationStrategy triggered(config);
+        check(run_backtest(data, triggered, backtest(&cost)), 5);
+    }
+
     // Finding 13: the comparison points come with the strategy, on the same
     // assets, the same days and the same costs.
     TEST(ComparedRuns, EqualWeightAndBuyAndHoldAreAlwaysReturned)

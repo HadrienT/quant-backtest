@@ -223,6 +223,73 @@ namespace quantBacktest::script
         EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight(where=min_dollar_volume(1e6, window=1d))\n"), "");
     }
 
+    // Issue #92: a run casts a whole number to an index. One that does not fit
+    // became 0, and the message said the opposite of the script.
+    TEST(ScriptChecker, RefusesAWholeNumberThatIsTooLarge)
+    {
+        const CheckOptions allowed{true, true};
+        const std::string legs = kHead + "signal s = price()\nportfolio long_short(s, long=";
+        const std::string overlap = legs + "top 10%)\noverlay overlapping(";
+        EXPECT_EQ(errorsOf(overlap + "1e30)\n"), "line 6, column 21: 'holding' of overlapping must be at least 2 and at most 1e+06\n");
+        EXPECT_NE(errorsOf(overlap + "1000001)\n"), "");
+        EXPECT_EQ(errorsOf(overlap + "1e6)\n"), "");
+
+        EXPECT_EQ(errorsOf(legs + "top 1e30)\n"), "line 5, column 34: a number of assets is at most 1e+06\n");
+        EXPECT_NE(errorsOf(legs + "top 1000001)\n"), "");
+        EXPECT_EQ(errorsOf(legs + "top 1e6)\n"), "");
+        EXPECT_EQ(errorsOf(legs + "top 10%, short=bottom 1e30)\n", allowed), "line 5, column 52: a number of assets is at most 1e+06\n");
+        for (const std::string op : {"top", "bottom"})
+        {
+            EXPECT_EQ(errorsOf(kHead + "signal s = price()\nportfolio equal_weight(where=" + op + "(s, 1e30))\n"),
+                      "line 5, column " + std::to_string(34 + op.size()) + ": a number of assets is at most 1e+06\n");
+        }
+
+        // An operation on numbers was read as zero, with the same message, or
+        // with none for a threshold.
+        EXPECT_EQ(errorsOf(overlap + "2 * 3)\n"), "line 6, column 23: 'holding' of overlapping takes a number, not a calculation: write its result\n");
+        EXPECT_EQ(errorsOf(kHead + "signal s = price()\nportfolio equal_weight(where=top(s, 2 * 3))\n"),
+                  "line 5, column 39: 'size' of top takes a number, not a calculation: write its result\n");
+        EXPECT_NE(errorsOf(kHead + "portfolio equal_weight(where=min_dollar_volume(2 * 1e6))\n"), "");
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight(where=price() > 2 * 3)\n"), "");
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight(where=top(lag(2 * price(), 1d), 10%))\n"), "");
+
+        // Every other whole number of the language takes the limit from the
+        // registry, and says so in the grammar.
+        std::size_t counts = 0;
+        for (const OperatorSpec &o : operators())
+        {
+            for (const Parameter &p : o.parameters)
+            {
+                if (p.integer && (p.accepts & static_cast<TypeSet>(Type::Number)) != 0)
+                {
+                    ++counts;
+                    EXPECT_LE(p.high, kMaxWhole) << o.name << " " << p.name;
+                }
+            }
+        }
+        EXPECT_GE(counts, 8u);
+    }
+
+    // Issue #104: weights that add up to 100 % cannot each be at or below
+    // zero, nor each above 100 %, whatever the data.
+    TEST(ScriptChecker, RefusesTheBoundsNoPortfolioSatisfies)
+    {
+        const CheckOptions shorts{true, false};
+        for (const std::string name : {"minimum_variance", "maximum_sharpe"})
+        {
+            const std::string text = kHead + "portfolio " + name + "(window=21d, ";
+            const auto at = [&](std::size_t before)
+            { return "line 4, column " + std::to_string(text.size() - kHead.size() + before + 1) + ": "; };
+            const std::string high = "'max_weight' of " + name + " must be above 0% and at most 200%\n";
+            EXPECT_EQ(errorsOf(text + "min_weight=-100%, max_weight=0%)\n", shorts), at(29) + high);
+            EXPECT_EQ(errorsOf(text + "min_weight=-100%, max_weight=-5%)\n", shorts), at(29) + high);
+            EXPECT_EQ(errorsOf(text + "min_weight=-100%, max_weight=1%)\n", shorts), "");
+            EXPECT_EQ(errorsOf(text + "min_weight=101%, max_weight=200%)\n", shorts),
+                      at(11) + "'min_weight' of " + name + " must be at least -100% and at most 100%\n");
+            EXPECT_EQ(errorsOf(text + "min_weight=100%, max_weight=200%)\n", shorts), "");
+        }
+    }
+
     TEST(ScriptChecker, ReportsUnusedAndUnknownDeclarations)
     {
         EXPECT_EQ(errorsOf(kHead + "signal a = momentum(12m, 1m)\nsignal b = volatility()\nportfolio equal_weight(where=top(a, 10%))\n"),
@@ -406,7 +473,7 @@ namespace quantBacktest::script
                                "overlay overlapping(6)\n",
                            shorts),
                   "line 5, column 9: overlapping portfolios are formed on the calendar only: a drift band cannot form a new one (action reestimate)\n");
-        EXPECT_EQ(errorsOf(kHead + ls + "overlay overlapping(1)\n", shorts), "line 5, column 21: 'holding' of overlapping must be at least 2\n");
+        EXPECT_EQ(errorsOf(kHead + ls + "overlay overlapping(1)\n", shorts), "line 5, column 21: 'holding' of overlapping must be at least 2 and at most 1e+06\n");
     }
 
     TEST(ScriptChecker, ChecksWhatTheRunAllows)

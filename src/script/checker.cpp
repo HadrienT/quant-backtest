@@ -1044,6 +1044,10 @@ namespace quantBacktest::script
                 {
                     error(size.at, "a number of assets is whole; for a share, write it with % (10%)");
                 }
+                else if (size.type == Type::Number && size.number > kMaxWhole)
+                {
+                    error(size.at, "a number of assets is at most " + numberText(kMaxWhole));
+                }
             }
 
             // ---- Arguments and values ----
@@ -1089,7 +1093,7 @@ namespace quantBacktest::script
                     error(e.at, "a duration is a whole number of days or months");
                     return std::nullopt;
                 }
-                if ((type == Type::Days || type == Type::Months) && *value > 1e6)
+                if ((type == Type::Days || type == Type::Months) && *value > kMaxWhole)
                 {
                     error(e.at, "the duration " + e.text + " is out of range");
                     return std::nullopt;
@@ -1198,6 +1202,14 @@ namespace quantBacktest::script
                         message += ": a duration carries its unit, d (trading days) or m (months)";
                     }
                     error(e.at, message);
+                    return std::nullopt;
+                }
+                // The run reads the number of the argument itself: an operation
+                // has none, and would be read as zero.
+                if (node->kind == Node::Kind::Operator && node->type == Type::Number && !accepts(p.accepts, Type::Series) &&
+                    !accepts(p.accepts, Type::Cross))
+                {
+                    error(e.at, "'" + p.name + "' of " + owner.name + " takes a number, not a calculation: write its result");
                     return std::nullopt;
                 }
                 if (node->kind == Node::Kind::Number)

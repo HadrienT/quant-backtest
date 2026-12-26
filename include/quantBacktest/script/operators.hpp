@@ -43,6 +43,11 @@ namespace quantBacktest::script
 
     const char *context_name(Context context) noexcept;
 
+    /// The largest duration, in days or months, and the largest whole number
+    /// (a count of assets, of portfolios, of contracts) a script may write: a
+    /// run casts them to an index, which a number such as 1e30 does not fit.
+    inline constexpr double kMaxWhole = 1e6;
+
     struct Parameter
     {
         std::string name;
