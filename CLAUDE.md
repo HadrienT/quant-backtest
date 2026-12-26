@@ -182,7 +182,7 @@ Boundary rules:
 | Command | Effect |
 |---|---|
 | `scripts/make.sh` | Configures (preset `default`), builds into `build/`, runs all tests |
-| `scripts/make_asan.sh` | Same with ASan and UBSan, into `build-asan/` |
+| `scripts/make_asan.sh` | Same with ASan and UBSan, into `build-asan/`. Undefined behaviour stops the test that meets it (`-fno-sanitize-recover=undefined`) |
 | `cmake --preset default && cmake --build build` | Build without running the tests |
 | `ctest --test-dir build --output-on-failure` | All tests |
 | `ctest --test-dir build -LE hedging` | Tests that do not need `quantModeling` |
