@@ -678,18 +678,23 @@ namespace quantBacktest
             {
                 return;
             }
-            const Index assets = market.assets();
-            target_.assign(assets, 0.0);
-            base_.assign(assets, 0.0);
-            cohorts_.clear();
-            if (config_.rebalancing.realized_scaling)
-            {
-                shadow_.assign(assets, 0.0);
-                shadowDay_ = t;
-            }
-            reasons.push_back({RebalanceCause::Undefined});
-            emit(market, decision, std::vector<Real>(assets, 0.0), false, std::move(reasons), kNaN, kNaN, 0);
+            sellEverything(market, decision, std::move(reasons));
         }
+    }
+
+    void AllocationStrategy::sellEverything(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons)
+    {
+        const Index assets = market.assets();
+        target_.assign(assets, 0.0);
+        base_.assign(assets, 0.0);
+        cohorts_.clear();
+        if (config_.rebalancing.realized_scaling)
+        {
+            shadow_.assign(assets, 0.0);
+            shadowDay_ = market.day();
+        }
+        reasons.push_back({RebalanceCause::Undefined});
+        emit(market, decision, std::vector<Real>(assets, 0.0), false, std::move(reasons), kNaN, kNaN, 0);
     }
 
     void AllocationStrategy::estimateOrThrow(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons)
@@ -765,6 +770,27 @@ namespace quantBacktest
             }
         }
         const Index n = eligible.size();
+        if (n == 0 && config_.idle_without_assets)
+        {
+            // The unscaled portfolio holds nothing either, even when its
+            // scaling has decided nothing yet.
+            if (!shadow_.empty())
+            {
+                shadow_.assign(assets, 0.0);
+                shadowDay_ = t;
+            }
+            // A sale that was not filled is asked again.
+            const bool holds = std::any_of(held_.begin(), held_.end(), [](Real w)
+                                           { return w != 0.0; });
+            if (holds || !target_.empty())
+            {
+                sellEverything(market, decision, std::move(reasons));
+                // Without a calendar, the next day with an asset builds the
+                // portfolio again, as the first one.
+                target_.clear();
+            }
+            return;
+        }
         if (n == 0)
         {
             throw Error("no asset can be held on " + format_date(market.date(t)) + ": none is quoted over the whole estimation window");
@@ -1507,6 +1533,10 @@ namespace quantBacktest
             equal.leg_beta.reset();
             equal.cohorts = 1;
             equal.band.reset();
+            // It starts as soon as its window is full, before a strategy whose
+            // signal looks further back: a day without an asset is then no
+            // reason to refuse the run (issue #103).
+            equal.idle_without_assets = true;
             AllocationStrategy equalWeight(equal);
             out.equal_weight = run_strategy(market, equalWeight, roots.get(), again, share(control, done++ / runs, 1.0 / runs));
 

@@ -1,6 +1,7 @@
 #include "quantBacktest/script/operators.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace quantBacktest::script
 {
@@ -102,6 +103,11 @@ namespace quantBacktest::script
             P &&whole() &&
             {
                 p.integer = true;
+                // A duration has its own limit, where its number is read.
+                if ((p.accepts & static_cast<TypeSet>(Type::Number)) != 0 && std::isinf(p.high))
+                {
+                    p.high = kMaxWhole;
+                }
                 return std::move(*this);
             }
             P &&paper(std::string text) &&
@@ -212,9 +218,17 @@ namespace quantBacktest::script
             return std::move(P("expanding", 0, "true: the window grows from the first day of the data, its length being the history required first").choices({"false", "true"}).otherwise("false"));
         }
 
-        P bound(const char *name, const char *otherwise, const char *description)
+        // The weights of these portfolios add up to 100 %: a lower bound above
+        // it, or an upper bound at zero or below, leaves no portfolio whatever
+        // the data.
+        P minWeight()
         {
-            return std::move(P(name, Type::Fraction, description).otherwise(otherwise).atLeast(-1.0).atMost(2.0));
+            return std::move(P("min_weight", Type::Fraction, "the lowest weight of an asset; below zero, a short position").otherwise("0%").atLeast(-1.0).atMost(1.0));
+        }
+
+        P maxWeight()
+        {
+            return std::move(P("max_weight", Type::Fraction, "the highest weight of an asset").otherwise("100%").above(0.0).atMost(2.0));
         }
 
         P estimator()
@@ -398,12 +412,10 @@ namespace quantBacktest::script
                 O("equal_weight", Context::Portfolio, "portfolio", Type::Portfolio, "the same weight in every asset that can be held")
                     .with(params({where(), estimation()})),
                 O("minimum_variance", Context::Portfolio, "portfolio", Type::Portfolio, "the portfolio of least variance within the bounds")
-                    .with(params({where(), estimation(), covariance(), expanding(), bound("min_weight", "0%", "the lowest weight of an asset; below zero, a short position"),
-                                  bound("max_weight", "100%", "the highest weight of an asset")})),
+                    .with(params({where(), estimation(), covariance(), expanding(), minWeight(), maxWeight()})),
                 O("maximum_sharpe", Context::Portfolio, "portfolio", Type::Portfolio,
                   "the portfolio of highest Sharpe ratio within the bounds, expected excess returns equal to their mean over the window")
-                    .with(params({where(), estimation(), covariance(), expanding(), bound("min_weight", "0%", "the lowest weight of an asset; below zero, a short position"),
-                                  bound("max_weight", "100%", "the highest weight of an asset")})),
+                    .with(params({where(), estimation(), covariance(), expanding(), minWeight(), maxWeight()})),
                 O("risk_parity", Context::Portfolio, "portfolio", Type::Portfolio, "the long portfolio whose assets contribute equally to its variance")
                     .with(params({where(), estimation(), covariance(), expanding()}))
                     .reference("Maillard, Roncalli and Teiletche (2010), Journal of Portfolio Management 36(4)"),
@@ -457,12 +469,10 @@ namespace quantBacktest::script
                                                 .paper("Gatev, Goetzmann and Rouwenhorst: 12 months (12m)")),
                                   std::move(P("trading", Type::Number, "how many rebalancings a set of pairs is traded, and so how many sets are alive at once")
                                                 .atLeast(1)
-                                                .atMost(1e6)
                                                 .whole()
                                                 .paper("Gatev, Goetzmann and Rouwenhorst: 6 months, with a new set every month (6, with a monthly calendar)")),
                                   std::move(P("pairs", Type::Number, "how many pairs each set holds, the closest first")
                                                 .atLeast(1)
-                                                .atMost(1e6)
                                                 .whole()
                                                 .paper("Gatev, Goetzmann and Rouwenhorst: the 5 and the 20 closest pairs")),
                                   std::move(P("open_at", Type::Number, "a pair opens when its indices differ by more than that many standard deviations")

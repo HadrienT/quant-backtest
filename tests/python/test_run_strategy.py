@@ -377,6 +377,35 @@ overlay neutral(beta, by=b), neutral(dollar), max_weight(40%)
 """
 
 
+def test_the_equal_weight_comparison_waits_for_an_asset():
+    """Issue #103: it starts before the strategy, on days without an asset."""
+    dates, close, *_ = market(days=700, assets=20, seed=1)
+    late = np.ones(close.shape, dtype=bool)
+    late[:150] = False
+    script = """strategy "t"
+universe late
+schedule rebalance monthly
+signal s = momentum(12m, 0d)
+portfolio long_short(s, long=top 20%, window=21d)
+"""
+    common = dict(initial_capital=1e6, universes={"late": late})
+    result = qb.run_strategy(script, dates, close, **common)
+    first = int(np.searchsorted(dates, result["first_decision"]))
+    assert first > 252
+    equal = result["equal_weight"]
+    held = (equal["shares"] != 0.0).sum(axis=1)
+    assert (equal["value"][:151] == 1e6).all()
+    start = int(np.flatnonzero(held)[0])
+    # The first rebalancing of the month after the universe opens, and the
+    # next close.
+    assert 150 < start <= 150 + 24
+    assert (held[start:] == 20).all()
+    decision = qb.decide_strategy(
+        script, dates, close, as_of=result["first_decision"], **common
+    )
+    assert decision["rebalances"]
+
+
 def test_a_neutral_long_short_portfolio_has_no_net_weight_and_no_beta():
     dates, close, *_ = market(assets=24, seed=3)
     rng = np.random.default_rng(4)
