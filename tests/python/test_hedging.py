@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import numpy as np
 import pytest
 
@@ -150,7 +152,7 @@ def test_coefficients_hedge_only_the_type_they_were_estimated_on(is_call):
         ],
         *[
             (HESTON, {"substeps": x}, "'substeps' of 'world' must be a non-negative")
-            for x in (None, "4", 4.0, -1, True)
+            for x in (None, "4", 4.0, np.float32(2.7), Decimal("2.7"), -1, True)
         ],
     ],
 )
@@ -190,6 +192,25 @@ def test_a_wrong_type_in_the_coefficients_is_refused_by_name(coefficients, messa
         )
 
 
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("key", ["a", "b", "c"])
+def test_coefficients_that_are_not_finite_are_refused_by_name(key, value):
+    coefficients = {**CALL_COEFFICIENTS, key: value}
+    with pytest.raises(qb.Error, match="coefficients 'a', 'b' and 'c'.*finite"):
+        qb.hedging_backtest(
+            HESTON, hedge="minimum_variance", coefficients=coefficients, **SMALL
+        )
+
+
+# None was read as False: the call hedged a put, or fitted one, without a word.
+@pytest.mark.parametrize("is_call", [None, "call", 1, 0.0])
+def test_a_type_of_option_that_is_not_a_bool_is_refused_by_name(is_call):
+    with pytest.raises(qb.Error, match="'is_call' must be True or False"):
+        qb.hedging_backtest(HESTON, hedge="true_model", is_call=is_call, **SMALL)
+    with pytest.raises(qb.Error, match="'is_call' must be True or False"):
+        qb.fit_minimum_variance_delta(HESTON, is_call=is_call, **SMALL)
+
+
 @pytest.mark.parametrize("volatility", ["x", True, [0.2]])
 def test_a_wrong_type_of_hedge_volatility_is_refused_by_name(volatility):
     with pytest.raises(qb.Error, match="'hedge_volatility' must be a number"):
@@ -204,7 +225,9 @@ def test_numpy_values_describe_a_world_too():
     coefficients = {**CALL_COEFFICIENTS, "is_call": np.True_, "a": np.float64(-0.2)}
     kwargs = dict(hedge="minimum_variance", **SMALL)
     plain = qb.hedging_backtest(HESTON, coefficients=CALL_COEFFICIENTS, **kwargs)
-    same = qb.hedging_backtest(world, coefficients=coefficients, **kwargs)
+    same = qb.hedging_backtest(
+        world, coefficients=coefficients, is_call=np.True_, **kwargs
+    )
     assert np.array_equal(plain["pnl"], same["pnl"])
 
 
