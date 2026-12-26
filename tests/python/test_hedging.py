@@ -152,7 +152,17 @@ def test_coefficients_hedge_only_the_type_they_were_estimated_on(is_call):
         ],
         *[
             (HESTON, {"substeps": x}, "'substeps' of 'world' must be a non-negative")
-            for x in (None, "4", 4.0, np.float32(2.7), Decimal("2.7"), -1, True)
+            for x in (
+                None,
+                "4",
+                4.0,
+                np.float32(2.7),
+                Decimal("2.7"),
+                np.array(2.7),
+                -1,
+                2**70,
+                True,
+            )
         ],
     ],
 )

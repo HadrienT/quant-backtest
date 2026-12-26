@@ -1883,8 +1883,10 @@ namespace
     // whole: pybind11 would cut 2.7 to 2 when it is a numpy.float32 or a Decimal.
     std::size_t asCount(const py::handle &value, const std::string &name)
     {
+        const py::object index = flagOf(value) ? py::object() : py::reinterpret_steal<py::object>(PyNumber_Index(value.ptr()));
+        PyErr_Clear();
         py::detail::make_caster<std::size_t> caster;
-        if (flagOf(value) || PyIndex_Check(value.ptr()) == 0 || !caster.load(value, true))
+        if (!index || !caster.load(index, false))
         {
             throw qb::Error(name + " must be a non-negative integer");
         }
