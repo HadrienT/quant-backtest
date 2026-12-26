@@ -93,6 +93,10 @@ namespace quantBacktest
         Real a = 0.0;
         Real b = 0.0;
         Real c = 0.0;
+        /// The type of the options they were estimated on: true for calls. A
+        /// hedge refuses them without it, or when it is not the type of the
+        /// hedged option.
+        std::optional<bool> is_call;
     };
 
     /// The Greeks that options bring to zero at each rebalancing, next to the
@@ -270,8 +274,8 @@ namespace quantBacktest
     /// price left by a Black-Scholes delta hedge on vega / (S sqrt(T)) dS
     /// times 1, delta and delta squared (Hull and White 2017, equation 5).
     /// Uses `world`, `option`, `rebalances`, `paths`, `seed` and `threads` of
-    /// the configuration, not its hedging options. Estimate on one seed and
-    /// hedge on another.
+    /// the configuration, not its hedging options. The result holds the type
+    /// of `option`. Estimate on one seed and hedge on another.
     MinimumVarianceCoefficients fit_minimum_variance_delta(const HedgingConfig &config, const RunControl &control = {});
 
 } // namespace quantBacktest

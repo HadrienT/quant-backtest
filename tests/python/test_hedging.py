@@ -65,7 +65,8 @@ def test_mean_pnl_is_the_gamma_weighted_variance_gap():
 def test_corrected_deltas_hedge_better_than_black_scholes_under_heston():
     common = dict(strike=100.0, maturity=0.25, rebalances=21, paths=600, threads=2)
     coefficients = qb.fit_minimum_variance_delta(HESTON, seed=99, **common)
-    assert set(coefficients) == {"a", "b", "c"}
+    assert set(coefficients) == {"a", "b", "c", "is_call"}
+    assert coefficients["is_call"] is True
     deviation = {}
     for hedge in ("black_scholes_implied", "minimum_variance", "true_model"):
         result = qb.hedging_backtest(
@@ -105,6 +106,106 @@ def test_missing_parameters_are_refused():
     assert np.isfinite(
         qb.hedging_backtest(HESTON, hedge="true_model", **kwargs)["pnl"]
     ).all()
+
+
+SMALL = dict(strike=100.0, maturity=0.25, rebalances=10, paths=20, seed=3)
+CALL_COEFFICIENTS = {"a": -0.2, "b": 0.1, "c": 0.05, "is_call": True}
+
+
+@pytest.mark.parametrize("paths", [0, 1, 2, 3])
+def test_fewer_than_four_paths_are_refused_by_name(paths):
+    kwargs = {**SMALL, "paths": paths}
+    with pytest.raises(qb.Error, match="4 paths.*'paths' is"):
+        qb.hedging_backtest(BLACK_SCHOLES, hedge="true_model", **kwargs)
+    with pytest.raises(qb.Error, match="4 paths.*'paths' is"):
+        qb.fit_minimum_variance_delta(BLACK_SCHOLES, **kwargs)
+
+
+@pytest.mark.parametrize("is_call", [True, False])
+def test_coefficients_hedge_only_the_type_they_were_estimated_on(is_call):
+    fitted = qb.fit_minimum_variance_delta(HESTON, is_call=is_call, **SMALL)
+    assert fitted["is_call"] is is_call
+    kwargs = dict(hedge="minimum_variance", **SMALL)
+    qb.hedging_backtest(HESTON, is_call=is_call, coefficients=fitted, **kwargs)
+    kind, other = ("calls", "put") if is_call else ("puts", "call")
+    with pytest.raises(qb.Error, match=f"estimated on {kind}.*is a {other}"):
+        qb.hedging_backtest(HESTON, is_call=not is_call, coefficients=fitted, **kwargs)
+    by_hand = {k: v for k, v in fitted.items() if k != "is_call"}
+    with pytest.raises(qb.Error, match="'coefficients' needs the key 'is_call'"):
+        qb.hedging_backtest(HESTON, is_call=is_call, coefficients=by_hand, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "world, change, message",
+    [
+        *[
+            (BLACK_SCHOLES, {"spot": x}, "'spot' of 'world' must be a number")
+            for x in (None, "100", True, np.True_, [100.0])
+        ],
+        (BLACK_SCHOLES, {"volatility": "x"}, "'volatility' of 'world' must be a"),
+        (HESTON, {"rho": None}, "'rho' of 'world' must be a number"),
+        *[
+            (HESTON, {"model": x}, "'model' of 'world' must be a string")
+            for x in (None, 1, "\ud800")
+        ],
+        *[
+            (HESTON, {"substeps": x}, "'substeps' of 'world' must be a non-negative")
+            for x in (None, "4", 4.0, -1, True)
+        ],
+    ],
+)
+def test_a_wrong_type_in_the_world_is_refused_by_name(world, change, message):
+    wrong = {**world, **change}
+    with pytest.raises(qb.Error, match=message):
+        qb.hedging_backtest(wrong, hedge="true_model", **SMALL)
+    with pytest.raises(qb.Error, match=message):
+        qb.fit_minimum_variance_delta(wrong, **SMALL)
+
+
+@pytest.mark.parametrize(
+    "coefficients, message",
+    [
+        (3, "'coefficients' must be a dict"),
+        ("abc", "'coefficients' must be a dict"),
+        *[
+            (
+                {**CALL_COEFFICIENTS, key: "x"},
+                f"'{key}' of 'coefficients' must be a num",
+            )
+            for key in ("a", "b", "c")
+        ],
+        *[
+            (
+                {**CALL_COEFFICIENTS, "is_call": x},
+                "'is_call' of 'coefficients' must be T",
+            )
+            for x in (None, "call", 1)
+        ],
+    ],
+)
+def test_a_wrong_type_in_the_coefficients_is_refused_by_name(coefficients, message):
+    with pytest.raises(qb.Error, match=message):
+        qb.hedging_backtest(
+            HESTON, hedge="minimum_variance", coefficients=coefficients, **SMALL
+        )
+
+
+@pytest.mark.parametrize("volatility", ["x", True, [0.2]])
+def test_a_wrong_type_of_hedge_volatility_is_refused_by_name(volatility):
+    with pytest.raises(qb.Error, match="'hedge_volatility' must be a number"):
+        qb.hedging_backtest(
+            HESTON, hedge="black_scholes_fixed", hedge_volatility=volatility, **SMALL
+        )
+
+
+def test_numpy_values_describe_a_world_too():
+    world = {k: v if k == "model" else np.float64(v) for k, v in HESTON.items()}
+    world["substeps"] = np.int64(4)
+    coefficients = {**CALL_COEFFICIENTS, "is_call": np.True_, "a": np.float64(-0.2)}
+    kwargs = dict(hedge="minimum_variance", **SMALL)
+    plain = qb.hedging_backtest(HESTON, coefficients=CALL_COEFFICIENTS, **kwargs)
+    same = qb.hedging_backtest(world, coefficients=coefficients, **kwargs)
+    assert np.array_equal(plain["pnl"], same["pnl"])
 
 
 OPTION_HEDGE = dict(

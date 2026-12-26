@@ -1847,13 +1847,113 @@ namespace
     }
 
 #ifdef QB_HAS_HEDGING
-    double number(const py::dict &values, const char *key, const char *where)
+    // Readers of one argument, or of one entry of a dict argument. A value of
+    // another type is an error that names it (`name`), never a pybind11 cast
+    // error, which names neither the argument nor the type expected.
+
+    // True or False (numpy's too). Without conversion: None would be read as false.
+    std::optional<bool> flagOf(const py::handle &value)
+    {
+        py::detail::make_caster<bool> caster;
+        return caster.load(value, false) ? std::optional<bool>(py::detail::cast_op<bool>(caster)) : std::nullopt;
+    }
+
+    bool asFlag(const py::handle &value, const std::string &name)
+    {
+        const std::optional<bool> flag = flagOf(value);
+        if (!flag)
+        {
+            throw qb::Error(name + " must be True or False");
+        }
+        return *flag;
+    }
+
+    // An int or a float, not a bool, a string or None.
+    double asNumber(const py::handle &value, const std::string &name)
+    {
+        py::detail::make_caster<double> caster;
+        if (flagOf(value) || !caster.load(value, true))
+        {
+            throw qb::Error(name + " must be a number");
+        }
+        return py::detail::cast_op<double>(caster);
+    }
+
+    std::size_t asCount(const py::handle &value, const std::string &name)
+    {
+        py::detail::make_caster<std::size_t> caster;
+        if (flagOf(value) || !caster.load(value, true))
+        {
+            throw qb::Error(name + " must be a non-negative integer");
+        }
+        return py::detail::cast_op<std::size_t>(caster);
+    }
+
+    std::string asText(const py::handle &value, const std::string &name)
+    {
+        // A str can still fail to load: a lone surrogate has no UTF-8 form.
+        py::detail::make_caster<std::string> caster;
+        if (!py::isinstance<py::str>(value) || !caster.load(value, false))
+        {
+            throw qb::Error(name + " must be a string of valid Unicode text");
+        }
+        return py::detail::cast_op<std::string>(caster);
+    }
+
+    // A dict, or what dict() reads as one.
+    py::dict asDict(const py::object &value, const std::string &name)
+    {
+        try
+        {
+            return py::dict(value);
+        }
+        catch (const py::error_already_set &e)
+        {
+            if (e.matches(PyExc_TypeError) || e.matches(PyExc_ValueError))
+            {
+                throw qb::Error(name + " must be a dict");
+            }
+            throw;
+        }
+    }
+
+    std::string entryName(const char *key, const char *where)
+    {
+        return std::string("'") + key + "' of '" + where + "'";
+    }
+
+    py::object item(const py::dict &values, const char *key, const char *where)
     {
         if (!values.contains(key))
         {
             throw qb::Error(std::string("'") + where + "' needs the key '" + key + "'");
         }
-        return py::cast<double>(values[key]);
+        return values[key];
+    }
+
+    double number(const py::dict &values, const char *key, const char *where)
+    {
+        return asNumber(item(values, key, where), entryName(key, where));
+    }
+
+    double optionalNumber(const py::dict &values, const char *key, const char *where, double fallback)
+    {
+        return values.contains(key) && !values[key].is_none() ? number(values, key, where) : fallback;
+    }
+
+    std::size_t count(const py::dict &values, const char *key, const char *where)
+    {
+        return asCount(item(values, key, where), entryName(key, where));
+    }
+
+    std::string text(const py::dict &values, const char *key, const char *where)
+    {
+        return asText(item(values, key, where), entryName(key, where));
+    }
+
+    py::dict dict(const py::dict &values, const char *key, const char *where)
+    {
+        return asDict(item(values, key, where), entryName(key, where));
     }
 
     // world: {"model": "black_scholes", "spot", "rate", "dividend_yield", "volatility"}
@@ -1864,11 +1964,7 @@ namespace
                                     std::size_t paths, std::uint64_t seed, std::size_t threads)
     {
         qb::HedgingConfig config;
-        if (!world.contains("model"))
-        {
-            throw qb::Error("'world' needs the key 'model'");
-        }
-        config.world.kind = choose<qb::WorldKind>(py::cast<std::string>(world["model"]), "model",
+        config.world.kind = choose<qb::WorldKind>(text(world, "model", "world"), "model",
                                                   {{"black_scholes", qb::WorldKind::BlackScholes}, {"heston", qb::WorldKind::Heston}});
         config.world.spot = number(world, "spot", "world");
         config.world.rate = number(world, "rate", "world");
@@ -1883,7 +1979,7 @@ namespace
                                    number(world, "xi", "world"), number(world, "rho", "world")};
             if (world.contains("substeps"))
             {
-                config.world.substeps = py::cast<std::size_t>(world["substeps"]);
+                config.world.substeps = count(world, "substeps", "world");
             }
         }
         config.option = {strike, maturity, isCall};
@@ -1908,19 +2004,11 @@ namespace
         out["a"] = k.a;
         out["b"] = k.b;
         out["c"] = k.c;
+        out["is_call"] = k.is_call.value();
         return out;
     }
 
     // ---- Option strategies on historical chains (B18, lot 1) ----
-
-    py::object item(const py::dict &values, const char *key, const char *where)
-    {
-        if (!values.contains(key))
-        {
-            throw qb::Error(std::string("'") + where + "' needs the key '" + key + "'");
-        }
-        return values[key];
-    }
 
     std::vector<double> reals(const py::object &values, const char *name, std::size_t size)
     {
@@ -1930,11 +2018,6 @@ namespace
             throw qb::Error(std::string("'") + name + "' must be a one-dimensional array of " + std::to_string(size) + " numbers");
         }
         return {array.data(), array.data() + array.size()};
-    }
-
-    double optionalNumber(const py::dict &values, const char *key, double fallback)
-    {
-        return values.contains(key) && !values[key].is_none() ? py::cast<double>(values[key]) : fallback;
     }
 
     // spec: {"side": "long" | "short", "type": "call" | "put",
@@ -1949,19 +2032,19 @@ namespace
         qb::OptionStrategySpec s;
         if (spec.contains("name"))
         {
-            s.name = py::cast<std::string>(spec["name"]);
+            s.name = text(spec, "name", "spec");
         }
-        s.side = choose<qb::OptionSide>(py::cast<std::string>(item(spec, "side", "spec")), "side",
+        s.side = choose<qb::OptionSide>(text(spec, "side", "spec"), "side",
                                         {{"long", qb::OptionSide::Long}, {"short", qb::OptionSide::Short}});
-        s.is_call = choose<bool>(py::cast<std::string>(item(spec, "type", "spec")), "type", {{"call", true}, {"put", false}});
+        s.is_call = choose<bool>(text(spec, "type", "spec"), "type", {{"call", true}, {"put", false}});
 
-        const py::dict expiry = py::dict(item(spec, "expiry", "spec"));
-        s.expiry_rule = choose<qb::ExpiryRule>(py::cast<std::string>(item(expiry, "rule", "expiry")), "expiry rule",
+        const py::dict expiry = dict(spec, "expiry", "spec");
+        s.expiry_rule = choose<qb::ExpiryRule>(text(expiry, "rule", "expiry"), "expiry rule",
                                                {{"nearest", qb::ExpiryRule::Nearest}, {"first_after", qb::ExpiryRule::FirstAfter}});
         s.expiry_days = number(expiry, "days", "expiry");
 
-        const py::dict strike = py::dict(item(spec, "strike", "spec"));
-        s.strike_rule = choose<qb::StrikeRule>(py::cast<std::string>(item(strike, "rule", "strike")), "strike rule",
+        const py::dict strike = dict(spec, "strike", "spec");
+        s.strike_rule = choose<qb::StrikeRule>(text(strike, "rule", "strike"), "strike rule",
                                                {{"atm", qb::StrikeRule::Atm},
                                                 {"atm_below", qb::StrikeRule::AtmBelow},
                                                 {"atm_above", qb::StrikeRule::AtmAbove},
@@ -1976,36 +2059,36 @@ namespace
             s.delta_within = number(strike, "within", "strike");
         }
 
-        const py::dict size = py::dict(item(spec, "size", "spec"));
-        s.size_rule = choose<qb::SizeRule>(py::cast<std::string>(item(size, "rule", "size")), "size rule",
+        const py::dict size = dict(spec, "size", "spec");
+        s.size_rule = choose<qb::SizeRule>(text(size, "rule", "size"), "size rule",
                                            {{"collateral", qb::SizeRule::Collateral},
                                             {"notional", qb::SizeRule::Notional},
                                             {"contracts", qb::SizeRule::Contracts}});
         s.size_value = number(size, "value", "size");
 
-        const py::dict roll = py::dict(item(spec, "roll", "spec"));
-        s.roll_rule = choose<qb::RollRule>(py::cast<std::string>(item(roll, "rule", "roll")), "roll rule",
+        const py::dict roll = dict(spec, "roll", "spec");
+        s.roll_rule = choose<qb::RollRule>(text(roll, "rule", "roll"), "roll rule",
                                            {{"at_expiry", qb::RollRule::AtExpiry}, {"every", qb::RollRule::EveryTradingDays}});
         if (s.roll_rule == qb::RollRule::EveryTradingDays)
         {
-            s.roll_every = py::cast<std::size_t>(item(roll, "days", "roll"));
+            s.roll_every = count(roll, "days", "roll");
         }
 
         // No default: a missing fraction reaches the engine as NaN and is refused there.
-        s.half_spread_fraction = optionalNumber(spec, "half_spread_fraction", std::numeric_limits<double>::quiet_NaN());
-        s.multiplier = optionalNumber(spec, "multiplier", s.multiplier);
+        s.half_spread_fraction = optionalNumber(spec, "half_spread_fraction", "spec", std::numeric_limits<double>::quiet_NaN());
+        s.multiplier = optionalNumber(spec, "multiplier", "spec", s.multiplier);
         if (spec.contains("settlement"))
         {
-            s.settlement = choose<qb::OptionSettlement>(py::cast<std::string>(spec["settlement"]), "settlement",
+            s.settlement = choose<qb::OptionSettlement>(text(spec, "settlement", "spec"), "settlement",
                                                         {{"cash_am", qb::OptionSettlement::CashAm}, {"cash_pm", qb::OptionSettlement::CashPm}});
         }
         if (spec.contains("max_model_mark_age"))
         {
-            s.max_model_mark_age = py::cast<std::size_t>(spec["max_model_mark_age"]);
+            s.max_model_mark_age = count(spec, "max_model_mark_age", "spec");
         }
-        s.max_expiry_days = optionalNumber(spec, "max_expiry_days", s.max_expiry_days);
-        s.max_abs_log_moneyness = optionalNumber(spec, "max_abs_log_moneyness", s.max_abs_log_moneyness);
-        s.initial_equity = optionalNumber(spec, "initial_equity", s.initial_equity);
+        s.max_expiry_days = optionalNumber(spec, "max_expiry_days", "spec", s.max_expiry_days);
+        s.max_abs_log_moneyness = optionalNumber(spec, "max_abs_log_moneyness", "spec", s.max_abs_log_moneyness);
+        s.initial_equity = optionalNumber(spec, "initial_equity", "spec", s.initial_equity);
         return s;
     }
 
@@ -2024,29 +2107,30 @@ namespace
         {
             return s;
         }
-        const py::dict facts = py::dict(factsObject);
-        for (const auto &[key, value] : facts)
+        const py::dict facts = asDict(factsObject, "'facts'");
+        for (const auto &[key, unused] : facts)
         {
-            const std::string name = py::cast<std::string>(key);
+            const std::string name = asText(py::isinstance<py::str>(key) ? py::reinterpret_borrow<py::object>(key) : py::object(py::str(key)),
+                                            "a key of 'facts'");
             if (std::find(std::begin(kOptionFacts), std::end(kOptionFacts), name) == std::end(kOptionFacts))
             {
                 throw qb::Error("'facts' has no key '" + name + "': it holds the facts of the data a script leaves out (multiplier, "
                                                                 "settlement, max_model_mark_age, max_expiry_days, max_abs_log_moneyness, initial_equity)");
             }
         }
-        s.multiplier = optionalNumber(facts, "multiplier", s.multiplier);
+        s.multiplier = optionalNumber(facts, "multiplier", "facts", s.multiplier);
         if (facts.contains("settlement"))
         {
-            s.settlement = choose<qb::OptionSettlement>(py::cast<std::string>(facts["settlement"]), "settlement",
+            s.settlement = choose<qb::OptionSettlement>(text(facts, "settlement", "facts"), "settlement",
                                                         {{"cash_am", qb::OptionSettlement::CashAm}, {"cash_pm", qb::OptionSettlement::CashPm}});
         }
         if (facts.contains("max_model_mark_age"))
         {
-            s.max_model_mark_age = py::cast<std::size_t>(facts["max_model_mark_age"]);
+            s.max_model_mark_age = count(facts, "max_model_mark_age", "facts");
         }
-        s.max_expiry_days = optionalNumber(facts, "max_expiry_days", s.max_expiry_days);
-        s.max_abs_log_moneyness = optionalNumber(facts, "max_abs_log_moneyness", s.max_abs_log_moneyness);
-        s.initial_equity = optionalNumber(facts, "initial_equity", s.initial_equity);
+        s.max_expiry_days = optionalNumber(facts, "max_expiry_days", "facts", s.max_expiry_days);
+        s.max_abs_log_moneyness = optionalNumber(facts, "max_abs_log_moneyness", "facts", s.max_abs_log_moneyness);
+        s.initial_equity = optionalNumber(facts, "initial_equity", "facts", s.initial_equity);
         return s;
     }
 
@@ -2089,7 +2173,7 @@ namespace
         std::vector<double> svalue;
         if (!settlements.is_none())
         {
-            const py::dict s = py::dict(settlements);
+            const py::dict s = asDict(settlements, "'settlements'");
             sexpiry = toDates(item(s, "expiry", "settlements"), "settlement expiry");
             svalue = reals(item(s, "value", "settlements"), "settlement value", sexpiry.size());
         }
@@ -2097,11 +2181,11 @@ namespace
         qb::OptionStrategySpec config;
         if (script.is_none())
         {
-            config = optionSpec(py::dict(specObject));
+            config = optionSpec(asDict(specObject, "'spec'"));
         }
         else
         {
-            const quantBacktest::script::Program program = checkedOptionScript(py::cast<std::string>(script));
+            const quantBacktest::script::Program program = checkedOptionScript(asText(script, "'script'"));
             config = qb::option_strategy_spec(program, optionFacts(facts));
         }
         const Control control(progress, cancel);
@@ -2166,18 +2250,6 @@ namespace
         return out;
     }
 
-    // A number of the hedging options' arguments: an int or a float, not a
-    // bool, a string or None.
-    double hedgingNumber(const py::handle &value, const std::string &name)
-    {
-        py::detail::make_caster<double> caster;
-        if (py::isinstance<py::bool_>(value) || !caster.load(value, true))
-        {
-            throw qb::Error(name + " must be a number");
-        }
-        return py::detail::cast_op<double>(caster);
-    }
-
     // The hedging options of hedging_backtest(): None, or a list of dicts
     // {"strike", "maturity", "is_call"}, all three given.
     void setHedgingOptions(qb::HedgingConfig &config, const py::object &hedgingOptions, const py::object &neutralize,
@@ -2224,14 +2296,8 @@ namespace
                     throw qb::Error(std::string("'hedging_options' needs the key '") + key + "'");
                 }
             }
-            // Without conversion: None would be read as false, a put.
-            py::detail::make_caster<bool> isCall;
-            if (!isCall.load(option["is_call"], false))
-            {
-                throw qb::Error("'is_call' of 'hedging_options' must be True or False");
-            }
-            config.hedging_options.push_back({hedgingNumber(option["strike"], "'strike' of 'hedging_options'"),
-                                              hedgingNumber(option["maturity"], "'maturity' of 'hedging_options'"), py::detail::cast_op<bool>(isCall)});
+            config.hedging_options.push_back({number(option, "strike", "hedging_options"), number(option, "maturity", "hedging_options"),
+                                              asFlag(option["is_call"], entryName("is_call", "hedging_options"))});
         }
         bool gamma = false;
         bool vega = false;
@@ -2257,8 +2323,8 @@ namespace
                             : gamma       ? qb::NeutralGreeks::Gamma
                             : vega        ? qb::NeutralGreeks::Vega
                                           : qb::NeutralGreeks::None;
-        config.max_option_position = hedgingNumber(maxOptionPosition, "'max_option_position'");
-        config.option_cost_rate = hedgingNumber(optionCostRate, "'option_cost_rate'");
+        config.max_option_position = asNumber(maxOptionPosition, "'max_option_position'");
+        config.option_cost_rate = asNumber(optionCostRate, "'option_cost_rate'");
     }
 
     py::dict toDict(const qb::PnlExplanation &e)
@@ -2299,7 +2365,7 @@ namespace
             {
                 throw qb::Error("hedge 'black_scholes_fixed' needs 'hedge_volatility'");
             }
-            config.hedge_volatility = py::cast<double>(hedgeVolatility);
+            config.hedge_volatility = asNumber(hedgeVolatility, "'hedge_volatility'");
         }
         if (config.hedge == qb::HedgeKind::MinimumVariance)
         {
@@ -2307,8 +2373,9 @@ namespace
             {
                 throw qb::Error("hedge 'minimum_variance' needs 'coefficients', as returned by fit_minimum_variance_delta()");
             }
-            const py::dict k = py::dict(coefficients);
-            config.coefficients = {number(k, "a", "coefficients"), number(k, "b", "coefficients"), number(k, "c", "coefficients")};
+            const py::dict k = asDict(coefficients, "'coefficients'");
+            config.coefficients = {number(k, "a", "coefficients"), number(k, "b", "coefficients"), number(k, "c", "coefficients"),
+                                   asFlag(item(k, "is_call", "coefficients"), entryName("is_call", "coefficients"))};
         }
         config.cost_rate = costRate;
         config.confidence = confidence;
@@ -3984,7 +4051,8 @@ PYBIND11_MODULE(quantbacktest, m)
           "Coefficients a, b, c of the minimum-variance delta of Hull and White (2017),\n"
           "estimated on simulated paths of the world. Estimate on one seed, hedge on another.\n\n"
           "They hold for one type of option, a call by default: to hedge a put, estimate them\n"
-          "with is_call=False. The dict returned does not name the type.");
+          "with is_call=False. The dict returned names the type in 'is_call', and\n"
+          "hedging_backtest() refuses it for an option of the other type.");
 
     m.def("option_strategy", &optionStrategy,
           py::arg("underlying"), py::arg("chain"), py::arg("terms"), py::arg("settlements") = py::none(),
@@ -4031,10 +4099,11 @@ PYBIND11_MODULE(quantbacktest, m)
           "     'xi', 'rho'}. Rates are continuous, per year; maturity is in years.\n"
           "hedge: black_scholes_fixed (needs hedge_volatility), black_scholes_implied,\n"
           "    skew_adjusted, minimum_variance (needs coefficients) or true_model.\n"
-          "coefficients: dict a, b, c of fit_minimum_variance_delta(), read as those of the type\n"
-          "    (call or put) of the option hedged. It is not checked: for a put, estimate them\n"
+          "coefficients: dict a, b, c, is_call of fit_minimum_variance_delta(). is_call, the type\n"
+          "    they were estimated on, must be that of the option hedged: for a put, estimate them\n"
           "    with is_call=False. A hedging option of the other type is corrected by parity.\n"
           "rebalances: number of equally spaced rebalancings over the option's life.\n"
+          "paths: at least 4, which the kurtosis needs.\n"
           "hedging_options: one or two dicts {'strike', 'maturity', 'is_call'}, none expiring\n"
           "    before the hedged option; they trade at the world's price. With them, all of:\n"
           "    neutralize, a list among 'gamma' and 'vega', one per hedging option;\n"

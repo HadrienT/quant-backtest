@@ -1055,3 +1055,29 @@ for the vega and the gamma.
   estimate. In a simulated world parity holds exactly and links the two sets, so a second one would
   bring only its own estimation error.
 - *Least squares over many options*: no longer a hedge that a formula of the literature defines.
+
+---
+
+## ADR-024 — The minimum-variance coefficients carry the type of option they were estimated on
+
+**Status.** Accepted by the maintainer on 2026-12-26 (issue #98). `docs/contract.md` changes, and a
+call that was accepted is now refused.
+
+**Context.** Hull and White (2017, section 5) estimate the coefficients of the minimum-variance delta
+separately for puts and calls. `fit_minimum_variance_delta` returned `a`, `b` and `c` only, so
+coefficients estimated on calls, its default, were accepted to hedge a put. The delta of a put is
+about one below that of the call: the quadratic was read at the wrong point, without a word.
+
+**Decision.**
+- The coefficients hold their type, `is_call`, in C++ (`MinimumVarianceCoefficients`) and in the dict
+  returned to Python.
+- `hedging_backtest(hedge="minimum_variance")` refuses coefficients of the other type, and
+  coefficients without a type. A dict written by hand has to name it.
+- The other hedges do not read `coefficients`, and do not check them.
+
+**Set aside.**
+- *Accepting a dict without the type*: no existing call breaks, but the error stays silent for the
+  very callers who drop the key.
+- *Converting the coefficients to the other type*: by put-call parity the correction of a put is the
+  one of the call read at the delta of that call, as ADR-023 does for a hedging option. A caller who
+  passes the wrong type has more likely made a mistake than asked for that.

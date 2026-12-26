@@ -275,13 +275,28 @@ namespace quantBacktest
             {
                 throw Error("the option needs a positive strike and a positive maturity");
             }
-            if (config.rebalances == 0 || config.paths < 2)
+            // Four paths: the kurtosis of the P&L needs four observations.
+            if (config.rebalances == 0 || config.paths < 4)
             {
-                throw Error("a hedging backtest needs at least 1 rebalancing and 2 paths");
+                throw Error("a hedging backtest needs at least 1 rebalancing and 4 paths; 'rebalances' is " + std::to_string(config.rebalances) +
+                            " and 'paths' is " + std::to_string(config.paths));
             }
             if (config.hedge == HedgeKind::BlackScholesFixed && !positive(config.hedge_volatility))
             {
                 throw Error("hedging at a fixed volatility needs that volatility, positive");
+            }
+            if (config.hedge == HedgeKind::MinimumVariance)
+            {
+                const std::optional<bool> &fitted = config.coefficients.is_call;
+                if (!fitted)
+                {
+                    throw Error("the coefficients of the minimum-variance delta need the type of option they were estimated on ('is_call')");
+                }
+                if (*fitted != config.option.is_call)
+                {
+                    throw Error(std::string("the coefficients of the minimum-variance delta were estimated on ") + (*fitted ? "calls" : "puts") +
+                                " and the hedged option is a " + (config.option.is_call ? "call" : "put") + ": estimate them on its own type");
+                }
             }
             if (!(std::isfinite(config.cost_rate) && config.cost_rate >= 0.0))
             {
@@ -1078,7 +1093,7 @@ namespace quantBacktest
         {
             throw Error("the minimum-variance delta cannot be estimated: the regression has no finite solution");
         }
-        return {solution[0], solution[1], solution[2]};
+        return {solution[0], solution[1], solution[2], option.is_call};
     }
 
 } // namespace quantBacktest
