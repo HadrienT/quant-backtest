@@ -5,6 +5,7 @@ include(GoogleTest)
 # one for hedging/. A test that needs a pricer goes in the second.
 add_executable(quantBacktest_tests
   testBuildInfo.cpp
+  testSanitizers.cpp
   testCore.cpp
   testData.cpp
   testQuality.cpp
