@@ -8,6 +8,8 @@
 #include <atomic>
 #include <cmath>
 #include <numbers>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace quantBacktest
@@ -293,14 +295,61 @@ namespace quantBacktest
         EXPECT_GT(r.premium, 0.0);
     }
 
+    // The kurtosis of the P&L needs four paths: fewer are refused before the
+    // simulation, by a message that names the argument.
+    TEST(Hedging, NeedsFourPaths)
+    {
+        for (const Index paths : {0, 1, 2, 3})
+        {
+            const HedgingConfig c = blackScholesWorld(0.2, 0.2, 16, paths);
+            for (const bool fit : {false, true})
+            {
+                try
+                {
+                    fit ? static_cast<void>(fit_minimum_variance_delta(c)) : static_cast<void>(run_hedging_backtest(c));
+                    ADD_FAILURE() << paths << " paths accepted";
+                }
+                catch (const Error &e)
+                {
+                    EXPECT_NE(std::string(e.what()).find("4 paths"), std::string::npos) << e.what();
+                }
+            }
+        }
+        const HedgingResult r = run_hedging_backtest(blackScholesWorld(0.2, 0.2, 16, 4));
+        EXPECT_EQ(r.pnl.size(), 4u);
+        EXPECT_TRUE(std::isfinite(r.kurtosis));
+    }
+
+    // Hull and White (2017, section 5) estimate the coefficients separately for
+    // puts and calls: those of one type do not hedge the other.
+    TEST(Hedging, CoefficientsHedgeOnlyTheTypeTheyWereEstimatedOn)
+    {
+        for (const bool isCall : {true, false})
+        {
+            HedgingConfig c = hestonWorld(HedgeKind::MinimumVariance, 12, 50);
+            c.option.is_call = isCall;
+            c.coefficients = fit_minimum_variance_delta(c);
+            EXPECT_EQ(c.coefficients.is_call, std::optional<bool>(isCall));
+            EXPECT_NO_THROW(run_hedging_backtest(c));
+
+            HedgingConfig other = c;
+            other.option.is_call = !isCall;
+            EXPECT_THROW(run_hedging_backtest(other), Error);
+            HedgingConfig unknown = c;
+            unknown.coefficients.is_call.reset();
+            EXPECT_THROW(run_hedging_backtest(unknown), Error);
+            // Another hedge does not read them.
+            unknown.hedge = HedgeKind::BlackScholesImplied;
+            EXPECT_NO_THROW(run_hedging_backtest(unknown));
+        }
+    }
+
     TEST(Hedging, RefusesInconsistentConfigurationsAndCancels)
     {
         HedgingConfig c = blackScholesWorld(0.2, 0.2, 16, 100);
         c.hedge_volatility = 0.0;
         EXPECT_THROW(run_hedging_backtest(c), Error);
         c = blackScholesWorld(0.2, 0.2, 0, 100);
-        EXPECT_THROW(run_hedging_backtest(c), Error);
-        c = blackScholesWorld(0.2, 0.2, 16, 1);
         EXPECT_THROW(run_hedging_backtest(c), Error);
         c = hestonWorld(HedgeKind::TrueModel, 16, 100);
         c.world.heston.rho = 1.0;

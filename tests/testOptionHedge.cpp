@@ -340,7 +340,7 @@ namespace quantBacktest
         for (const HedgeKind hedge : {HedgeKind::SkewAdjusted, HedgeKind::MinimumVariance})
         {
             HedgingConfig c = hestonWorld(hedge, 1, 40);
-            c.coefficients = {-0.2, 0.1, 0.05};
+            c.coefficients = {-0.2, 0.1, 0.05, c.option.is_call};
             c.option = hedging;
             const std::vector<Real> ofHedging = effect(c, hedge);
             c.option = hedged;
@@ -387,7 +387,7 @@ namespace quantBacktest
                 {
                     HedgingConfig c = kind == WorldKind::Heston ? hestonWorld(hedge, 21, 30) : blackScholesWorld(21, 30);
                     c.hedge = hedge;
-                    c.coefficients = {-0.2, 0.1, 0.05};
+                    c.coefficients = {-0.2, 0.1, 0.05, c.option.is_call};
                     c = with(c, greek, {c.option}, 1.5);
                     const HedgingResult r = run_hedging_backtest(c);
                     // Rounding: the quantity is a ratio of equal numbers.
@@ -419,7 +419,7 @@ namespace quantBacktest
                 HedgingConfig c = hestonWorld(hedge, 63, 100);
                 c.world.dividend_yield = 0.05;
                 c.option.is_call = isCall;
-                c.coefficients = {-0.2, 0.1, 0.05};
+                c.coefficients = {-0.2, 0.1, 0.05, c.option.is_call};
                 const Real alone = run_hedging_backtest(c).standard_deviation.value;
                 const HedgingResult r = run_hedging_backtest(with(c, NeutralGreeks::Vega, {{c.option.strike, c.option.maturity, !isCall}}, 1.5));
                 // Measured: at most 7e-13 on any path.
@@ -443,7 +443,7 @@ namespace quantBacktest
                 HedgingConfig c = hestonWorld(hedge, 63, 100);
                 c.world.dividend_yield = 0.05;
                 c.option.is_call = isCall;
-                c.coefficients = {-0.2, 0.1, 0.05};
+                c.coefficients = {-0.2, 0.1, 0.05, c.option.is_call};
                 const HedgingResult call = run_hedging_backtest(with(c, NeutralGreeks::Vega, {{100.0, 0.5, true}}, 2.0));
                 const HedgingResult put = run_hedging_backtest(with(c, NeutralGreeks::Vega, {{100.0, 0.5, false}}, 2.0));
                 EXPECT_LT(largestGap(call.pnl, put.pnl), 1e-10) << call.convention;
@@ -585,7 +585,7 @@ namespace quantBacktest
             c.world.dividend_yield = 0.03;
             c.option.is_call = false;
             c.hedge_volatility = 0.17;
-            c.coefficients = {-0.2, 0.1, 0.05};
+            c.coefficients = {-0.2, 0.1, 0.05, c.option.is_call};
             c.cost_rate = 0.001;
             c.seed = 44;
             const HedgingResult r = run_hedging_backtest(c);

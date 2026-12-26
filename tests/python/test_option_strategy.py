@@ -110,6 +110,47 @@ def test_an_unknown_rule_is_refused_by_name():
         qb.option_strategy(underlying, chain, terms, settlements, spec=spec)
 
 
+def _nested(key, **change):
+    return {key: {**PUT_WRITE[key], **change}}
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ({"side": None}, "'side' of 'spec' must be a string"),
+        ({"type": 1}, "'type' of 'spec' must be a string"),
+        ({"name": 3}, "'name' of 'spec' must be a string"),
+        ({"settlement": None}, "'settlement' of 'spec' must be a string"),
+        ({"expiry": "nearest"}, "'expiry' of 'spec' must be a dict"),
+        ({"strike": None}, "'strike' of 'spec' must be a dict"),
+        (_nested("expiry", days="30"), "'days' of 'expiry' must be a number"),
+        (_nested("expiry", rule=None), "'rule' of 'expiry' must be a string"),
+        (
+            _nested("strike", rule="moneyness", value=None),
+            "'value' of 'strike' must be a number",
+        ),
+        (
+            _nested("strike", rule="delta", value=-0.25, within="x"),
+            "'within' of 'strike' must be a number",
+        ),
+        (_nested("size", value="1"), "'value' of 'size' must be a number"),
+        (
+            _nested("roll", rule="every", days=2.5),
+            "'days' of 'roll' must be a non-negative integer",
+        ),
+        ({"half_spread_fraction": "0.5"}, "'half_spread_fraction' of 'spec' must be a"),
+        ({"multiplier": True}, "'multiplier' of 'spec' must be a number"),
+        ({"max_model_mark_age": -1}, "'max_model_mark_age' of 'spec' must be a non-"),
+    ],
+)
+def test_a_wrong_type_in_a_spec_is_refused_by_name(change, message):
+    underlying, chain, terms, settlements = _market(10)
+    with pytest.raises(qb.Error, match=message):
+        qb.option_strategy(
+            underlying, chain, terms, settlements, spec={**PUT_WRITE, **change}
+        )
+
+
 PUT_WRITE_SCRIPT = """strategy "Put-write"
 underlying SPX
 schedule roll at_expiry
@@ -173,3 +214,36 @@ def test_scripts_and_engines_do_not_cross():
             spec=PUT_WRITE,
             script=PUT_WRITE_SCRIPT,
         )
+
+
+@pytest.mark.parametrize(
+    "arguments, message",
+    [
+        ({"spec": 3}, "'spec' must be a dict"),
+        ({"script": 3}, "'script' must be a string"),
+        ({"script": PUT_WRITE_SCRIPT, "facts": 3}, "'facts' must be a dict"),
+        ({"script": PUT_WRITE_SCRIPT, "facts": {1: 2}}, "'facts' has no key '1'"),
+        (
+            {"script": PUT_WRITE_SCRIPT, "facts": {"multiplier": "100"}},
+            "'multiplier' of 'facts' must be a number",
+        ),
+        (
+            {"script": PUT_WRITE_SCRIPT, "facts": {"settlement": 1}},
+            "'settlement' of 'facts' must be a string",
+        ),
+        (
+            {"script": PUT_WRITE_SCRIPT, "facts": {"max_model_mark_age": 1.5}},
+            "'max_model_mark_age' of 'facts' must be a non-negative integer",
+        ),
+    ],
+)
+def test_a_wrong_type_beside_the_spec_is_refused_by_name(arguments, message):
+    underlying, chain, terms, settlements = _market(10)
+    with pytest.raises(qb.Error, match=message):
+        qb.option_strategy(underlying, chain, terms, settlements, **arguments)
+
+
+def test_settlements_of_a_wrong_type_are_refused_by_name():
+    underlying, chain, terms, _ = _market(10)
+    with pytest.raises(qb.Error, match="'settlements' must be a dict"):
+        qb.option_strategy(underlying, chain, terms, 3, spec=PUT_WRITE)
