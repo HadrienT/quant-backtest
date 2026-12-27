@@ -519,7 +519,8 @@ allocation method, made of:
     has risen by more than the band since the position was last sized;
   - *risk-contribution cap*: no asset carries more than a share of the portfolio variance (Maillard,
     Roncalli and Teïletche 2010). Long portfolios only; with n positions one carries at least 1/n,
-    so a cap below that stops the run;
+    so a cap below that stops the run, and a cap of 1/n (to 0.1 %) gives equal risk contributions,
+    fully invested when the action is to redistribute (issue #120);
   - *volatility target*: the portfolio is scaled to an ex-ante volatility, within a gross limit
     (Harvey et al. 2018; Moreira and Muir 2017). Above 100 % gross the run must allow borrowing.
 - **ex-ante risk** from a declared estimator: a window (sample or Ledoit-Wolf, as the allocation) or
@@ -1142,6 +1143,14 @@ Orr and Wang, *The Barra US Equity Model (USE4), Methodology Notes*, MSCI, Augus
 9. **Fewer than 30 forecasts give no bias statistic.** Its interval is asymptotic. With exact Gaussian
    forecasts, the 95 % interval holds 1 in 89.2 % of samples of 30 forecasts, 91.9 % at 60, 93.3 % at
    125, 94.4 % at 250 and 94.0 % at 1,000 (5,000 samples each, same script).
+10. **The report shows the risk of the book, and does not compute it.** `strategy_factor_risk` runs the
+   model on the holdings of a run, date after date, and `strategy_report(factor_risk=...)` lays its result
+   out: the volatility before the fact, the shares of the market, the industries, the styles and the
+   specific risk, and the bias statistic of these very forecasts. The report takes no market table, as
+   for the capacity curve (B16). The shares are contributions to the volatility, so they sum to one and a
+   hedge is negative. A date whose book holds an asset without a model is left out and counted. A
+   holding without a next return, such as a delisting whose return is not given, keeps its forecast but
+   leaves the bias statistic, which is then too kind: the report says how many.
 
 **What it gives**, on simulated markets of 11 industries and 5 styles, Gaussian, whose risk is known.
 Written by `python scripts/factor_risk_bias_table.py --threads 4` (seeds in the script): lookback of 500
@@ -1381,7 +1390,7 @@ by `decide_at`, as for the pairs.
 
 ## ADR-029 — Residual arbitrage on principal components, and a hedge set every day
 
-**Status.** Proposed on 2026-12-27 (issue #119). `docs/contract.md` changes, by additions only: a new portfolio
+**Status.** Accepted, all six choices as taken here, by the maintainer on 2026-12-27 (issue #119). `docs/contract.md` changes, by additions only: a new portfolio
 of the script language, a second value of a parameter, a new cause. A script written before keeps its fingerprint
 and its results.
 
