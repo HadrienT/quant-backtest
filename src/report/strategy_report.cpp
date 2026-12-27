@@ -1555,7 +1555,7 @@ namespace quantBacktest
                 s.figures.push_back({"probability_of_backtest_overfitting",
                                      statistic(pbo.probability, c.confidence,
                                                "Bailey, Borwein, Lopez de Prado and Zhu (2017), " + counted(pbo.splits, "split") + " of " +
-                                                   counted(v.blocks, "block") + ": a frequency over splits that share their data",
+                                                   counted(v.blocks, "block") + ": a frequency over splits that share their data; " + kBacktestOverfittingWarning,
                                                "share of the splits where the trial best in sample ranks below the median out of sample", "probability")});
                 s.charts.push_back(histogram("pbo_logits", pbo.logits, 20, "logit of the out-of-sample rank",
                                              "distribution over the splits of ln(w / (1 - w)), w the out-of-sample rank of the in-sample champion"));

@@ -103,6 +103,11 @@ namespace quantBacktest::script
     /// The operator of that name callable in that context, or null.
     const OperatorSpec *find_operator(std::string_view name, Context context);
 
+    /// The portfolios that solve a quadratic program over their weights, and
+    /// so take bounds and constraints: minimum_variance, maximum_sharpe,
+    /// mean_variance and black_litterman.
+    bool is_optimised(std::string_view portfolio);
+
     /// The expansion of a checked call to a named signal (B12): the same
     /// signal written with the operators it is built from. Null for a signal
     /// that is itself a primitive (momentum) and for any other operator.

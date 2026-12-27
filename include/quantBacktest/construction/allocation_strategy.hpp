@@ -26,6 +26,14 @@ namespace quantBacktest
         MinimumVariance,
         MaximumSharpe,
         RiskParity,
+        /// The highest expected return less half the risk aversion times the
+        /// variance, the expected excess returns being those of a script: the
+        /// alphas of a signal (Grinold 1994), not a mean of past returns.
+        MeanVariance,
+        /// The same portfolio with the expected returns of Black and
+        /// Litterman: those that make the market portfolio the best one, moved
+        /// by the alphas (ADR-027).
+        BlackLitterman,
         /// The portfolios of a signal (B13): legs chosen on a score, the
         /// rank weights of Frazzini and Pedersen, weights proportional to the
         /// score. They need the scores of a strategy script.
@@ -66,8 +74,12 @@ namespace quantBacktest
     /// What a strategy script gives a signal portfolio on one day.
     struct SignalDay
     {
-        /// One per asset, NaN for an asset that is not a candidate.
+        /// One per asset, NaN for an asset that is not a candidate. For
+        /// mean_variance and black_litterman: its annualised alpha.
         std::vector<Real> score;
+        /// For black_litterman: the market value of each asset, NaN where it
+        /// is not known (such an asset is not held).
+        std::vector<Real> market;
         /// For long_short: +1 in the long leg, -1 in the short leg, else 0.
         std::vector<std::int8_t> side;
         /// For a beta-neutral portfolio: the beta of each asset, NaN where it
@@ -96,6 +108,18 @@ namespace quantBacktest
         bool sectors_by_date = false;
 
         bool any() const noexcept { return dollar || beta || !sectors.empty(); }
+    };
+
+    /// The least and the most the assets of one sector weigh together, in an
+    /// optimised portfolio: constraints of the optimisation (ADR-027).
+    struct SectorLimits
+    {
+        /// As in `Neutrality`: one group per column of the data, or one row
+        /// per date; an asset without a group (negative) is in no limit.
+        std::vector<std::int64_t> sectors;
+        bool sectors_by_date = false;
+        std::optional<Real> minimum;
+        std::optional<Real> maximum;
     };
 
     enum class CovarianceEstimator
@@ -176,6 +200,18 @@ namespace quantBacktest
         bool short_leg = false;
         bool long_at_top = true;
         Neutrality neutral;
+        /// For mean_variance and black_litterman.
+        Real risk_aversion = 0.0;
+        /// For black_litterman: the confidence in the alphas, in (0, 1].
+        Real confidence = 0.0;
+        /// For an optimised portfolio: limits on the weight of each sector.
+        std::optional<SectorLimits> sector_limits;
+        /// For an optimised portfolio: the most one estimation may trade, one
+        /// way (half the sum of the absolute changes of weight, from what is
+        /// held at the decision close). A constraint of the optimisation, the
+        /// sale of what can no longer be held included; it does not apply
+        /// when nothing is held (ADR-027).
+        std::optional<Real> max_turnover;
         /// The largest sum of absolute weights: a portfolio above it is
         /// scaled down to it.
         std::optional<Real> max_gross;
@@ -301,6 +337,8 @@ namespace quantBacktest
         void estimateOrThrow(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
         void sellEverything(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
         void checkTriggers(const MarketView &market, Decision &decision);
+        std::vector<Real> optimised(const MarketView &market, MatrixView covariance, std::span<const Real> meanExcess, const SignalDay &day,
+                                    std::span<const Index> eligible) const;
         std::vector<Real> signalWeights(const SignalDay &day, std::span<const Index> eligible) const;
         void widenLegs(SignalDay &day, std::span<const Index> eligible) const;
         std::vector<Real> constrained(std::vector<Real> w, const SignalDay &day, std::span<const Index> eligible) const;

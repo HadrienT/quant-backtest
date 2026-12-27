@@ -50,6 +50,8 @@ namespace quantBacktest::script
                 {"expanding.true", "an expanding window"},
                 {"where.none", "no other condition"},
                 {"long_short.short.none", "no short leg"},
+                {"sector_limits.minimum.none", "no minimum"},
+                {"sector_limits.maximum.none", "no maximum"},
                 {"long_short.weights.equal", "in equal weights, each leg summing to 100%"},
                 {"long_short.weights.rank",
                  "each asset of a leg in proportion to the distance of its rank from the mean rank (Frazzini and Pedersen 2014), each leg summing to 100%"},
@@ -270,6 +272,12 @@ namespace quantBacktest::script
                     return "the short-term reversal of Jegadeesh (1990) and Lehmann (1990): minus the total return over the last " + w(n, "horizon") +
                            ", the losers highest";
                 }
+                if (op == "grinold_alpha")
+                {
+                    return "the annualised alpha of Grinold (1994): an information coefficient of " + w(n, "ic") + " over a horizon of " + w(n, "horizon") +
+                           ", times " + inner(n.argument("volatility")) + ", times the z-score of " + inner(n.argument("score")) +
+                           " across the assets, times the square root of the number of horizons in a year";
+                }
                 if (op == "low_volatility")
                 {
                     return "the low volatility of Ang, Hodrick, Xing and Zhang (2006): minus the annualised volatility of the daily total returns over the last " +
@@ -424,6 +432,21 @@ namespace quantBacktest::script
                     text = "Portfolio: the portfolio of highest Sharpe ratio among the assets that can be held, with " + condition(p) + estimation(p) +
                            ", expected excess returns equal to their mean over the window" + bounds(p) + ".";
                 }
+                else if (p.text == "mean_variance")
+                {
+                    text = "Portfolio: the portfolio of highest expected excess return less half of " + w(p, "risk_aversion") +
+                           " (the risk aversion) times its variance, among the assets that can be held, with " + condition(p) + estimation(p) +
+                           ", the expected returns being " + inner(p.argument("alpha")) + ", an asset without one not being held" + bounds(p) + ".";
+                }
+                else if (p.text == "black_litterman")
+                {
+                    text = "Portfolio: the Black-Litterman portfolio (1992) of the assets that can be held, with " + condition(p) + estimation(p) +
+                           ". The expected excess returns are those for which the portfolio weighted by " + inner(p.argument("market")) +
+                           " is the best one at a risk aversion of " + w(p, "risk_aversion") + ", moved by the views " + inner(p.argument("alpha")) +
+                           " (annualised, above the equilibrium return; undefined means no view) with a confidence of " + w(p, "confidence") +
+                           ", 50% being a view as uncertain as the equilibrium (He and Litterman 1999). An asset without a market value is not held" +
+                           bounds(p) + ".";
+                }
                 else if (p.text == "risk_parity")
                 {
                     text = "Portfolio: the long portfolio whose assets contribute equally to its variance (Maillard, Roncalli and Teiletche 2010), over the assets "
@@ -560,7 +583,7 @@ namespace quantBacktest::script
                 if (o.text == "neutral")
                 {
                     const std::string &to = o.argument("to").text;
-                    const std::string how = program_.portfolio.text == "minimum_variance"
+                    const std::string how = is_optimised(program_.portfolio.text)
                                                 ? " as a constraint of the optimisation (ADR-015)"
                                                 : ", by taking the nearest portfolio with the same legs, signs and gross exposure (ADR-015)";
                     if (to == "dollar")
@@ -573,6 +596,20 @@ namespace quantBacktest::script
                                "; an asset whose beta is not known is not held.";
                     }
                     return "Make the portfolio neutral within each sector of " + w(o, "by") + ", its weights summing to zero in each" + how + ".";
+                }
+                if (o.text == "sector_limits")
+                {
+                    const Node &low = o.argument("minimum");
+                    const Node &high = o.argument("maximum");
+                    return "Each sector of " + words(o.argument("by")) + " has " + (low.is_none() ? w(o, "minimum") : "a minimum of " + words(low)) +
+                           " and " + (high.is_none() ? w(o, "maximum") : "a maximum of " + words(high)) + " for its total weight, as a constraint of the optimisation (ADR-027); an asset without a sector is in no limit.";
+                }
+                if (o.text == "max_turnover")
+                {
+                    return "A rebalancing trades at most " + w(o, "maximum") +
+                           " of the portfolio one way (half the sum of the absolute changes of weight, from what is held at the close of the decision), as a "
+                           "constraint of the optimisation (ADR-027); the sale of an asset that can no longer be held counts, and the limit does not apply "
+                           "while nothing is held.";
                 }
                 if (o.text == "max_gross")
                 {

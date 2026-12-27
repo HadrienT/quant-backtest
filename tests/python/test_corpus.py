@@ -146,12 +146,14 @@ MINIMUM = MONTHLY + "portfolio minimum_variance(window=63d)\n"
 OVERLAYS = {
     "buy_hold_band": LEGS + "overlay buy_hold_band(20%, 40%)\n",
     "max_gross": LEGS + "overlay max_gross(80%)\n",
+    "max_turnover": MINIMUM + "overlay max_turnover(20%)\n",
     "max_weight": LEGS + "overlay max_weight(12%)\n",
     "neutral": LEGS
     + 'overlay neutral(dollar), neutral(beta, by=beta(factor("mkt_rf"), 63d))\n',
     "overlapping": LEGS + "overlay overlapping(3)\n",
     "risk_contribution_cap": MINIMUM + "overlay risk_contribution_cap(30%)\n",
     "risk_managed": LEGS + "overlay risk_managed(12%, 42d, 200%)\n",
+    "sector_limits": MINIMUM + "overlay sector_limits(sector, 10%, 40%)\n",
     "target_volatility": LEGS + "overlay target_volatility(5%)\n",
     "volatility_cap": EQUAL + "overlay volatility_cap(15%, action=to_cash)\n",
     "volatility_managed": LEGS + "overlay volatility_managed(12%, 21d, 200%)\n",

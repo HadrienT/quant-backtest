@@ -112,10 +112,10 @@ namespace quantBacktest::script
         EXPECT_NE(errors.find("momentum needs 'skip'"), std::string::npos) << errors;
         EXPECT_NE(errorsOf(kHead + "signal a = reversal()\nportfolio equal_weight(where=top(a, 10%))\n").find("Lehmann (1990): 1 week (5d)"), std::string::npos);
         // Every parameter without default of an operator built as its paper
-        // builds it (B12, and the pairs of B19) says what the paper chose.
+        // builds it (B12, the pairs of B19, the alphas of B21) says what the paper chose.
         for (const OperatorSpec &o : operators())
         {
-            const bool named = (o.runs_in == "B12" || o.runs_in == "B19") && !o.reference.empty();
+            const bool named = (o.runs_in == "B12" || o.runs_in == "B19" || o.runs_in == "B21") && !o.reference.empty();
             for (const Parameter &p : o.parameters)
             {
                 if (named && !p.default_value)
@@ -126,6 +126,41 @@ namespace quantBacktest::script
             }
             EXPECT_TRUE(o.family != "signal" || !o.reference.empty()) << o.name;
         }
+    }
+
+    // B21: the limits are constraints of an optimised portfolio, and nothing
+    // may move its weights after them.
+    TEST(ScriptChecker, ChecksTheLimitsOfAnOptimisedPortfolio)
+    {
+        const std::string mv = "portfolio minimum_variance()\n";
+        const std::string alpha = "signal a = grinold_alpha(momentum(12m, 1m), ic=0.03, horizon=21d, volatility=volatility(252d))\n";
+        for (const std::string &portfolio :
+             {mv, std::string("portfolio maximum_sharpe()\n"), alpha + "portfolio mean_variance(a, risk_aversion=2.5, max_weight=10%)\n",
+              alpha + "portfolio black_litterman(a, market=market_equity(), risk_aversion=2.5, confidence=50%)\n"})
+        {
+            EXPECT_EQ(errorsOf(kHead + portfolio + "overlay sector_limits(gics, maximum=30%), max_turnover(20%)\n"), "");
+            EXPECT_EQ(errorsOf(kHead + portfolio + "overlay sector_limits(gics, minimum=2%), target_volatility(10%)\n"), "");
+        }
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\noverlay max_turnover(20%)\n"),
+                  "line 5, column 9: max_turnover is a constraint of an optimisation: it applies to minimum_variance, maximum_sharpe, mean_variance and "
+                  "black_litterman, not to equal_weight\n");
+        EXPECT_EQ(errorsOf(kHead + mv + "overlay sector_limits(gics)\n"), "line 5, column 9: sector_limits needs a limit: a maximum, a minimum or both\n");
+        EXPECT_EQ(errorsOf(kHead + mv + "overlay sector_limits(universe, maximum=30%)\n"),
+                  "line 5, column 23: sector_limits needs the table of 'groups' of the sectors: sector_limits(by=gics, maximum=30%)\n");
+        EXPECT_NE(errorsOf(kHead + mv + "overlay sector_limits(gics, maximum=10%, minimum=20%)\n").find("the minimum weight of a sector is above the maximum"),
+                  std::string::npos);
+        EXPECT_EQ(errorsOf(kHead + mv + "overlay max_turnover(20%), target_volatility(10%)\n"),
+                  "line 5, column 9: max_turnover does not go with target_volatility, which changes what is traded after the optimisation\n");
+        EXPECT_EQ(errorsOf(kHead + mv + "overlay sector_limits(gics, maximum=30%), volatility_cap(40%)\n"),
+                  "line 5, column 9: sector_limits does not go with volatility_cap, which moves weight between the sectors after the optimisation\n");
+        EXPECT_EQ(errorsOf(kHead + mv + "overlay sector_limits(gics, maximum=30%), volatility_cap(40%, action=to_cash)\n"), "");
+        const std::string drift = "strategy \"t\"\nuniverse all\nschedule rebalance monthly, drift(absolute=5%";
+        EXPECT_NE(errorsOf(drift + ")\n" + mv + "overlay max_turnover(20%)\n").find("write action=reestimate"), std::string::npos);
+        EXPECT_EQ(errorsOf(drift + ", action=reestimate)\n" + mv + "overlay max_turnover(20%)\n"), "");
+        EXPECT_NE(errorsOf(kHead + "portfolio mean_variance(price())\n").find("He and Litterman (1999): 2.5"), std::string::npos);
+        // The window of the volatility counts in the warm-up.
+        EXPECT_EQ(errorsOf(kHead + alpha + "portfolio mean_variance(a, risk_aversion=2.5)\noverlay neutral(dollar)\n"),
+                  "line 6, column 9: a mean-variance portfolio invests 100%: it can be beta neutral, not dollar neutral\n");
     }
 
     TEST(ScriptChecker, TheExposureIsScaledOnce)
@@ -435,7 +470,7 @@ namespace quantBacktest::script
                   "line 5, column 9: a minimum-variance portfolio invests 100%: it can be beta neutral, not dollar neutral\n");
         EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\noverlay neutral(dollar)\n", shorts),
                   "line 5, column 9: equal_weight cannot be made neutral: only long_short with a short leg, rank_weights, proportional, or minimum_variance "
-                  "for the beta\n");
+                  "and mean_variance for the beta\n");
         EXPECT_EQ(errorsOf(kHead + "portfolio rank_weights(price())\noverlay neutral(dollar), neutral(dollar)\n", shorts),
                   "line 5, column 26: 'neutral(dollar)' is given twice\n");
         EXPECT_EQ(errorsOf(kHead + "portfolio rank_weights(price())\noverlay neutral(beta, by=beta(factor(\"mkt\"), 252d)), neutral(dollar), "

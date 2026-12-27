@@ -624,6 +624,13 @@ sont des paramètres, donc des essais.
 > à 0,05 écart-type près, de 10 à 1 000 essais. La PBO est rendue **sans
 > erreur-type** : c'est une fréquence sur des partages qui se recouvrent, et on
 > ne sait pas l'encadrer ; la distribution des logits l'accompagne.
+>
+> **Warning (issue #9).** One PBO moves a lot from one sample to another: its standard deviation across
+> samples is about **0.2** (0.17 to 0.21 over the cases tried; 20 configurations without any signal,
+> 1,000 days, 10 blocks). A single PBO of 0.3 therefore does not tell an edge from noise. The bootstrap
+> intervals tried do not hold their level: for a nominal coverage of 90 %, 0.76 to 0.85 when the rows
+> are resampled and 0.89 to 1.00 when they are resampled within the blocks. So the figure is kept
+> without an interval, and `backtest_overfitting` and the report say this with it.
 
 ### 9.4 Le protocole de recherche
 

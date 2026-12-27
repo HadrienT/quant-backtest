@@ -216,6 +216,16 @@ quantity   = NUMBER , [ "%" | "bp" | "d" | "m" | "y" ] ;
              "portfolio long_short(c, long=top 50%, short=bottom 50%, window=21d)\n",
              "362e34616bf780fcfc6f85b373bd53947d5113c9b771430c3160343a0267feff",
              true},
+            {"Start from the market portfolio and tilt it with value, Black-Litterman style: the book-to-market is worth an information "
+             "coefficient of 0.03 on the next month, risk aversion 2.5, half confidence in the views, no sector above 40%, and at most 10% of "
+             "the portfolio traded each month.",
+             "strategy \"Value around the market\"\n"
+             "universe all\n"
+             "schedule rebalance monthly\n"
+             "signal a = grinold_alpha(value(price_lag=0d), ic=0.03, horizon=21d, volatility=residual_volatility([\"mkt_rf\"], 252d))\n"
+             "portfolio black_litterman(a, market=market_equity(), risk_aversion=2.5, confidence=50%)\n"
+             "overlay sector_limits(by=sector, maximum=40%), max_turnover(10%)\n",
+             "d514d9e9d0a2879c23a0c016ca45e2af304b2bc3e8b979f96f3f173cfe83e26e"},
             {"Momentum with a buy/hold spread, as Novy-Marx and Velikov build it to cut its costs: each month buy the stocks that enter the "
              "top decile of the 12-1 momentum and keep them until they leave the top quintile, and short the bottom decile the same way, "
              "keeping the shorts until they leave the bottom quintile.",

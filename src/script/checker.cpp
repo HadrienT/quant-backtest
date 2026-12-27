@@ -234,7 +234,7 @@ namespace quantBacktest::script
                 return out;
             }
             if (op == "volatility" || op == "ewma_volatility" || op == "beta" || op == "residual_volatility" || op == "realized" || op == "ewma" ||
-                op == "equal_weight" || op == "minimum_variance" || op == "maximum_sharpe" || op == "risk_parity" || op == "long_short" ||
+                op == "equal_weight" || is_optimised(op) || op == "risk_parity" || op == "long_short" ||
                 op == "rank_weights" || op == "proportional" || op == "betting_against_beta")
             {
                 return {span(node.argument("window"))};
@@ -964,7 +964,7 @@ namespace quantBacktest::script
                 {
                     error(node.at, "a drift band needs an absolute or a relative width: drift(absolute=5%) or drift(relative=25%)");
                 }
-                if (op == "minimum_variance" || op == "maximum_sharpe")
+                if (is_optimised(op))
                 {
                     const Node &low = node.argument("min_weight");
                     const Node &high = node.argument("max_weight");
@@ -1014,6 +1014,24 @@ namespace quantBacktest::script
                 if (op == "betting_against_beta" && !options_.allow_borrowing)
                 {
                     error(node.at, "betting_against_beta levers its legs to a beta of one: the run must allow borrowing (allow_borrowing)");
+                }
+                if (op == "sector_limits")
+                {
+                    const Node &by = node.argument("by");
+                    const Node &low = node.argument("minimum");
+                    const Node &high = node.argument("maximum");
+                    if (by.kind == Node::Kind::Group && by.text == "universe")
+                    {
+                        error(by.at, "sector_limits needs the table of 'groups' of the sectors: sector_limits(by=gics, maximum=30%)");
+                    }
+                    if (low.is_none() && high.is_none())
+                    {
+                        error(node.at, "sector_limits needs a limit: a maximum, a minimum or both");
+                    }
+                    else if (!low.is_none() && !high.is_none() && low.number > high.number)
+                    {
+                        error(low.at, "the minimum weight of a sector is above the maximum");
+                    }
                 }
                 if (op == "neutral")
                 {
@@ -1687,6 +1705,38 @@ namespace quantBacktest::script
                 }
             }
 
+            // sector_limits and max_turnover are constraints of an
+            // optimisation: nothing may move the weights after it (ADR-027).
+            void constraint(const Program &program, const Node &o)
+            {
+                if (!is_optimised(program.portfolio.text))
+                {
+                    error(o.at, o.text + " is a constraint of an optimisation: it applies to minimum_variance, maximum_sharpe, mean_variance and "
+                                         "black_litterman, not to " +
+                                    program.portfolio.text);
+                    return;
+                }
+                const bool turnover = o.text == "max_turnover";
+                for (const Node &other : program.overlays)
+                {
+                    const std::string &name = other.text;
+                    const bool moves = name == "overlapping" || ((name == "volatility_cap" || name == "risk_contribution_cap") &&
+                                                                 other.argument("action").text == "redistribute");
+                    const bool trades = name == "target_volatility" || name == "volatility_managed" || name == "risk_managed" || name == "volatility_cap" ||
+                                        name == "risk_contribution_cap" || name == "max_gross";
+                    if (moves || (turnover && trades))
+                    {
+                        error(o.at, o.text + " does not go with " + name + ", which " + (turnover ? "changes what is traded" : "moves weight between the sectors") +
+                                        " after the optimisation");
+                    }
+                }
+                const Node &drift = program.schedule.argument("drift");
+                if (turnover && !drift.is_none() && drift.argument("action").text != "reestimate")
+                {
+                    error(drift.at, "a drift band that trades back to the target could trade more than max_turnover: write action=reestimate");
+                }
+            }
+
             void domain(const Program &program)
             {
                 const Node &portfolio = program.portfolio;
@@ -1744,11 +1794,11 @@ namespace quantBacktest::script
                         const std::string &to = o.argument("to").text;
                         const std::string &p = portfolio.text;
                         const bool signal = p == "rank_weights" || p == "proportional" || (p == "long_short" && !portfolio.argument("short").is_none());
-                        if (p == "minimum_variance")
+                        if (p == "minimum_variance" || p == "mean_variance")
                         {
                             if (to != "beta")
                             {
-                                error(o.at, "a minimum-variance portfolio invests 100%: it can be beta neutral, not " + to + " neutral");
+                                error(o.at, std::string("a ") + (p == "minimum_variance" ? "minimum" : "mean") + "-variance portfolio invests 100%: it can be beta neutral, not " + to + " neutral");
                             }
                         }
                         else if (p == "long_short" && portfolio.argument("short").is_none())
@@ -1757,8 +1807,8 @@ namespace quantBacktest::script
                         }
                         else if (!signal)
                         {
-                            error(o.at, p + " cannot be made neutral: only long_short with a short leg, rank_weights, proportional, or minimum_variance for "
-                                            "the beta");
+                            error(o.at, p + " cannot be made neutral: only long_short with a short leg, rank_weights, proportional, or minimum_variance and "
+                                            "mean_variance for the beta");
                         }
                         continue;
                     }
@@ -1768,15 +1818,20 @@ namespace quantBacktest::script
                         {
                             error(o.at, "risk parity takes no bounds: a bounded portfolio does not have equal risk contributions");
                         }
-                        else if ((portfolio.text == "minimum_variance" || portfolio.text == "maximum_sharpe") && portfolio.argument("max_weight").number != 1.0)
+                        else if (is_optimised(portfolio.text) && portfolio.argument("max_weight").number != 1.0)
                         {
                             error(o.at, "the maximum weight is given twice: in the portfolio and in this overlay");
                         }
-                        else if ((portfolio.text == "minimum_variance" || portfolio.text == "maximum_sharpe") &&
+                        else if (is_optimised(portfolio.text) &&
                                  portfolio.argument("min_weight").number > o.argument("maximum").number)
                         {
                             error(o.argument("maximum").at, "the maximum weight is below the minimum weight of the portfolio");
                         }
+                        continue;
+                    }
+                    if (o.text == "sector_limits" || o.text == "max_turnover")
+                    {
+                        constraint(program, o);
                         continue;
                     }
                     if (o.text != "target_volatility" && o.text != "volatility_cap" && o.text != "risk_contribution_cap")
@@ -1795,7 +1850,7 @@ namespace quantBacktest::script
                         error(e.at, "the window of the estimator is longer than the estimation window of the portfolio (" +
                                         numberText(portfolio.argument("window").number) + "d)");
                     }
-                    const bool shorts = ((portfolio.text == "minimum_variance" || portfolio.text == "maximum_sharpe") && portfolio.argument("min_weight").number < 0.0) ||
+                    const bool shorts = (is_optimised(portfolio.text) && portfolio.argument("min_weight").number < 0.0) ||
                                         portfolio.text == "rank_weights" || portfolio.text == "proportional" || portfolio.text == "betting_against_beta" ||
                                         portfolio.text == "ts_momentum" || (portfolio.text == "long_short" && !portfolio.argument("short").is_none());
                     if (o.text != "target_volatility" && (o.text == "risk_contribution_cap" || o.argument("action").text == "redistribute") && shorts)

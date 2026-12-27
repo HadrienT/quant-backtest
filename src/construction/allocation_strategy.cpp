@@ -1,5 +1,6 @@
 #include "quantBacktest/construction/allocation_strategy.hpp"
 
+#include "quantBacktest/construction/black_litterman.hpp"
 #include "quantBacktest/construction/covariance.hpp"
 #include "quantBacktest/construction/optimizer.hpp"
 #include "quantBacktest/costs/cost_model.hpp"
@@ -28,6 +29,10 @@ namespace quantBacktest
                     return "maximum Sharpe ratio";
                 case AllocationMethod::RiskParity:
                     return "risk parity (equal risk contribution)";
+                case AllocationMethod::MeanVariance:
+                    return "mean-variance portfolio of the alphas of a signal";
+                case AllocationMethod::BlackLitterman:
+                    return "Black-Litterman portfolio (1992)";
                 case AllocationMethod::LongShort:
                     return "legs chosen on a score (Jegadeesh and Titman 1993)";
                 case AllocationMethod::RankWeights:
@@ -46,6 +51,18 @@ namespace quantBacktest
         {
             return method == AllocationMethod::LongShort || method == AllocationMethod::RankWeights || method == AllocationMethod::Proportional ||
                    method == AllocationMethod::TimeSeries;
+        }
+
+        // The portfolio reads the alphas of a script.
+        bool usesAlpha(AllocationMethod method)
+        {
+            return method == AllocationMethod::MeanVariance || method == AllocationMethod::BlackLitterman;
+        }
+
+        // A quadratic program, which can hold constraints.
+        bool isOptimised(AllocationMethod method)
+        {
+            return method == AllocationMethod::MinimumVariance || method == AllocationMethod::MaximumSharpe || usesAlpha(method);
         }
 
         const char *weightingName(LegWeighting weighting)
@@ -216,6 +233,59 @@ namespace quantBacktest
         {
             throw Error("a signal portfolio takes no minimum weight: its legs give the signs");
         }
+        if (usesAlpha(config.method))
+        {
+            if (!config.selection)
+            {
+                throw Error("expected returns from a signal need the alphas of a strategy script");
+            }
+            if (!(config.risk_aversion > 0.0) || !std::isfinite(config.risk_aversion))
+            {
+                throw Error("the risk aversion must be positive");
+            }
+            if (config.method == AllocationMethod::BlackLitterman && !(config.confidence > 0.0 && config.confidence <= 1.0))
+            {
+                throw Error("the confidence in the views must be above 0 % and at most 100 %");
+            }
+        }
+        if ((config.sector_limits || config.max_turnover) && !isOptimised(config.method))
+        {
+            throw Error(std::string("a limit on the sectors or on the turnover is a constraint of an optimisation: a ") + methodName(config.method) +
+                        " portfolio has none");
+        }
+        if (config.sector_limits)
+        {
+            const SectorLimits &limits = *config.sector_limits;
+            if (!limits.minimum && !limits.maximum)
+            {
+                throw Error("a limit on the sectors needs a minimum or a maximum");
+            }
+            if ((limits.minimum && !std::isfinite(*limits.minimum)) || (limits.maximum && !std::isfinite(*limits.maximum)) ||
+                (limits.minimum && limits.maximum && *limits.minimum > *limits.maximum))
+            {
+                throw Error("the limits on the weight of a sector must be finite, the minimum at most the maximum");
+            }
+            const RebalancePolicy &p = config.rebalancing;
+            if (config.cohorts != 1 || (p.volatility_cap && p.volatility_cap->action == CapAction::Redistribute) ||
+                (p.risk_contribution_cap && p.risk_contribution_cap->action == CapAction::Redistribute))
+            {
+                throw Error("a limit on the sectors does not go with overlapping portfolios or with a cap that redistributes weight: they would move weight "
+                            "between the sectors after the optimisation");
+            }
+        }
+        if (config.max_turnover)
+        {
+            if (!(*config.max_turnover > 0.0) || !std::isfinite(*config.max_turnover))
+            {
+                throw Error("the largest turnover of a rebalancing must be positive");
+            }
+            const RebalancePolicy &p = config.rebalancing;
+            if (p.has_risk_rules() || p.realized_scaling || config.max_gross || config.cohorts != 1 || (p.drift && p.drift->action != DriftAction::Reestimate))
+            {
+                throw Error("a limit on the turnover does not go with a volatility rule, a risk-contribution cap, a gross limit, overlapping portfolios or a "
+                            "drift band that trades back to the target: they would trade more, after the optimisation");
+            }
+        }
         if (config.max_gross && !(*config.max_gross > 0.0))
         {
             throw Error("the largest gross exposure must be positive");
@@ -264,16 +334,16 @@ namespace quantBacktest
         const Neutrality &neutral = config.neutral;
         if (neutral.any())
         {
-            if (config.method == AllocationMethod::MinimumVariance)
+            if (config.method == AllocationMethod::MinimumVariance || config.method == AllocationMethod::MeanVariance)
             {
                 if (neutral.dollar || !neutral.sectors.empty())
                 {
-                    throw Error("a minimum-variance portfolio invests 100 %: it cannot be dollar or sector neutral, only beta neutral");
+                    throw Error("an optimised portfolio invests 100 %: it cannot be dollar or sector neutral, only beta neutral");
                 }
             }
             else if (!isSignal(config.method))
             {
-                throw Error(std::string("a ") + methodName(config.method) + " portfolio cannot be made neutral: only a signal portfolio or a minimum-variance one");
+                throw Error(std::string("a ") + methodName(config.method) + " portfolio cannot be made neutral: only a signal portfolio, a minimum-variance or a mean-variance one");
             }
             else if (config.method == AllocationMethod::LongShort && !config.short_leg)
             {
@@ -334,6 +404,21 @@ namespace quantBacktest
         {
             text += ", expected excess returns equal to their mean over the window";
         }
+        if (usesAlpha(config_.method))
+        {
+            char aversion[160];
+            if (config_.method == AllocationMethod::BlackLitterman)
+            {
+                std::snprintf(aversion, sizeof(aversion),
+                              ", expected excess returns of the market portfolio at a risk aversion of %g, moved by the alphas with a confidence of %g %%",
+                              config_.risk_aversion, 100.0 * config_.confidence);
+            }
+            else
+            {
+                std::snprintf(aversion, sizeof(aversion), ", expected excess returns equal to the alphas, risk aversion of %g", config_.risk_aversion);
+            }
+            text += aversion;
+        }
         text += config_.expanding
                     ? ", estimated on every daily return up to the decision day (at least " + std::to_string(config_.lookback) + ")"
                     : ", estimated on the " + std::to_string(config_.lookback) + " daily returns that end on the decision day";
@@ -370,6 +455,29 @@ namespace quantBacktest
             }
             text += isSignal(config_.method) ? ", made " + what + " neutral by the nearest portfolio with the same legs and gross exposure"
                                              : ", " + what + " neutral as a constraint of the optimisation";
+        }
+        if (config_.sector_limits)
+        {
+            const SectorLimits &limits = *config_.sector_limits;
+            char sector[128];
+            if (limits.minimum && limits.maximum)
+            {
+                std::snprintf(sector, sizeof(sector), ", each sector between %g %% and %g %%", 100.0 * *limits.minimum, 100.0 * *limits.maximum);
+            }
+            else
+            {
+                std::snprintf(sector, sizeof(sector), ", each sector at %s %g %%", limits.maximum ? "most" : "least",
+                              100.0 * (limits.maximum ? *limits.maximum : *limits.minimum));
+            }
+            text += sector;
+        }
+        if (config_.max_turnover)
+        {
+            char turnover[160];
+            std::snprintf(turnover, sizeof(turnover), ", a one-way turnover of at most %g %% per rebalancing once something is held, as a constraint of the "
+                                                      "optimisation",
+                          100.0 * *config_.max_turnover);
+            text += turnover;
         }
         if (config_.leg_beta)
         {
@@ -750,7 +858,7 @@ namespace quantBacktest
             // read (issue #69).
             day.sectors = market.table_row<std::int64_t>(neutral.sectors, t, -1, neutral.sectors_by_date);
         }
-        if (isSignal(config_.method) || config_.neutral.beta)
+        if (isSignal(config_.method) || usesAlpha(config_.method) || config_.neutral.beta)
         {
             std::vector<std::uint8_t> flags(assets, 0);
             for (const Index i : eligible)
@@ -767,6 +875,20 @@ namespace quantBacktest
                 // An asset whose beta is not known is not held.
                 std::erase_if(eligible, [&](Index i)
                               { return std::isnan(day.beta[i]); });
+            }
+            if (usesAlpha(config_.method))
+            {
+                // An asset without an alpha is not held; around the market
+                // portfolio it is one without a view, and an asset whose
+                // market value is not known is not held.
+                const bool market_ = config_.method == AllocationMethod::BlackLitterman;
+                std::erase_if(eligible, [&](Index i)
+                              { return market_ ? !(day.market[i] > 0.0) : std::isnan(day.score[i]); });
+                if (eligible.empty())
+                {
+                    throw Undefined(std::string("no asset that can be held has ") + (market_ ? "a market value" : "an alpha") + " on " +
+                                    format_date(market.date(t)));
+                }
             }
         }
         const Index n = eligible.size();
@@ -812,8 +934,6 @@ namespace quantBacktest
             }
         }
         const MatrixView returnsView{returns.data(), window, n};
-        const std::vector<Real> lower(n, config_.min_weight);
-        const std::vector<Real> upper(n, config_.max_weight);
 
         std::vector<Real> weights;
         Real shrinkage = 0.0;
@@ -843,30 +963,9 @@ namespace quantBacktest
             shrinkage = covariance.shrinkage;
             try
             {
-                switch (config_.method)
-                {
-                    case AllocationMethod::MinimumVariance:
-                        if (config_.neutral.beta)
-                        {
-                            std::vector<Real> beta(n);
-                            for (Index j = 0; j < n; ++j)
-                            {
-                                beta[j] = day.beta[eligible[j]];
-                            }
-                            weights = minimum_variance(covariance.view(), lower, upper, {beta.data(), 1, n}, std::vector<Real>{0.0});
-                        }
-                        else
-                        {
-                            weights = minimum_variance(covariance.view(), lower, upper);
-                        }
-                        break;
-                    case AllocationMethod::MaximumSharpe:
-                        weights = maximum_sharpe(covariance.view(), mean_returns({excess.data(), window, n}), lower, upper);
-                        break;
-                    default:
-                        weights = risk_parity(covariance.view());
-                        break;
-                }
+                weights = config_.method == AllocationMethod::RiskParity
+                              ? risk_parity(covariance.view())
+                              : optimised(market, covariance.view(), mean_returns({excess.data(), window, n}), day, eligible);
             }
             catch (const Error &error)
             {
@@ -973,6 +1072,147 @@ namespace quantBacktest
         }
         target_ = target;
         emit(market, decision, std::move(target), false, std::move(reasons), sharpe, shrinkage, n);
+    }
+
+    // The optimised portfolios, every constraint inside the problem.
+    std::vector<Real> AllocationStrategy::optimised(const MarketView &market, MatrixView covariance, std::span<const Real> meanExcess, const SignalDay &day,
+                                                    std::span<const Index> eligible) const
+    {
+        const Index t = market.day();
+        const Index n = eligible.size();
+        const std::vector<Real> lower(n, config_.min_weight);
+        const std::vector<Real> upper(n, config_.max_weight);
+        PortfolioConstraints constraints;
+        constraints.lower = lower;
+        constraints.upper = upper;
+
+        std::vector<Real> beta;
+        const std::vector<Real> zero(1, 0.0);
+        if (config_.neutral.beta)
+        {
+            for (const Index i : eligible)
+            {
+                beta.push_back(day.beta[i]);
+            }
+            constraints.exposures = {beta.data(), 1, n};
+            constraints.values = zero;
+        }
+
+        std::vector<Real> rows;
+        std::vector<Real> atMost;
+        if (config_.sector_limits)
+        {
+            const SectorLimits &limits = *config_.sector_limits;
+            // The classification of the decision day.
+            const std::vector<std::int64_t> sectors = market.table_row<std::int64_t>(limits.sectors, t, -1, limits.sectors_by_date);
+            std::vector<std::int64_t> groups;
+            for (const Index i : eligible)
+            {
+                if (sectors[i] >= 0)
+                {
+                    groups.push_back(sectors[i]);
+                }
+            }
+            std::sort(groups.begin(), groups.end());
+            groups.erase(std::unique(groups.begin(), groups.end()), groups.end());
+            const auto limit = [&](std::int64_t group, Real sign, Real value)
+            {
+                for (const Index i : eligible)
+                {
+                    rows.push_back(sectors[i] == group ? sign : 0.0);
+                }
+                atMost.push_back(sign * value);
+            };
+            for (const std::int64_t g : groups)
+            {
+                if (limits.maximum)
+                {
+                    limit(g, 1.0, *limits.maximum);
+                }
+                if (limits.minimum)
+                {
+                    limit(g, -1.0, *limits.minimum);
+                }
+            }
+            if (!atMost.empty())
+            {
+                constraints.limits = {rows.data(), atMost.size(), n};
+                constraints.at_most = atMost;
+            }
+        }
+
+        std::vector<Real> from;
+        if (config_.max_turnover && std::any_of(held_.begin(), held_.end(), [](Real w)
+                                                { return w != 0.0; }))
+        {
+            // What can no longer be held is sold, and counts.
+            Real sold = 0.0;
+            for (const Real w : held_)
+            {
+                sold += std::abs(w);
+            }
+            for (const Index i : eligible)
+            {
+                from.push_back(held_[i]);
+                sold -= std::abs(held_[i]);
+            }
+            if (std::isnan(sold))
+            {
+                throw Undefined("the turnover cannot be limited: a position held has no price");
+            }
+            const Real rest = 2.0 * *config_.max_turnover - std::max(sold, 0.0);
+            if (rest < 0.0)
+            {
+                throw Undefined("the assets held that must be sold are more than the largest turnover allows");
+            }
+            constraints.trades = TradeLimit{from, rest};
+        }
+
+        switch (config_.method)
+        {
+            case AllocationMethod::MaximumSharpe:
+                return maximum_sharpe(covariance, meanExcess, constraints);
+            case AllocationMethod::MeanVariance:
+            {
+                // Annualised alphas on a daily covariance: the utility a'w -
+                // (lambda / 2) w' (periods x Sigma) w, divided by lambda x
+                // periods.
+                std::vector<Real> linear(n);
+                for (Index j = 0; j < n; ++j)
+                {
+                    linear[j] = day.score[eligible[j]] / (config_.risk_aversion * config_.periods_per_year);
+                }
+                return mean_variance(covariance, linear, constraints);
+            }
+            case AllocationMethod::BlackLitterman:
+            {
+                std::vector<Real> weight(n);
+                std::vector<Real> alpha(n);
+                Real total = 0.0;
+                for (Index j = 0; j < n; ++j)
+                {
+                    weight[j] = day.market[eligible[j]];
+                    alpha[j] = day.score[eligible[j]] / config_.periods_per_year;
+                    total += weight[j];
+                }
+                for (Real &w : weight)
+                {
+                    w /= total;
+                }
+                std::vector<Real> linear = black_litterman(covariance, weight, alpha, config_.risk_aversion, config_.confidence);
+                for (Real &x : linear)
+                {
+                    x /= config_.risk_aversion;
+                }
+                return mean_variance(covariance, linear, constraints);
+            }
+            default:
+                if (config_.neutral.beta && constraints.limits.empty() && !constraints.trades)
+                {
+                    return minimum_variance(covariance, lower, upper, constraints.exposures, constraints.values);
+                }
+                return mean_variance(covariance, {}, constraints);
+        }
     }
 
     std::vector<Real> AllocationStrategy::signalWeights(const SignalDay &day, std::span<const Index> eligible) const
@@ -1530,6 +1770,8 @@ namespace quantBacktest
             equal.short_leg = false;
             equal.neutral = Neutrality{};
             equal.max_gross.reset();
+            equal.sector_limits.reset();
+            equal.max_turnover.reset();
             equal.leg_beta.reset();
             equal.cohorts = 1;
             equal.band.reset();

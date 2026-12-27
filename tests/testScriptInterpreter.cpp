@@ -265,6 +265,7 @@ namespace quantBacktest::script
                 {"low_volatility", {"low_volatility(21d)", Type::Cross}},
                 {"market_equity", {"market_equity(lag=1m)", Type::Cross}},
                 {"value", {"value(5d)", Type::Cross}},
+                {"grinold_alpha", {"grinold_alpha(return(1m), ic=0.05, horizon=21d, volatility=residual_volatility([\"mkt_rf\"], 40d))", Type::Cross}},
                 {"profitability", {"profitability()", Type::Cross}},
                 {"carry", {"carry()", Type::Cross}},
                 {"low_idiosyncratic_volatility", {"low_idiosyncratic_volatility([\"mkt_rf\", \"smb\"], 30d)", Type::Cross}},
@@ -1094,6 +1095,139 @@ namespace quantBacktest::script
         EXPECT_THROW(script::plan(run.program, wrong.data(), market.assets, market.dates, 252.0), Error);
     }
 
+    // B21: Grinold's alpha is IC x volatility x z-score over one horizon, here
+    // annualised.
+    TEST(ScriptInterpreter, GrinoldAlphaByHand)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(200, 9, 61);
+        const Tables tables = makeTables(market, 62);
+        const Program p = compiled("strategy \"t\"\nuniverse all\nschedule rebalance monthly\nsignal r = return(1m)\nsignal v = volatility(63d)\n"
+                                   "signal a = grinold_alpha(r, ic=0.04, horizon=21d, volatility=v)\nportfolio mean_variance(a, risk_aversion=3, window=63d)\n");
+        const MarketData data = market.data();
+        const EventIndex events(data);
+        const MarketView view(data, events, 150);
+        const std::vector<Real> r = evaluate(p, "r", view, tables.data(), 252.0);
+        const std::vector<Real> v = evaluate(p, "v", view, tables.data(), 252.0);
+        const std::vector<Real> a = evaluate(p, "a", view, tables.data(), 252.0);
+        Real mean = 0.0;
+        Real squares = 0.0;
+        for (const Real x : r)
+        {
+            mean += x / 9.0;
+        }
+        for (const Real x : r)
+        {
+            squares += (x - mean) * (x - mean);
+        }
+        for (Index i = 0; i < 9; ++i)
+        {
+            EXPECT_NEAR(a[i], 0.04 * v[i] * (r[i] - mean) / std::sqrt(squares / 8.0) * std::sqrt(12.0), 1e-15);
+        }
+    }
+
+    // B21: without a view, and without a limit that binds, the Black-Litterman
+    // portfolio is the market portfolio; with views, it leaves it for the
+    // assets of positive alpha.
+    TEST(ScriptInterpreter, BlackLittermanWithoutViewsHoldsTheMarket)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(300, 12, 71);
+        const Tables tables = makeTables(market, 72);
+        const std::string head = "strategy \"t\"\nuniverse all\nschedule rebalance monthly\nsignal m = market_equity()\n";
+        const std::string tail = ", market=m, risk_aversion=2.5, confidence=50%, window=63d)\n";
+        const ShortRun none = runShort(market, tables, head + "signal a = where(price(), min_price(1e9))\nportfolio black_litterman(a" + tail);
+        const ShortRun views = runShort(market, tables,
+                                        head + "signal a = grinold_alpha(return(1m), ic=0.05, horizon=21d, volatility=volatility(63d))\n"
+                                               "portfolio black_litterman(a" +
+                                            tail);
+        ASSERT_GT(none.history.size(), 5u);
+        ASSERT_EQ(none.history.size(), views.history.size());
+        const MarketData data = market.data();
+        const EventIndex events(data);
+        for (Index k = 0; k < none.history.size(); ++k)
+        {
+            const MarketView view(data, events, dayOf(market, none.history[k].date));
+            const std::vector<Real> m = evaluate(none.program, "m", view, tables.data(), 252.0);
+            const std::vector<Real> a = evaluate(views.program, "a", view, tables.data(), 252.0);
+            Real total = 0.0;
+            for (const Real x : m)
+            {
+                total += std::isnan(x) ? 0.0 : x;
+            }
+            Real tilt = 0.0;
+            for (Index i = 0; i < market.assets; ++i)
+            {
+                const Real weight = std::isnan(m[i]) ? 0.0 : m[i] / total;
+                EXPECT_NEAR(none.history[k].weights[i], weight, 1e-10);
+                tilt += std::isnan(a[i]) || std::isnan(m[i]) ? 0.0 : a[i] * (views.history[k].weights[i] - weight);
+            }
+            EXPECT_GT(tilt, 0.0);
+        }
+    }
+
+    // B21: at every rebalancing of a run, each sector is within its limits and
+    // the trades from what is held at the close are within theirs, for each
+    // optimised portfolio, with sectors that move.
+    TEST(ScriptInterpreter, TheLimitsHoldAtEveryRebalancing)
+    {
+        const testing::SyntheticMarket market = testing::makeMarket(400, 12, 81);
+        const Tables tables = withMovingSectors(makeTables(market, 82), market.days, market.assets);
+        const std::string alpha = "signal a = grinold_alpha(return(1m), ic=0.1, horizon=5d, volatility=volatility(63d))\n";
+        for (const std::string &portfolio :
+             {std::string("portfolio minimum_variance(window=63d)\n"), std::string("portfolio maximum_sharpe(window=63d)\n"),
+              alpha + "portfolio mean_variance(a, risk_aversion=5, window=63d)\n",
+              alpha + "portfolio black_litterman(a, market=market_equity(), risk_aversion=2.5, confidence=80%, window=63d)\n"})
+        {
+            const std::string script = "strategy \"t\"\nuniverse all\nschedule rebalance weekly\n" + portfolio;
+            const std::string limits = "overlay sector_limits(sector, minimum=10%, maximum=50%), max_turnover(15%)\non_undefined hold\n";
+            const auto run = [&](const std::string &text)
+            {
+                CheckOptions options;
+                const Program program = compiled(text, options);
+                const MarketData data = market.data();
+                const ScriptPlan plan = script::plan(program, tables.data(), data.assets, data.dates, 252.0);
+                AllocationStrategy strategy(plan.allocation);
+                const BacktestResult result = run_backtest(data, strategy, backtest(nullptr));
+                return std::make_pair(strategy.history(), result);
+            };
+            const auto [history, result] = run(script + limits);
+            ASSERT_GT(history.size(), 40u) << portfolio;
+            Index capped = 0;
+            Index slowed = 0;
+            for (Index k = 0; k < history.size(); ++k)
+            {
+                const Index day = dayOf(market, history[k].date);
+                std::vector<Real> sector(3, 0.0);
+                Real traded = 0.0;
+                for (Index i = 0; i < market.assets; ++i)
+                {
+                    const Real w = history[k].weights[i];
+                    const std::int64_t g = tables.sectorByDate[day * market.assets + i];
+                    if (g >= 0)
+                    {
+                        sector[static_cast<std::size_t>(g)] += w;
+                    }
+                    traded += 0.5 * std::abs(w - result.shares[day * market.assets + i] * market.close[day * market.assets + i] / result.value[day]);
+                }
+                for (const Real s : sector)
+                {
+                    EXPECT_GE(s, 0.1 - 1e-12) << portfolio;
+                    EXPECT_LE(s, 0.5 + 1e-12) << portfolio;
+                    capped += s > 0.5 - 1e-9 ? 1 : 0;
+                }
+                if (k > 0)
+                {
+                    EXPECT_LE(traded, 0.15 + 1e-12) << portfolio << format_date(history[k].date);
+                    slowed += traded > 0.15 - 1e-9 ? 1 : 0;
+                }
+            }
+            EXPECT_GT(capped, 0u) << portfolio;
+            if (portfolio.find("maximum_sharpe") != std::string::npos)
+            {
+                EXPECT_GT(slowed, 0u);
+            }
+        }
+    }
+
     // A minimum-variance portfolio takes a beta of zero as a constraint, and
     // max_gross scales a portfolio down to its limit.
     TEST(ScriptInterpreter, BetaNeutralMinimumVarianceAndMaximumGross)
@@ -1461,6 +1595,12 @@ namespace quantBacktest::script
             "strategy \"t\"\nuniverse all\nschedule rebalance weekly\nsignal v = volatility(21d)\n"
             "portfolio long_short(v, long=bottom 20%, short=top 20%, weights=rank, window=30d)\n"
             "overlay buy_hold_band(20%, 40%)\n",
+            // Alphas around the market portfolio, with limits on the sectors
+            // and on the turnover, which reads the book (B21).
+            "strategy \"t\"\nuniverse all\nschedule rebalance weekly\n"
+            "signal a = grinold_alpha(return(1m), ic=0.05, horizon=5d, volatility=volatility(30d))\n"
+            "portfolio black_litterman(a, market=market_equity(), risk_aversion=2.5, confidence=50%, window=40d)\n"
+            "overlay sector_limits(by=sector, maximum=45%), max_turnover(15%)\non_undefined hold\n",
             // Factors published 25 days after the end of each batch of 20
             // (issue #68).
             "strategy \"late\"\nuniverse all\nschedule rebalance weekly\nsignal v = volatility(21d)\n"
