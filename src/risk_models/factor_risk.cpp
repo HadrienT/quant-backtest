@@ -979,8 +979,12 @@ namespace quantBacktest
         out.volatility.assign(forecasts * out.portfolios, kNaN);
         out.realized.assign(forecasts * out.portfolios, kNaN);
         out.optimized.assign(forecasts * alphas.count * assets, 0.0);
+        out.specific_contribution.assign(forecasts * out.portfolios, kNaN);
 
         const Index industries = industry_count(market, config.first - config.model.first_forecast(), out.as_of.back());
+        out.factors = 1 + industries + market.style_count;
+        out.exposures.assign(forecasts * out.portfolios * out.factors, kNaN);
+        out.factor_contributions.assign(forecasts * out.portfolios * out.factors, kNaN);
         const Index threads = std::max<Index>(config.threads, 1);
         const Index oldest = config.first + 1 - config.model.first_forecast();
         std::vector<CrossSection> sections(out.as_of.back() + 1 - oldest);
@@ -1033,26 +1037,41 @@ namespace quantBacktest
                 {
                     continue;
                 }
-                out.volatility[f * out.portfolios + p] = portfolio_risk(model, weights).volatility * std::sqrt(static_cast<Real>(config.horizon));
-                out.realized[f * out.portfolios + p] = realized;
+                const Index cell = f * out.portfolios + p;
+                const Real scale = std::sqrt(static_cast<Real>(config.horizon));
+                const PortfolioRisk risk = portfolio_risk(model, weights);
+                out.volatility[cell] = risk.volatility * scale;
+                out.realized[cell] = realized;
+                out.specific_contribution[cell] = risk.specific_contribution * scale;
+                for (Index k = 0; k < out.factors; ++k)
+                {
+                    out.exposures[cell * out.factors + k] = risk.exposures[k];
+                    out.factor_contributions[cell * out.factors + k] = risk.factor_contributions[k] * scale;
+                }
             } });
 
         for (Index p = 0; p < out.portfolios; ++p)
         {
             std::vector<Real> returns;
             std::vector<Real> volatilities;
+            Index idle = 0;
             for (Index f = 0; f < forecasts; ++f)
             {
-                if (!is_missing(out.realized[f * out.portfolios + p]))
+                if (out.volatility[f * out.portfolios + p] == 0.0)
+                {
+                    ++idle;
+                }
+                else if (!is_missing(out.realized[f * out.portfolios + p]))
                 {
                     returns.push_back(out.realized[f * out.portfolios + p]);
                     volatilities.push_back(out.volatility[f * out.portfolios + p]);
                 }
             }
-            out.omitted.push_back(forecasts - returns.size());
+            out.idle.push_back(idle);
+            out.omitted.push_back(forecasts - returns.size() - idle);
             if (returns.size() < kMinimumBiasPeriods || returns.size() <= config.bias.newey_west_lags)
             {
-                throw Error("test portfolio " + std::to_string(p) + " has too few forecasts: it holds assets without a model or without a return");
+                throw Error("test portfolio " + std::to_string(p) + " has too few forecasts: it holds nothing, or assets without a model or without a return");
             }
             out.bias.push_back(bias_statistic(returns, volatilities, config.bias));
         }

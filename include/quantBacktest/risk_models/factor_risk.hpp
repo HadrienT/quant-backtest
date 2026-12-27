@@ -229,8 +229,18 @@ namespace quantBacktest
         /// the portfolio holds an asset not covered or without a return.
         std::vector<Real> volatility;
         std::vector<Real> realized;
-        /// Per portfolio: the forecasts left out for that reason.
+        /// The decomposition of each of these volatilities, as in
+        /// `PortfolioRisk`: forecasts x portfolios x factors, and forecasts x
+        /// portfolios. NaN where the volatility is.
+        Index factors = 0;
+        std::vector<Real> exposures;
+        std::vector<Real> factor_contributions;
+        std::vector<Real> specific_contribution;
+        /// Per portfolio: the forecasts left out for that reason, and those of
+        /// a portfolio that held nothing. The volatility of the latter is zero
+        /// and the bias statistic does not count them.
         std::vector<Index> omitted;
+        std::vector<Index> idle;
         std::vector<Estimate> bias;
         /// Weights of the optimized portfolios: forecasts x portfolios x
         /// assets.

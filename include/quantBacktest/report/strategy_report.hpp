@@ -80,6 +80,28 @@ namespace quantBacktest
     /// each time. The caller may pass its own instead.
     std::vector<NamedWindow> reference_crises();
 
+    /// The ex-ante risk of the run by a factor risk model (ADR-025), computed
+    /// by the caller on the holdings of the run (`factor_risk_backtest`).
+    struct FactorRiskPath
+    {
+        /// Dates of the forecasts, among those of the run. A forecast is made
+        /// at the close and covers one period.
+        std::vector<Date> dates;
+        /// Per period, not annualised: NaN where the model does not cover the
+        /// book, 0 where the book holds nothing.
+        std::vector<Real> volatility;
+        /// One row per date: the exposure to each factor, and its contribution
+        /// to the volatility. The factors are the market, `industries`
+        /// industries, then the styles.
+        std::vector<Real> exposures;
+        std::vector<Real> factor_contributions;
+        std::vector<Real> specific_contribution;
+        Index industries = 0;
+        std::vector<std::string> factor_names;
+        Estimate bias;
+        std::string convention;
+    };
+
     /// What the report reads. Every series is aligned with `dates`, the
     /// dates of the run; a per-period series (rates, returns) holds at t the
     /// value of the period that ends on dates[t], and its first entry is not
@@ -113,6 +135,9 @@ namespace quantBacktest
         /// intervals must be at the confidence level of the report.
         const CapacityCurve *capacity = nullptr;
         const CostSensitivity *cost_sensitivity = nullptr;
+        /// The ex-ante risk of the book, or null. Its bias statistic must be at
+        /// the confidence level of the report.
+        const FactorRiskPath *factor_risk = nullptr;
         /// Factor returns, one row per date and one column per factor
         /// (excess or long-short returns), with their names. `market_factor`
         /// is the column of the market excess return, for the timing

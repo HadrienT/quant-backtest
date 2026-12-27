@@ -41,7 +41,8 @@ Modules present: `core/`, `data/`, `quality/`, `costs/`, `engine/`, `metrics/`, 
 - `hedging_backtest()`, `fit_minimum_variance_delta()`;
 - `var_backtest()`, `pla_test()`, `desk_backtest()`;
 - `factor_risk_model()`, `factor_risk_backtest()`, `bias_statistic()`, a factor risk model of equities
-  and its test (B20).
+  and its test, and `strategy_factor_risk()`, the ex-ante risk of the book of a run, which
+  `strategy_report(factor_risk=...)` lays out (B20).
 
 Their shape is in §5 of [`docs/contract.md`](docs/contract.md). A strategy is C++ or a script that the
 C++ engine checks and runs: the wheel does not accept weights computed on the Python side, which
