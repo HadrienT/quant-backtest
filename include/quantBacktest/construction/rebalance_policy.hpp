@@ -1,6 +1,7 @@
 #ifndef QUANTBACKTEST_CONSTRUCTION_REBALANCE_POLICY_HPP
 #define QUANTBACKTEST_CONSTRUCTION_REBALANCE_POLICY_HPP
 
+#include "quantBacktest/core/error.hpp"
 #include "quantBacktest/core/types.hpp"
 #include "quantBacktest/data/market_data.hpp"
 
@@ -291,13 +292,22 @@ namespace quantBacktest
     /// Receivers are the positive weights whose `receives` flag is set.
     Real redistribute(std::span<Real> weights, Real freed, std::span<const std::uint8_t> receives, Real upper);
 
+    /// Fewer than 1 / maximum positions: no portfolio of them respects the
+    /// risk-contribution cap.
+    class TooFewPositions : public Error
+    {
+      public:
+        explicit TooFewPositions(const std::string &message)
+            : Error(message) {}
+    };
+
     /// Brings every share of the variance above `maximum` back to it, the
     /// weight taken away going where `action` says, to the assets whose
     /// `receives` flag is set (all of them when it is empty); long weights
     /// only. The causes are appended to `reasons` (asset indices taken from
-    /// `assets`). Throws when it cannot be met: fewer than 1 / maximum
-    /// positive weights (the shares sum to one, whatever goes to cash), or no
-    /// convergence.
+    /// `assets`). Throws `TooFewPositions` with fewer than 1 / maximum
+    /// positive weights (the shares sum to one, whatever goes to cash), and
+    /// an `Error` when it does not converge.
     void cap_risk_contributions(std::span<Real> weights, std::span<const Real> covariance, Real maximum, CapAction action, Real upper,
                                 std::span<const std::uint8_t> receives, std::span<const Index> assets, std::vector<RebalanceReason> *reasons);
 

@@ -406,6 +406,58 @@ portfolio long_short(s, long=top 20%, window=21d)
     assert decision["rebalances"]
 
 
+@pytest.mark.parametrize(
+    "rules",
+    [
+        "schedule rebalance monthly, drift(absolute=0.05%)",
+        "schedule rebalance none\noverlay volatility_cap(maximum=10%, band=1%)",
+    ],
+)
+def test_an_asset_that_left_the_universe_is_never_bought_by_a_trigger(rules):
+    """Issue #110: the run stopped on the first trigger."""
+    dates, close, *_ = market(days=700, assets=20, seed=1)
+    members = np.ones(close.shape, dtype=bool)
+    members[120:200, 0] = False
+    schedule, *overlay = rules.split("\n")
+    script = "\n".join(
+        [
+            'strategy "t"',
+            "universe members",
+            schedule,
+            "portfolio equal_weight(window=63d)",
+            *overlay,
+        ]
+    )
+    result = qb.run_strategy(
+        script, dates, close, initial_capital=1e6, universes={"members": members}
+    )
+    shares = result["equal_weight"]["shares"][:, 0]
+    assert shares[119] > 0.0
+    # Sold in the end, and never bought while it is outside.
+    assert (np.diff(shares[120:200]) <= 0.0).all()
+
+
+def test_the_equal_weight_comparison_waits_for_enough_assets_for_the_risk_cap():
+    """Issue #111: three assets cannot respect a cap of 30 %."""
+    dates, close, *_ = market(days=700, assets=20, seed=1)
+    late = np.ones(close.shape, dtype=bool)
+    late[:150, 3:] = False
+    script = """strategy "t"
+universe late
+schedule rebalance monthly
+signal s = momentum(12m, 0d)
+portfolio long_short(s, long=top 20%, window=63d)
+overlay risk_contribution_cap(maximum=30%, band=0%)
+"""
+    result = qb.run_strategy(
+        script, dates, close, initial_capital=1e6, universes={"late": late}
+    )
+    held = (result["equal_weight"]["shares"] != 0.0).sum(axis=1)
+    start = int(np.flatnonzero(held)[0])
+    assert 150 < start <= 150 + 24
+    assert (held[start:] == 20).all()
+
+
 def test_a_neutral_long_short_portfolio_has_no_net_weight_and_no_beta():
     dates, close, *_ = market(assets=24, seed=3)
     rng = np.random.default_rng(4)
