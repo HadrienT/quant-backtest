@@ -482,9 +482,10 @@ namespace quantBacktest
                     const Real next = std::max((out.observed(i) - others) / kept(i), 0.0);
                     settled = settled && std::abs(next - out.variance(i)) <= 1e-9 * std::max(out.observed(i), others);
                     // Two assets alone in an industry only tell the sum of
-                    // their variances, and the plain step then swings around
-                    // it for ever; half a step stops there.
-                    out.variance(i) = iteration < 50 ? next : 0.5 * (out.variance(i) + next);
+                    // their variances, and the plain step swings around it for
+                    // ever. Half a step stops the swing; one in ten is enough,
+                    // and does not slow the rest.
+                    out.variance(i) = iteration % 10 != 9 ? next : 0.5 * (out.variance(i) + next);
                 }
                 if (settled)
                 {

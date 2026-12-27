@@ -1193,7 +1193,8 @@ In the last column the volatility of the whole market moves (its logarithm has a
   industry less the market (200 assets, 100 markets), the forecast is 0.994 (0.001) of the volatility of
   that portfolio read with the same half-life, against 1.002 (0.002) without a shock. With a half-life of
   40 for the volatilities it is 0.970 (0.001) against 1.006 (0.003): the correlations, slower, still
-  describe the time before the shock.
+  describe the time before the shock. The largest industry weighs 12 % of these markets on average; the loss
+  is larger when one industry weighs more.
 
 **Set aside.**
 - *Time-series betas on published factors* (Fama-French): one regression per asset, whose betas are noisy
