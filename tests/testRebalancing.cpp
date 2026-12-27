@@ -544,8 +544,8 @@ namespace quantBacktest
     }
 
     // Issue #120: with a cap of one over the number of assets, the only
-    // portfolio is the one of equal risk contributions, and cutting the worst
-    // share again and again gets there slowly.
+    // portfolio is the one of equal risk contributions; cutting the worst share
+    // again and again got there too slowly.
     TEST(RebalanceRiskContribution, ACapOfOneOverTheNumberOfAssetsIsMet)
     {
         constexpr Index n = 20;
@@ -575,19 +575,61 @@ namespace quantBacktest
                 EXPECT_LE(*std::max_element(shares.begin(), shares.end()), 1.0 / n + 1e-8);
                 EXPECT_GT(*std::min_element(w.begin(), w.end()), 0.0);
                 EXPECT_LE(total(w), 1.0 + 1e-12);
-                // The largest one: to cash, no weight goes up, and one of them
-                // is not far from where it started.
+                // The largest one: fully invested when it redistributes; to
+                // cash, no weight goes up and one stays where it was.
                 const std::vector<Real> equal = risk_parity({covariance.data(), n, n});
                 for (Index i = 0; i < n; ++i)
                 {
-                    EXPECT_NEAR(w[i] / total(w), equal[i], 1e-6);
+                    EXPECT_NEAR(w[i] / total(w), equal[i], 1e-9);
+                }
+                if (action == CapAction::Redistribute)
+                {
+                    EXPECT_NEAR(total(w), 1.0, 1e-12);
                 }
                 if (action == CapAction::ToCash)
                 {
-                    EXPECT_NEAR(*std::max_element(w.begin(), w.end()), 1.0 / n, 1e-3 / n);
+                    EXPECT_NEAR(*std::max_element(w.begin(), w.end()), 1.0 / n, 1e-12);
                 }
             }
         }
+    }
+
+    // A cap well above 1 / n whose cuts are slow, because of a hedge between
+    // the assets: the result keeps nearly all of what the cuts would.
+    TEST(RebalanceRiskContribution, SlowCutsKeepWhatTheCapAllows)
+    {
+        std::vector<Real> covariance{150, 74, -4, 74, 206, -3, -4, -3, 6};
+        for (Real &x : covariance)
+        {
+            x *= 1e-6;
+        }
+        const std::vector<Index> assets{0, 1, 2};
+        std::vector<Real> w(3, 1.0 / 3.0);
+        std::vector<RebalanceReason> reasons;
+        cap_risk_contributions(w, covariance, 0.5, CapAction::ToCash, 1.0, {}, assets, &reasons);
+        const std::vector<Real> shares = risk_contributions({covariance.data(), 3, 3}, w);
+        EXPECT_LE(*std::max_element(shares.begin(), shares.end()), 0.5 + 1e-9);
+        EXPECT_GT(total(w), 0.89);
+        EXPECT_LE(*std::max_element(w.begin(), w.end()), 1.0 / 3.0);
+        EXPECT_LE(reasons.size(), 3u);
+    }
+
+    // An asset that may not receive weight, and the upper bound, limit the size
+    // of the portfolio.
+    TEST(RebalanceRiskContribution, ACapOfOneOverTheNumberOfAssetsKeepsTheBounds)
+    {
+        const std::vector<Real> covariance{1e-4, 0, 0, 0, 1e-4, 0, 0, 0, 4e-4};
+        const std::vector<Index> assets{0, 1, 2};
+        const std::vector<std::uint8_t> receives{0, 1, 1};
+        std::vector<Real> w{0.2, 0.3, 0.5};
+        cap_risk_contributions(w, covariance, 1.0 / 3.0, CapAction::Redistribute, 1.0, receives, assets, nullptr);
+        EXPECT_NEAR(w[0], 0.2, 1e-9);
+        EXPECT_NEAR(w[1], 0.2, 1e-9);
+        EXPECT_NEAR(w[2], 0.1, 1e-9);
+        w = {0.2, 0.3, 0.5};
+        cap_risk_contributions(w, covariance, 1.0 / 3.0, CapAction::Redistribute, 0.35, {}, assets, nullptr);
+        EXPECT_NEAR(w[0], 0.35, 1e-9);
+        EXPECT_NEAR(w[2], 0.175, 1e-9);
     }
 
     // ---- An asset that leaves the universe between two estimations ----

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <utility>
 
 namespace quantBacktest
 {
@@ -457,6 +458,56 @@ namespace quantBacktest
         return std::max(freed, Real{0.0});
     }
 
+    // The largest portfolio of equal risk contributions over the positive
+    // weights, each at most its limit and their sum at most that of the
+    // weights. Empty when there is none.
+    static std::vector<Real> equal_risk_within(std::span<const Real> weights, std::span<const Real> covariance, std::span<const Real> limits)
+    {
+        const Index m = weights.size();
+        std::vector<Index> held;
+        Real scale = 0.0;
+        for (Index i = 0; i < m; ++i)
+        {
+            if (weights[i] > 0.0)
+            {
+                held.push_back(i);
+                scale += weights[i];
+            }
+        }
+        const Index n = held.size();
+        if (n == 0)
+        {
+            return {};
+        }
+        std::vector<Real> block(n * n);
+        for (Index a = 0; a < n; ++a)
+        {
+            for (Index b = 0; b < n; ++b)
+            {
+                block[a * n + b] = covariance[held[a] * m + held[b]];
+            }
+        }
+        std::vector<Real> equal;
+        try
+        {
+            equal = risk_parity({block.data(), n, n});
+        }
+        catch (const Error &)
+        {
+            return {};
+        }
+        for (Index a = 0; a < n; ++a)
+        {
+            scale = std::min(scale, limits[held[a]] / equal[a]);
+        }
+        std::vector<Real> out(m, 0.0);
+        for (Index a = 0; a < n; ++a)
+        {
+            out[held[a]] = scale * equal[a];
+        }
+        return out;
+    }
+
     void cap_risk_contributions(std::span<Real> weights, std::span<const Real> covariance, Real maximum, CapAction action, Real upper,
                                 std::span<const std::uint8_t> allowed, std::span<const Index> assets, std::vector<RebalanceReason> *reasons)
     {
@@ -488,6 +539,44 @@ namespace quantBacktest
             std::copy(allowed.begin(), allowed.end(), receives.begin());
         }
         const Real tolerance = 1e-10;
+        const Index before = reasons != nullptr ? reasons->size() : 0;
+        if (static_cast<Real>(positive) * maximum <= 1.0 + 1e-3)
+        {
+            // Every share must be 1 / n, give or take: equal risk
+            // contributions are the only portfolio, up to its size, and the
+            // cuts below would crawl to it (issue #120). The largest size: no
+            // weight above where it started, or above its bound when it may
+            // receive weight, and no more invested than before. Weights that
+            // are only rounding are left to the cuts.
+            const std::vector<Real> shares = risk_contributions(sigma, weights);
+            if (*std::max_element(shares.begin(), shares.end()) <= maximum + tolerance)
+            {
+                return;
+            }
+            const bool rounding = std::any_of(weights.begin(), weights.end(), [](Real w)
+                                              { return w > 0.0 && w < 1e-12; });
+            std::vector<Real> limits(weights.begin(), weights.end());
+            for (Index i = 0; i < m; ++i)
+            {
+                if (action == CapAction::Redistribute && receives[i] != 0 && weights[i] > 0.0)
+                {
+                    limits[i] = std::max(weights[i], upper);
+                }
+            }
+            const std::vector<Real> equal = rounding ? std::vector<Real>{} : equal_risk_within(weights, covariance, limits);
+            if (!equal.empty())
+            {
+                for (Index i = 0; reasons != nullptr && i < m; ++i)
+                {
+                    if (shares[i] > maximum + tolerance)
+                    {
+                        reasons->push_back({RebalanceCause::RiskContribution, assets[i], shares[i], maximum});
+                    }
+                }
+                std::copy(equal.begin(), equal.end(), weights.begin());
+                return;
+            }
+        }
         for (Index pass = 0; pass < 200 * m; ++pass)
         {
             const std::vector<Real> shares = risk_contributions(sigma, weights);
@@ -525,44 +614,59 @@ namespace quantBacktest
             shareAt(lo, trial);
             std::copy(trial.begin(), trial.end(), weights.begin());
         }
-        // Close to 1 / n the cuts still converge, but too slowly (issue #120).
-        // They only go down from here, to equal risk contributions when the
-        // cap is 1 / n: the largest such portfolio below the weights reached.
-        // Its shares are 1 / n, at most the cap, whatever its scale.
-        std::vector<Index> held;
-        for (Index i = 0; i < m; ++i)
-        {
-            if (weights[i] > 0.0)
-            {
-                held.push_back(i);
-            }
-        }
-        const Index n = held.size();
-        std::vector<Real> block(n * n);
-        for (Index a = 0; a < n; ++a)
-        {
-            for (Index b = 0; b < n; ++b)
-            {
-                block[a * n + b] = covariance[held[a] * m + held[b]];
-            }
-        }
-        std::vector<Real> equal;
-        try
-        {
-            equal = risk_parity({block.data(), n, n});
-        }
-        catch (const Error &)
+        // The cuts converge, but too slowly (issue #120): from the weights
+        // reached, go towards equal risk contributions, all below them, only
+        // as far as the cap asks.
+        const std::vector<Real> reached(weights.begin(), weights.end());
+        const std::vector<Real> equal = equal_risk_within(reached, covariance, reached);
+        if (equal.empty() || static_cast<Real>(std::count_if(equal.begin(), equal.end(), [](Real w)
+                                                             { return w > 0.0; })) *
+                                     maximum <
+                                 1.0 - 1e-12)
         {
             throw Error("the risk-contribution cap of " + percent(maximum) + " could not be met");
         }
-        Real scale = std::numeric_limits<Real>::infinity();
-        for (Index a = 0; a < n; ++a)
+        Real lo = 0.0;
+        Real hi = 1.0;
+        std::vector<Real> best = equal;
+        for (int k = 0; k < 60; ++k)
         {
-            scale = std::min(scale, weights[held[a]] / equal[a]);
+            const Real mid = 0.5 * (lo + hi);
+            std::vector<Real> trial(m);
+            for (Index i = 0; i < m; ++i)
+            {
+                trial[i] = reached[i] + mid * (equal[i] - reached[i]);
+            }
+            const std::vector<Real> shares = risk_contributions(sigma, trial);
+            if (*std::max_element(shares.begin(), shares.end()) <= maximum + tolerance)
+            {
+                hi = mid;
+                best = std::move(trial);
+            }
+            else
+            {
+                lo = mid;
+            }
         }
-        for (Index a = 0; a < n; ++a)
+        std::copy(best.begin(), best.end(), weights.begin());
+        if (reasons != nullptr)
         {
-            weights[held[a]] = scale * equal[a];
+            // One reason per asset, the first: not one per pass.
+            std::vector<std::uint8_t> seen(m, 0);
+            const auto repeated = [&](const RebalanceReason &r)
+            {
+                const auto j = static_cast<Index>(std::find(assets.begin(), assets.end(), r.asset) - assets.begin());
+                return std::exchange(seen[j], std::uint8_t{1}) != 0;
+            };
+            std::vector<RebalanceReason> kept(reasons->begin(), reasons->begin() + static_cast<std::ptrdiff_t>(before));
+            for (Index r = before; r < reasons->size(); ++r)
+            {
+                if (!repeated((*reasons)[r]))
+                {
+                    kept.push_back((*reasons)[r]);
+                }
+            }
+            *reasons = std::move(kept);
         }
     }
 

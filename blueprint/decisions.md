@@ -519,7 +519,8 @@ allocation method, made of:
     has risen by more than the band since the position was last sized;
   - *risk-contribution cap*: no asset carries more than a share of the portfolio variance (Maillard,
     Roncalli and Teïletche 2010). Long portfolios only; with n positions one carries at least 1/n,
-    so a cap below that stops the run;
+    so a cap below that stops the run, and a cap of 1/n (to 0.1 %) gives equal risk contributions,
+    fully invested when the action is to redistribute (issue #120);
   - *volatility target*: the portfolio is scaled to an ex-ante volatility, within a gross limit
     (Harvey et al. 2018; Moreira and Muir 2017). Above 100 % gross the run must allow borrowing.
 - **ex-ante risk** from a declared estimator: a window (sample or Ledoit-Wolf, as the allocation) or
