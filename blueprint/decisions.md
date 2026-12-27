@@ -1081,3 +1081,117 @@ about one below that of the call: the quadratic was read at the wrong point, wit
 - *Converting the coefficients to the other type*: by put-call parity the correction of a put is the
   one of the call read at the delta of that call, as ADR-023 does for a hedging option. A caller who
   passes the wrong type has more likely made a mistake than asked for that.
+
+---
+
+## ADR-025 — An equity factor risk model: exposures are given, estimation noise is taken off, and the bias statistic judges it
+
+**Status.** Proposed on 2026-12-27; the maintainer has not accepted it yet. `docs/contract.md` changes, by additions only.
+
+**Context.** Without a risk model, the profit of a strategy cannot be told apart from a bet on the
+market, a sector or a style before it is realised: `factor_regression` only says it afterwards. The
+covariances of `construction/covariance.hpp` have no factor to name either. "USE4" below is Menchero,
+Orr and Wang, *The Barra US Equity Model (USE4), Methodology Notes*, MSCI, August 2011.
+
+**Decision.**
+1. **A fundamental model.** $V = X F X^\top + \mathrm{diag}(\delta^2)$, where the exposures $X$ (market,
+   industries, styles) are known and the factor returns come from one regression across assets per
+   period, weighted by the square root of the market value, the industry returns summing to zero by
+   market value (USE4, section 3.1, p. 13).
+2. **The caller gives the characteristics, the engine standardises them** (USE4, section 2.3, p. 9). A
+   row is what is known at its close and explains the returns of the next row. A missing value takes
+   the asset out of that cross-section; nothing is filled in.
+3. **Exponential weights and Newey-West lags**, with every half-life, lag and lookback given by the
+   caller: the wheel has no default for them.
+4. **The noise of the estimation is taken off.** This departs from USE4. A factor return is estimated
+   by a portfolio, so its variance holds specific risk that $\mathrm{diag}(\delta^2)$ counts a second time;
+   and a residual varies less than the specific return, because the factors absorbed a part of it. Both
+   are linear in the true $\delta^2$, which is solved for (Hartley, Rao and Kiefer 1969). An eigenvalue of
+   $F$ that falls below zero is set to zero and counted in the result.
+5. **The eigenfactor adjustment is an option, left out with `eigenfactor_simulations=0`** (USE4,
+   appendix B, p. 40-42, without the scaling of eq. B8). The tables say why.
+6. **The judge is the bias statistic** (USE4, appendix A, p. 36), with an interval that holds for fat
+   tails and serial dependence, on portfolios given by the caller **and** on portfolios optimized with
+   the model itself, where its errors show first.
+7. **An asset that weighs too much in its industry is refused** (a mean regression leverage of one half
+   or more), with a message that asks to merge the industry: the data do not separate its own risk from
+   that of the industry.
+
+**What it gives**, on simulated markets of 11 industries and 5 styles, Gaussian, whose risk is known.
+Written by `python scripts/factor_risk_bias_table.py --threads 4` (seeds in the script): lookback of 500
+periods, half-lives of 126 for the volatilities and 252 for the correlations.
+
+*Forecast against the true covariance*: the square root of the mean of true over forecast variance, which
+is the bias statistic of an endless sample. Mean over 100 independent markets, standard error in
+brackets. Above 1, the risk is under-forecast. "No correction" takes the estimated factor returns and the
+residuals as they come. First with 200 assets:
+
+| portfolio | no correction | model | model + eigenfactor adjustment |
+|---|---|---|---|
+| market | 0.995 (0.004) | 1.001 (0.004) | 1.031 (0.005) |
+| 30 assets, long | 0.994 (0.004) | 1.001 (0.004) | 1.028 (0.004) |
+| 30 assets against the market | 1.003 (0.002) | 1.002 (0.001) | 0.999 (0.001) |
+| one industry | 0.875 (0.004) | 0.996 (0.004) | 0.989 (0.004) |
+| one style | 0.920 (0.005) | 1.005 (0.004) | 0.977 (0.004) |
+| minimum variance | 1.008 (0.004) | 1.040 (0.005) | 1.055 (0.005) |
+| optimized, random alpha | 1.003 (0.001) | 1.011 (0.001) | 1.010 (0.001) |
+| optimized, factor alpha | 0.903 (0.004) | 1.060 (0.004) | 1.020 (0.004) |
+
+Then with 500 assets:
+
+| portfolio | no correction | model | model + eigenfactor adjustment |
+|---|---|---|---|
+| market | 0.996 (0.004) | 0.999 (0.004) | 1.027 (0.004) |
+| 30 assets, long | 0.996 (0.003) | 0.999 (0.003) | 1.024 (0.004) |
+| 30 assets against the market | 1.000 (0.001) | 1.001 (0.001) | 0.998 (0.001) |
+| one industry | 0.921 (0.004) | 0.999 (0.004) | 0.989 (0.004) |
+| one style | 0.960 (0.004) | 1.004 (0.004) | 0.976 (0.004) |
+| minimum variance | 1.021 (0.004) | 1.039 (0.004) | 1.056 (0.004) |
+| optimized, random alpha | 0.997 (0.001) | 1.007 (0.000) | 1.007 (0.000) |
+| optimized, factor alpha | 0.958 (0.004) | 1.049 (0.004) | 1.012 (0.004) |
+
+*Bias statistic* on the returns that follow, 200 assets, 1,000 forecasts of one period, 95 % interval.
+In the last column the volatility of the whole market moves (its logarithm has a standard deviation of
+0.4 and a half-life of 60 periods):
+
+| portfolio | market A | market B | volatility that moves |
+|---|---|---|---|
+| market | 1.012 [0.967, 1.056] | 1.009 [0.965, 1.052] | 1.095 [0.995, 1.196] |
+| 30 assets, long | 1.015 [0.972, 1.059] | 1.012 [0.969, 1.056] | 1.092 [0.996, 1.187] |
+| 30 assets against the market | 0.967 [0.923, 1.010] | 1.010 [0.966, 1.053] | 1.069 [0.988, 1.150] |
+| one industry | 0.999 [0.958, 1.041] | 1.005 [0.959, 1.052] | 1.083 [1.000, 1.166] |
+| one style | 1.003 [0.959, 1.048] | 1.003 [0.956, 1.050] | 1.080 [0.997, 1.164] |
+| minimum variance | 1.064 [1.018, 1.111] | 1.067 [1.020, 1.114] | 1.172 [1.060, 1.283] |
+| optimized, random alpha | 1.027 [0.982, 1.071] | 1.023 [0.976, 1.070] | 1.087 [0.990, 1.184] |
+| optimized, factor alpha | 1.053 [1.009, 1.097] | 1.049 [1.002, 1.096] | 1.184 [1.087, 1.280] |
+
+- For portfolios that are not optimized, the model is within 0.5 % of the true volatility. Without the
+  corrections, the volatility of an industry portfolio is over-forecast by about 14 % with 200 assets
+  and 9 % with 500, that of a style portfolio by 9 % and 4 %.
+- **Optimized portfolios stay under-forecast**, by 4 % for the minimum variance one and by 5 to 6 % for an
+  alpha made of factors. For the minimum variance portfolio, the version without corrections is closer
+  to 1: there, its double count offsets the error of the optimizer.
+- The eigenfactor adjustment brings the factor alpha from 1.060 to 1.020 and from 1.049 to 1.012, and
+  takes the market portfolio from 1.00 to 1.03: it is for portfolios optimized on factors, not for all.
+- **When volatility moves, risk is under-forecast by 7 to 18 %**: the model follows with the delay of its
+  half-life. This is the first thing real data will show.
+
+**Set aside.**
+- *Time-series betas on published factors* (Fama-French): one regression per asset, whose betas are noisy
+  and late. A characteristic is known on the day.
+- *Statistical factors* (principal components): no exposure to give, and no name on the risk.
+- *Bayesian shrinkage of the specific volatilities* (USE4, eq. 5.6 to 5.9, p. 30-31): it rests on
+  volatilities that revert to the mean of their size group. The simulated market has no such reversion,
+  so it cannot judge it.
+- *Volatility regime adjustment* (USE4, section 4.3, p. 24-27): not written yet. It comes before any use on
+  real data (issue #113).
+- *Computing size, momentum or value here from prices*: the signals of `script/` exist, but a style is a
+  choice of the model's user. The caller passes them until a lot connects the two.
+
+**Limits.** Nothing was run on real data. The simulated market follows the structure of the model
+(exposures known without error, no missing factor), so these figures show that the estimation is right,
+not that the structure is.
+
+**References.** Hartley, H. O., Rao, J. N. K. and Kiefer, G. (1969), "Variance Estimation with One Unit per
+Stratum", *Journal of the American Statistical Association* 64 (cited for the method, not read here; the
+equation is derived in `risk_models/factor_risk.hpp`).
