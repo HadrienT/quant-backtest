@@ -534,8 +534,11 @@ allocation method, made of:
   is held: the new distribution is computed first, then only the net quantity is sold or bought.
 - **an asset that left the universe** since the last estimation: a trigger that would trade it sells
   it, whole, since the engine refuses any positive target outside the universe. Its weight goes to
-  cash until the next estimation, even if it is a member again before. An asset that no rule moves
-  is kept (issue #110). Keeping it until the next estimation in every case was set aside: the caps
+  cash until the next estimation, even if it is a member again before. An asset that no rule moves,
+  or moves by less than `min_trade`, is kept, and receives nothing of what a partial rebalancing
+  takes from the others (issue #110). The sale can leave fewer positions than the risk-contribution
+  cap needs: the run then stops, as above. Like any order, a sale that finds no quote is not sent
+  again before a rule or the calendar asks for it. Keeping it until the next estimation in every case was set aside: the caps
   would not act on it, and an action `reestimate` already sells it;
 - **a cooldown** in trading days after a rebalancing, during which the triggers are not checked;
   and the triggers are never checked while a decision waits for its execution (`BookView::pending`):

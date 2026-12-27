@@ -657,6 +657,39 @@ namespace quantBacktest
         EXPECT_NE(spy.held.back()[0], 0.0);
     }
 
+    // A change below the minimum trade is no trade, outside the universe as
+    // inside: the asset is not sold for it.
+    TEST(RebalanceUniverse, AChangeBelowTheMinimumTradeDoesNotSell)
+    {
+        testing::SyntheticMarket m = testing::makeMarket(200, 6, 66);
+        volatilityJump(m, 1, 105, 6.0);
+        const std::vector<std::uint8_t> members = firstAssetLeaves(m, 110, 200);
+        MarketData data = m.data();
+        data.universe = members;
+        BacktestConfig run = backtest();
+        run.data_already_checked = true;
+        for (const DriftAction action : {DriftAction::ToTarget, DriftAction::ToBandEdge})
+        {
+            RebalancePolicy policy = every_n_days(100);
+            policy.drift = DriftBand{0.03, std::numeric_limits<Real>::quiet_NaN(), action};
+            policy.min_trade = 0.025;
+            Spy spy(equalWeight(policy));
+            run_backtest(data, spy, run);
+            Index later = 0;
+            for (const AllocationRecord &r : spy.inner.history())
+            {
+                const Index t = dayOf(m, r.date);
+                if (t >= 110 && !hasCause(r, RebalanceCause::Drift, 0))
+                {
+                    ++later;
+                    EXPECT_TRUE(std::isnan(r.weights[0]) || std::abs(spy.held[t][0] - 1.0 / 6.0) >= 0.025) << t;
+                }
+            }
+            EXPECT_GT(later, 0u);
+            EXPECT_NE(spy.held[112][0], 0.0);
+        }
+    }
+
     // Sold by a trigger, the asset is not bought back by the next one, even
     // when it is a member again: its weight waits in cash for an estimation.
     TEST(RebalanceUniverse, WhatWasSoldWaitsForTheNextEstimation)

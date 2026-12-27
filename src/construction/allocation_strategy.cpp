@@ -484,7 +484,7 @@ namespace quantBacktest
         {
             rebalance();
         }
-        catch (const CapNotMet &)
+        catch (const TooFewPositions &)
         {
             idle(market, decision, reasons);
         }
@@ -1213,7 +1213,8 @@ namespace quantBacktest
     // An asset that left the universe since the last estimation cannot be
     // bought, nor kept at a part of its weight. A rule that would trade it
     // sells it, its weight going to cash until the next estimation; an asset
-    // that no rule moves stays as it is (issue #110, ADR-018).
+    // that no rule moves, or moves by less than the minimum trade, stays as it
+    // is (issue #110, ADR-018).
     void AllocationStrategy::checkTriggers(const MarketView &market, Decision &decision, std::vector<RebalanceReason> &reasons)
     {
         const RebalancePolicy &policy = config_.rebalancing;
@@ -1360,34 +1361,50 @@ namespace quantBacktest
                 {
                     quoted = !is_missing(market.close(s, i));
                 }
-                if (quoted && !market.in_universe(t, i))
-                {
-                    proposal[i] = 0.0;
-                    base_[i] = 0.0;
-                }
-                else if (quoted)
+                if (quoted)
                 {
                     sized.push_back(i);
                 }
             }
-            std::vector<Real> w(sized.size());
-            for (Index j = 0; j < sized.size(); ++j)
+            // The others are sized again without an asset that is sold: at
+            // most one more pass per asset.
+            const std::vector<RebalanceReason> causes = reasons;
+            for (bool settled = false; !settled;)
             {
-                w[j] = base_[sized[j]];
-            }
-            if (policy.has_risk_rules() && !sized.empty())
-            {
-                sizeFull(w, covarianceOf(market, sized), sized, reasons);
-            }
-            for (Index j = 0; j < sized.size(); ++j)
-            {
-                proposal[sized[j]] = w[j];
+                reasons = causes;
+                std::vector<Real> w(sized.size());
+                for (Index j = 0; j < sized.size(); ++j)
+                {
+                    w[j] = base_[sized[j]];
+                }
+                if (policy.has_risk_rules() && !sized.empty())
+                {
+                    sizeFull(w, covarianceOf(market, sized), sized, reasons);
+                }
+                settled = true;
+                for (Index j = 0; j < sized.size(); ++j)
+                {
+                    const Index i = sized[j];
+                    proposal[i] = w[j];
+                    if (!market.in_universe(t, i) && moves(i, w[j]))
+                    {
+                        proposal[i] = 0.0;
+                        base_[i] = 0.0;
+                        settled = false;
+                    }
+                }
+                std::erase_if(sized, [&](Index i)
+                              { return base_[i] == 0.0; });
             }
             for (Index i = 0; i < assets; ++i)
             {
                 if (!is_missing(proposal[i]))
                 {
                     target_[i] = proposal[i];
+                }
+                if (proposal[i] != 0.0 && !market.in_universe(t, i))
+                {
+                    proposal[i] = kNaN;
                 }
             }
             emit(market, decision, std::move(proposal), false, std::move(reasons), kNaN, kNaN, sized.size());
@@ -1460,7 +1477,7 @@ namespace quantBacktest
             settled = true;
             for (Index i = 0; i < assets; ++i)
             {
-                if (sold[i] == 0 && !is_missing(proposal[i]) && proposal[i] != held_[i] && !market.in_universe(t, i))
+                if (sold[i] == 0 && !is_missing(proposal[i]) && !market.in_universe(t, i) && moves(i, proposal[i]))
                 {
                     sold[i] = 1;
                     settled = false;
@@ -1492,10 +1509,21 @@ namespace quantBacktest
         emit(market, decision, std::move(proposal), true, std::move(reasons), kNaN, kNaN, measured.size());
     }
 
+    bool AllocationStrategy::moves(Index asset, Real weight) const
+    {
+        const Real minimum = config_.rebalancing.min_trade;
+        const Real now = held_[asset];
+        if (weight == now)
+        {
+            return false;
+        }
+        const bool exit = weight == 0.0 && now != 0.0;
+        return exit || is_missing(now) || !(minimum > 0.0) || std::abs(weight - now) >= minimum;
+    }
+
     bool AllocationStrategy::emit(const MarketView &market, Decision &decision, std::vector<Real> weights, bool partial,
                                   std::vector<RebalanceReason> reasons, Real sharpe, Real shrinkage, Index eligible)
     {
-        const Real minimum = config_.rebalancing.min_trade;
         bool trades = false;
         for (Index i = 0; i < weights.size(); ++i)
         {
@@ -1503,15 +1531,8 @@ namespace quantBacktest
             {
                 continue;
             }
-            const Real now = held_[i];
             // Partial: an asset no rule moved is not traded at all.
-            if (partial && weights[i] == now)
-            {
-                weights[i] = kNaN;
-                continue;
-            }
-            const bool exit = weights[i] == 0.0 && now != 0.0;
-            if (minimum > 0.0 && !is_missing(now) && !exit && std::abs(weights[i] - now) < minimum)
+            if (!moves(i, weights[i]) && (partial || config_.rebalancing.min_trade > 0.0))
             {
                 weights[i] = kNaN;
                 continue;
@@ -1607,9 +1628,9 @@ namespace quantBacktest
             equal.cohorts = 1;
             equal.band.reset();
             // It starts as soon as its window is full, before a strategy whose
-            // signal looks further back: a day without an asset, or with too few
-            // for the risk-contribution cap, is then no reason to refuse the
-            // run (issues #103 and #111).
+            // signal looks further back: a day without an asset, or with too
+            // few positions for the risk-contribution cap, is then no reason
+            // to refuse the run (issues #103 and #111).
             equal.idle_without_portfolio = true;
             AllocationStrategy equalWeight(equal);
             out.equal_weight = run_strategy(market, equalWeight, roots.get(), again, share(control, done++ / runs, 1.0 / runs));
