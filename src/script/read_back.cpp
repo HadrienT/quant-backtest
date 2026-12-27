@@ -70,6 +70,11 @@ namespace quantBacktest::script
                 {"stat_arb_residual.mean.centered", "each mean being taken around the mean of those of all the stocks whose model is kept that day"},
                 {"stat_arb_residual.mean.own", "each stock with its own mean"},
                 {"stat_arb_residual.hedge.opening", "of the day the position opened"},
+                {"stat_arb_residual.hedge.daily", "of the day"},
+                {"stat_arb_pca.mean.centered", "each mean being taken around the mean of those of all the stocks whose model is kept that day"},
+                {"stat_arb_pca.mean.own", "each stock with its own mean"},
+                {"stat_arb_pca.hedge.opening", "of the day the position opened"},
+                {"stat_arb_pca.hedge.daily", "of the day"},
                 {"neutral.to.dollar", "dollar neutral"},
                 {"neutral.to.beta", "beta neutral"},
                 {"neutral.to.sector", "neutral within each sector"},
@@ -128,7 +133,7 @@ namespace quantBacktest::script
                     lines.push_back("The first decision needs " + describe_need(program_.warm_up_paths) + " before it.");
                     return join(lines);
                 }
-                if (program_.portfolio.text == "stat_arb_residual")
+                if (program_.portfolio.text == "stat_arb_residual" || program_.portfolio.text == "stat_arb_pca")
                 {
                     lines.push_back("A day without a stock to trade is a day in cash, not an error: on_undefined " + rule + " has nothing to act on.");
                     lines.push_back("The first decision needs " + describe_need(program_.warm_up_paths) + " before it.");
@@ -417,24 +422,47 @@ namespace quantBacktest::script
             // Avellaneda and Lee (2010), and where ADR-026 departs from them.
             std::string residuals(const Node &p)
             {
-                std::string text = "Portfolio: residual statistical arbitrage (Avellaneda and Lee 2010). After every close, the daily total returns of each "
-                                   "stock over the last " +
-                                   w(p, "window") + " are regressed, with a constant, on those of its hedge: the sectors of the stocks are " +
-                                   w(p, "sectors") + ", and the hedge of a sector is the asset that " + w(p, "hedges") + " gives it. A stock and its hedge must be in the universe and quoted on every day of that window.";
+                const bool components = p.text == "stat_arb_pca";
+                std::string text = "Portfolio: residual statistical arbitrage (Avellaneda and Lee 2010). After every close, ";
+                if (components)
+                {
+                    text += "the correlation matrix of the daily total returns over the last " + w(p, "correlation") +
+                            " of the stocks in the universe and quoted on every day of them gives its " + w(p, "components") +
+                            " first eigenportfolios; the returns of each stock over the last " + w(p, "window") +
+                            " are regressed, with a constant, on those of these portfolios. The hedge of every stock is the one asset in a group, " + w(p, "hedges") + " counting as the market; it must be in the universe and quoted on every day of the regression, and it is not traded for its own residual.";
+                }
+                else
+                {
+                    text += "the daily total returns of each stock over the last " + w(p, "window") +
+                            " are regressed, with a constant, on those of its hedge: the sectors of the stocks are " + w(p, "sectors") +
+                            ", and the hedge of a sector is the asset that " + w(p, "hedges") +
+                            " gives it. A stock and its hedge must be in the universe and quoted on every day of that window.";
+                }
                 text += " The cumulated residual is fitted as an Ornstein-Uhlenbeck process, whose model is kept if it reverts in fewer than " +
                         w(p, "reversion") + "; its s-score is its distance from its mean in equilibrium standard deviations, " + w(p, "mean") + ".";
                 text += " A stock is bought when its s-score is under -" + w(p, "open_long") + " and sold when it is above -" + w(p, "close_long") +
                         "; it is sold short above " + w(p, "open_short") + " and bought back under " + w(p, "close_short") +
                         "; a position opens only if its short leg can be borrowed that day, and closes when its model is no longer kept.";
                 text += " The stock leg opens at " + w(p, "size") + " of the value of the portfolio that day, against beta times that of its hedge, the beta being that " +
-                        w(p, "hedge") + ", where the paper hedges every day; when a position opens or closes, the hedge goes back to the initial sizes of all its open "
-                                        "positions. The number of positions is not bounded, nor is the gross exposure.";
-                return text + " Also, " + kResidualBrokenRule + "; " + kResidualGapRule + "; " + kResidualResentRule + ".";
+                        w(p, "hedge");
+                text += components ? " on the hedge alone, over the days of the regression (the paper does not say which beta)" : "";
+                if (p.argument("hedge").text == "daily")
+                {
+                    text += "; after every close, the hedge is set to minus the sum of that beta times the value held in each stock of its open positions.";
+                }
+                else
+                {
+                    text += ", where the paper hedges every day; when a position opens or closes, the hedge goes back to the initial sizes of all its open "
+                            "positions.";
+                }
+                text += " The number of positions is not bounded, nor is the gross exposure.";
+                return text + " Also, " + (components ? kComponentsBrokenRule : kResidualBrokenRule) + "; " + (components ? kComponentsGapRule : kResidualGapRule) +
+                       "; " + kResidualResentRule + ".";
             }
 
             std::string portfolio(const Node &p)
             {
-                if (p.text == "stat_arb_residual")
+                if (p.text == "stat_arb_residual" || p.text == "stat_arb_pca")
                 {
                     return residuals(p);
                 }
@@ -515,7 +543,7 @@ namespace quantBacktest::script
                     text = "Rebalance every " + w(rebalance, "days") + " of the data, counted " +
                            (rebalance.argument("anchor").is_none() ? w(rebalance, "anchor") : "from the date " + w(rebalance, "anchor")) + ", after the close.";
                 }
-                else if (rebalance.is_none() && program_.portfolio.text == "stat_arb_residual")
+                else if (rebalance.is_none() && (program_.portfolio.text == "stat_arb_residual" || program_.portfolio.text == "stat_arb_pca"))
                 {
                     text = "There is " + w(s, "rebalance") + ": the portfolio is read after every close.";
                 }

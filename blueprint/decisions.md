@@ -1376,3 +1376,70 @@ by `decide_at`, as for the pairs.
 
 **References.** Avellaneda, M. and Lee, J.-H. (2010), "Statistical arbitrage in the US equities market",
 *Quantitative Finance* 10(7), 761-782, in the authors' copy of June 16, 2009.
+
+---
+
+## ADR-029 — Residual arbitrage on principal components, and a hedge set every day
+
+**Status.** Proposed on 2026-12-27 (issue #119). `docs/contract.md` changes, by additions only: a new portfolio
+of the script language, a second value of a parameter, a new cause. A script written before keeps its fingerprint
+and its results.
+
+**Context.** ADR-026 runs the residuals on sector ETFs, with a hedge fixed at the opening. Avellaneda and Lee (2010)
+also take the residual on principal components, and they set the hedge every day. With actual ETFs, they "hedge
+the portfolio daily, on each sector", so that it is neutral to each (p. 43). With components, they do **not** sell
+the eigenportfolios: they hedge "the overall portfolio beta using SPY" (p. 43). ADR-026 set the components aside for
+want of a cheap hedge: this is the one of the paper.
+
+**What the maintainer decides.**
+
+| | Question | Taken here | Otherwise | Why |
+|---|---|---|---|---|
+| 1 | The hedge of the components | One asset of the universe, marked by the table `hedges` | One order per stock and per eigenportfolio | It is what the paper trades. The strategy stays exposed to the components other than the market |
+| 2 | Which beta to the market | That of each stock on the hedge alone, over `window`, summed over the positions | A beta over another window, or of the whole portfolio | The paper does not say. This one adds no parameter, and is known on the day |
+| 3 | The size of a daily hedge | Minus the beta of the day times **the value held** in each stock | The initial size of the position | A stock is not traded between its opening and its closing: its leg drifts, and only the value held makes the book neutral |
+| 4 | A stock whose order is still waiting | Hedged at the size asked for | Not hedged before it is held | Both legs of an opening then go out on the same day, as in ADR-026 |
+| 5 | The hedge of an opening day (`hedge=opening`) | Kept, for both strategies | Only the daily hedge, as in the paper | Existing scripts do not change, and the two can be compared on one run |
+| 6 | The number of components | A number, `components` (15 in the paper) | As many as explain a share of the variance (55 % in the paper) | The paper finds the fixed number slightly better |
+
+**Decision.**
+
+1. **The components** (section 2.1, p. 6-10). After every close, the daily total returns of the last `correlation` days
+   (252) of every stock in the universe and quoted on each of them are standardised, and their correlation matrix
+   $\rho$ gives its `components` largest eigenvalues $\lambda_j$ and eigenvectors $v^{(j)}$. The return of the
+   eigenportfolio $j$ is $F_j = \sum_i (v^{(j)}_i / \sigma_i) R_i$. When there are fewer days than stocks, the eigenvectors are
+   computed on the matrix of the days, which has the same positive eigenvalues.
+2. **The residual.** The returns of each stock over the last `window` days (60) are regressed, with a constant, on the
+   $F_j$ of **that day's** eigenvectors. The rest is ADR-026 unchanged: the process, the filter on the speed, the s-score, the
+   thresholds and the events.
+3. **No model** for anyone on a day when the matrix has fewer than `components` positive eigenvalues, or when the hedge does
+   not move. The script refuses a `window` under `components` + 4 days and a `correlation` under `window`.
+4. **The daily hedge** is sent after each close at which its asset is quoted and has an open position to hedge. The reason
+   is `hedge_adjusted` (`observed`: the weight held, `limit`: the weight asked for), unless the hedge is already sent for
+   an opening or a closing.
+5. **What stays a fold.** The sides and the betas still read the data alone (ADR-022, point 1). The size of a daily hedge
+   reads the book. `decide_at` gives the same bits as the run, since it runs the same days.
+
+**What it costs.**
+- *A missing close* takes a stock out for `correlation` days, a year, instead of `window`. It follows from the rule that
+  nothing is filled in.
+- *Time.* The matrix is solved again every day. On 510 simulated assets and 3,500 days, with costs, `run_strategy` took 86 s
+  on this work's machine, against 1.4 s with sectors (one measurement, no script kept). Half of it is the second run
+  without costs.
+
+**Limits.** Nothing was run on real data. The paper was read through a text extraction: the quotes and the page numbers
+are to be checked against the PDF. With components, the other ETFs of the data must be outside the universe: an asset
+that `hedges` does not mark is a stock like any other.
+
+**Acceptance**, on synthetic data, in `tests/testResiduals.cpp` unless another file is named.
+1. The eigenportfolios satisfy $\rho v = \lambda v$, have unit length and uncorrelated returns of variance $\lambda$, with more
+   days than assets and with fewer.
+2. The model on components equals a direct computation by normal equations.
+3. For the four strategies (sectors or components, hedge at the opening or every day): the cache is the fold, nothing after
+   the day is read, and `decide_at` is the backtest on every day, bit for bit, in a run that holds every cause.
+4. With a daily hedge and no delay, the book is neutral to every hedge after every close; with one at the opening it is not.
+5. The hedge of a stock that is not bought yet is that of the size asked for.
+6. The scripts are checked, read back and run as the engine does (`tests/testScript*.cpp`, `tests/python/test_run_residuals.py`,
+   `tests/python/test_corpus.py`).
+
+**References.** Avellaneda and Lee (2010), as in ADR-026.

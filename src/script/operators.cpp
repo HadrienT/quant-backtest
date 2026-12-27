@@ -520,15 +520,51 @@ namespace quantBacktest::script
                                   std::move(P("mean", 0, "the mean of each residual: its own, or centered around the mean of those of all the stocks with a model")
                                                 .choices({"centered", "own"})
                                                 .paper("Avellaneda and Lee: centered, which they found to work better")),
-                                  std::move(P("hedge", 0, "when the hedge of a position is set")
-                                                .choices({"opening"})
-                                                .paper("a departure: Avellaneda and Lee hedge every day; here the beta is that of the day the position opens, and the "
-                                                       "hedge of a sector trades when one of its positions opens or closes")),
+                                  std::move(P("hedge", 0, "when the hedge is set: every day, on the value held and the beta of the day, or when a position opens "
+                                                          "or closes, on the initial sizes and the beta of the opening day")
+                                                .choices({"opening", "daily"})
+                                                .paper("Avellaneda and Lee: every day (daily); opening is a departure, with fewer orders")),
                                   std::move(P("size", Type::Fraction, "the stock leg of a position, as a share of the value of the portfolio; the number of positions is not bounded")
                                                 .above(0.0)
                                                 .atMost(1.0)
                                                 .paper("Avellaneda and Lee: 2%, a leverage of 2 + 2 for about 100 longs and 100 shorts"))}))
                     .reference("Avellaneda and Lee (2010), Quantitative Finance 10(7), sections 2.3 and 4 and appendix")
+                    .delivered("B19"),
+                O("stat_arb_pca", Context::Portfolio, "portfolio", Type::Portfolio,
+                  "residual statistical arbitrage on principal components: each day, the returns of each stock are regressed on those of the first "
+                  "eigenportfolios of the correlation matrix, and the cumulated residual is read as a mean-reverting process; a stock far below its mean is "
+                  "bought and one far above is sold short, against one asset that hedges the market, until the residual comes back")
+                    .with(params({std::move(P("hedges", Type::Group, "the table of 'groups' that marks the asset that hedges every stock with a number that is not "
+                                                                     "negative, and every other asset with a negative one; it is in the universe, and the only one")
+                                                .paper("Avellaneda and Lee: SPY, the tracker of the S&P 500")),
+                                  std::move(P("correlation", Type::Days, "the daily returns of the correlation matrix, ending on the day")
+                                                .atLeast(5)
+                                                .whole()
+                                                .paper("Avellaneda and Lee: one year, 252 days (252d)")),
+                                  std::move(P("components", Type::Number, "how many eigenportfolios the returns are regressed on, those of the largest eigenvalues")
+                                                .atLeast(1)
+                                                .whole()
+                                                .paper("Avellaneda and Lee: 15")),
+                                  std::move(P("window", Type::Days, "the daily returns of the regressions, ending on the day").atLeast(5).whole().paper("Avellaneda and Lee: 60 days (60d)")),
+                                  std::move(P("reversion", Type::Days, "the model of a stock is kept if its residual reverts (1 / kappa) in fewer trading days than that")
+                                                .above(0.0)
+                                                .paper("Avellaneda and Lee: 30 days (30d), half of their window")),
+                                  std::move(P("open_long", Type::Number, "a stock is bought when its s-score is under minus that").above(0.0).paper("Avellaneda and Lee: 1.25")),
+                                  std::move(P("close_long", Type::Number, "a long is closed when its s-score is above minus that").atLeast(0.0).paper("Avellaneda and Lee: 0.5")),
+                                  std::move(P("open_short", Type::Number, "a stock is sold short when its s-score is above that").above(0.0).paper("Avellaneda and Lee: 1.25")),
+                                  std::move(P("close_short", Type::Number, "a short is closed when its s-score is under that").atLeast(0.0).paper("Avellaneda and Lee: 0.75")),
+                                  std::move(P("mean", 0, "the mean of each residual: its own, or centered around the mean of those of all the stocks with a model")
+                                                .choices({"centered", "own"})
+                                                .paper("Avellaneda and Lee: centered, which they found to work better")),
+                                  std::move(P("hedge", 0, "when the hedge is set: every day, on the value held and the beta of the day, or when a position opens "
+                                                          "or closes, on the initial sizes and the beta of the opening day")
+                                                .choices({"opening", "daily"})
+                                                .paper("Avellaneda and Lee: every day (daily); opening is a departure, with fewer orders")),
+                                  std::move(P("size", Type::Fraction, "the stock leg of a position, as a share of the value of the portfolio; the number of positions is not bounded")
+                                                .above(0.0)
+                                                .atMost(1.0)
+                                                .paper("Avellaneda and Lee: 2%, a leverage of 2 + 2 for about 100 longs and 100 shorts"))}))
+                    .reference("Avellaneda and Lee (2010), Quantitative Finance 10(7), sections 2.1 and 4 and appendix")
                     .delivered("B19"),
 
                 // ---- Overlays ----

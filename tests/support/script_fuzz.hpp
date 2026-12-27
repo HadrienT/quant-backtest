@@ -96,7 +96,7 @@ namespace quantBacktest::testing
 
       private:
         inline static const std::vector<std::string> kPortfolios{"equal_weight", "minimum_variance", "maximum_sharpe", "risk_parity", "long_short",
-                                                                 "rank_weights", "proportional", "pairs_distance", "stat_arb_residual", "nonsense"};
+                                                                 "rank_weights", "proportional", "pairs_distance", "stat_arb_residual", "stat_arb_pca", "nonsense"};
         inline static const std::vector<std::string> kOverlays{"target_volatility", "volatility_cap", "risk_contribution_cap", "max_weight",
                                                                "neutral", "max_gross", "buy_hold_band", "nonsense"};
         inline static const std::vector<std::string> kCosts{"proportional", "spread", "impact", "nonsense"};

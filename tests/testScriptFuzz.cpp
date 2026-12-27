@@ -100,10 +100,15 @@ namespace quantBacktest::script
                                       "portfolio stat_arb_residual(sectors=sector, hedges=etf, window=60d, reversion=30d, open_long=1.25, close_long=0.5, "
                                       "open_short=1.25, close_short=0.75, mean=centered, hedge=opening, size=2%)\n";
         ASSERT_TRUE(compile(residuals, shorts).program);
+        const std::string components = "strategy \"Components\"\nuniverse all\nschedule rebalance none, lag 1d\n"
+                                       "portfolio stat_arb_pca(hedges=spy, correlation=252d, components=15, window=60d, reversion=30d, open_long=1.25, "
+                                       "close_long=0.5, open_short=1.25, close_short=0.75, mean=centered, hedge=daily, size=2%)\n";
+        ASSERT_TRUE(compile(components, shorts).program);
         for (int k = 0; k < 4000; ++k)
         {
             check(fuzzer.mutated(pairs), shorts);
             check(fuzzer.mutated(residuals), shorts);
+            check(fuzzer.mutated(components), shorts);
         }
     }
 
