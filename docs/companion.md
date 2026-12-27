@@ -327,6 +327,10 @@ quotidien, lots entiers. Elles s'appliquent **dans** l'optimisation. Les
 appliquer après coup en renormalisant, comme le constat 5 du §2, casse les
 autres contraintes.
 
+Since B21 (ADR-027), an optimised portfolio of a script takes limits per sector (`sector_limits`) and a
+limit on what one rebalancing trades (`max_turnover`), next to the bounds per asset, the budget and the
+beta neutrality. All of them hold together, exactly, or the day has no portfolio.
+
 ---
 
 ## 5. Coûts de transaction et capacité
@@ -442,6 +446,15 @@ La dernière ligne est le cas général d'un fonds systématique : la recherche
 porte sur le signal, mesuré par son **coefficient d'information** (corrélation
 de rang entre le score en $t$ et le rendement de $t+1$), et la loi fondamentale
 de Grinold relie le tout : $IR \approx IC \times \sqrt{\text{nombre de paris indépendants}}$.
+
+Since B21 (ADR-027), a script can use both last lines of the table. `grinold_alpha` turns a score into an
+expected excess return, $\alpha_i = IC \times \sigma_i \times z_i$ (Grinold 1994). `mean_variance` optimises on it
+directly; `black_litterman` adds it to the equilibrium returns $\Pi = \delta \Sigma w_{mkt}$, in proportion to the
+confidence. The difference shows with a weak signal: the first one then holds almost nothing but the
+minimum-variance portfolio, the second one holds the market.
+
+> **The trap.** The information coefficient is an input. Measured on the period of the backtest, it lets
+> the strategy see its own future returns, and the engine cannot detect it.
 
 ### 6.3 Les points de comparaison obligatoires
 
@@ -1231,6 +1244,11 @@ every trial. See [`../blueprint/README.md`](../blueprint/README.md) §5 and the 
   changes a model; the contributions sum to the volatility; the optimized portfolio solves $Vw \propto
   \alpha$; units of market value and of styles change nothing; an asset without data has no risk rather
   than a filled one.
+- **Limits and expected returns (B21)**: a constrained portfolio meets the optimality conditions (duality
+  gap below 1e-6) and its limits to 1e-12; a limit that does not bind changes nothing; the highest Sharpe
+  ratio under limits meets the one found along the frontier; without a view, Black-Litterman holds the
+  market portfolio; its posterior solves the printed equations whatever $\tau$; in a run, every
+  rebalancing is within its sector and turnover limits.
 - **Strategy language (B11)**: no future for every operator that runs, checked
   against the registry so that a new operator cannot skip it (the evaluation
   at $t$ is the same when every row after $t$ is scrambled); a fundamental is
@@ -1372,6 +1390,10 @@ la page.
 | Lord, Koekkoek & van Dijk, « A Comparison of Biased Simulation Schemes for Stochastic Volatility Models », *Quantitative Finance* 10(2), 2010 † | §11.5 |
 | Moreira & Muir, « Volatility-Managed Portfolios », *Journal of Finance* 72(4), 2017 | §6.2 |
 | Grinold & Kahn, *Active Portfolio Management*, 2ᵉ éd., McGraw-Hill, 1999 | §6.2 |
+| Grinold, "Alpha is Volatility Times IC Times Score", *Journal of Portfolio Management* 20(4), 1994 | §6.2 |
+| Black & Litterman, "Global Portfolio Optimization", *Financial Analysts Journal* 48(5), 1992 | §6.2 |
+| He & Litterman, "The Intuition Behind Black-Litterman Model Portfolios", Goldman Sachs, 1999 | §6.2 |
+| Cornuejols & Tütüncü, *Optimization Methods in Finance*, Cambridge University Press, 2007 | §4.5 |
 
 **Couverture et dérivés**
 

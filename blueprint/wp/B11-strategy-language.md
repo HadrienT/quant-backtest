@@ -147,6 +147,9 @@ at its end, when it has decided nothing.
 | Portfolio | `pairs_distance` (Gatev, Goetzmann & Rouwenhorst 2006), whose rules are in ADR-022 | B19 |
 | Overlay | `target_volatility`, `volatility_cap`, `risk_contribution_cap`, `max_weight` (the rules of ADR-018); estimators `realized(window)`, `ewma(decay, window)` | B11 |
 | Overlay | `neutral(dollar \| beta \| sector)`, `max_gross` | B13 |
+| Named signals | `grinold_alpha(score, ic, horizon, volatility)` (ADR-027) | B21 |
+| Portfolio | `mean_variance`, `black_litterman` (ADR-027) | B21 |
+| Overlay | `sector_limits(by, maximum, minimum)`, `max_turnover(maximum)` (ADR-027) | B21 |
 | Overlay | `buy_hold_band(buy, hold)` (Novy-Marx & Velikov 2016) | B16 (delivered) |
 | Costs | `proportional(rate)`, `spread(estimator, window, min_pairs)`, `impact(sqrt, coefficient, window)` | B11 |
 | `on_undefined` | `fail` | B11 |

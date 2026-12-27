@@ -153,7 +153,8 @@ OVERLAYS = {
     "overlapping": LEGS + "overlay overlapping(3)\n",
     "risk_contribution_cap": MINIMUM + "overlay risk_contribution_cap(30%)\n",
     "risk_managed": LEGS + "overlay risk_managed(12%, 42d, 200%)\n",
-    "sector_limits": MINIMUM + "overlay sector_limits(sector, 10%, 40%)\n",
+    "sector_limits": MINIMUM
+    + "overlay sector_limits(sector, maximum=40%, minimum=10%)\n",
     "target_volatility": LEGS + "overlay target_volatility(5%)\n",
     "volatility_cap": EQUAL + "overlay volatility_cap(15%, action=to_cash)\n",
     "volatility_managed": LEGS + "overlay volatility_managed(12%, 21d, 200%)\n",
