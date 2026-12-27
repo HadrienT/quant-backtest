@@ -250,6 +250,9 @@ namespace quantBacktest::script
         EXPECT_EQ(errorsOf(kHead + "signal s = price()\nportfolio equal_weight(where=top(s, 2 * 3))\n"),
                   "line 5, column 39: 'size' of top takes a number, not a calculation: write its result\n");
         EXPECT_NE(errorsOf(kHead + "portfolio equal_weight(where=min_dollar_volume(2 * 1e6))\n"), "");
+        // An operation on fractions too: the message asked for "0% rather than 0".
+        EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight()\noverlay max_gross(2 * 25%)\n"),
+                  "line 5, column 21: 'maximum' of max_gross takes a fraction (10% or 5bp), not a calculation: write its result\n");
         EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight(where=price() > 2 * 3)\n"), "");
         EXPECT_EQ(errorsOf(kHead + "portfolio equal_weight(where=top(lag(2 * price(), 1d), 10%))\n"), "");
 

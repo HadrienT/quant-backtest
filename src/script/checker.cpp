@@ -1181,6 +1181,16 @@ namespace quantBacktest::script
                 {
                     return std::nullopt;
                 }
+                // The run reads the number of the argument itself: an operation
+                // has none, and would be read as zero. Checked before the type:
+                // an operation on fractions has the type of a plain number.
+                if (node->kind == Node::Kind::Operator && node->type == Type::Number && !accepts(p.accepts, Type::Series) &&
+                    !accepts(p.accepts, Type::Cross) && (accepts(p.accepts, Type::Number) || accepts(p.accepts, Type::Fraction)))
+                {
+                    error(e.at, "'" + p.name + "' of " + owner.name + " takes " + (accepts(p.accepts, Type::Number) ? "a number" : "a fraction (10% or 5bp)") +
+                                    ", not a calculation: write its result");
+                    return std::nullopt;
+                }
                 if (!accepts(p.accepts, node->type))
                 {
                     std::string message = "'" + p.name + "' of " + owner.name + " expects " + type_names(p.accepts);
@@ -1202,14 +1212,6 @@ namespace quantBacktest::script
                         message += ": a duration carries its unit, d (trading days) or m (months)";
                     }
                     error(e.at, message);
-                    return std::nullopt;
-                }
-                // The run reads the number of the argument itself: an operation
-                // has none, and would be read as zero.
-                if (node->kind == Node::Kind::Operator && node->type == Type::Number && !accepts(p.accepts, Type::Series) &&
-                    !accepts(p.accepts, Type::Cross))
-                {
-                    error(e.at, "'" + p.name + "' of " + owner.name + " takes a number, not a calculation: write its result");
                     return std::nullopt;
                 }
                 if (node->kind == Node::Kind::Number)

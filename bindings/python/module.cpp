@@ -1879,10 +1879,14 @@ namespace
         return py::detail::cast_op<double>(caster);
     }
 
+    // An int, Python's or numpy's. A number of another type is refused, even
+    // whole: pybind11 would cut 2.7 to 2 when it is a numpy.float32 or a Decimal.
     std::size_t asCount(const py::handle &value, const std::string &name)
     {
+        const py::object index = flagOf(value) ? py::object() : py::reinterpret_steal<py::object>(PyNumber_Index(value.ptr()));
+        PyErr_Clear();
         py::detail::make_caster<std::size_t> caster;
-        if (flagOf(value) || !caster.load(value, true))
+        if (!index || !caster.load(index, false))
         {
             throw qb::Error(name + " must be a non-negative integer");
         }
@@ -1960,7 +1964,7 @@ namespace
     //     or {"model": "heston", "spot", "rate", "dividend_yield", "v0", "kappa", "theta", "xi", "rho"}.
     // A model is named and given by its parameters: no object of the pricing
     // wheel crosses (ADR-005).
-    qb::HedgingConfig hedgingConfig(const py::dict &world, double strike, double maturity, bool isCall, std::size_t rebalances,
+    qb::HedgingConfig hedgingConfig(const py::dict &world, double strike, double maturity, const py::object &isCall, std::size_t rebalances,
                                     std::size_t paths, std::uint64_t seed, std::size_t threads)
     {
         qb::HedgingConfig config;
@@ -1982,7 +1986,8 @@ namespace
                 config.world.substeps = count(world, "substeps", "world");
             }
         }
-        config.option = {strike, maturity, isCall};
+        // Not a bool argument of the function: pybind11 would read None as false, a put.
+        config.option = {strike, maturity, asFlag(isCall, "'is_call'")};
         config.rebalances = rebalances;
         config.paths = paths;
         config.seed = seed;
@@ -1991,7 +1996,7 @@ namespace
     }
 
     py::dict fitMinimumVarianceDelta(const py::dict &world, double strike, double maturity, std::size_t rebalances, std::size_t paths,
-                                     std::uint64_t seed, bool isCall, std::size_t threads, const Callback &progress, const Callback &cancel)
+                                     std::uint64_t seed, const py::object &isCall, std::size_t threads, const Callback &progress, const Callback &cancel)
     {
         const qb::HedgingConfig config = hedgingConfig(world, strike, maturity, isCall, rebalances, paths, seed, threads);
         const Control control(progress, cancel);
@@ -2347,7 +2352,7 @@ namespace
     }
 
     py::dict hedgingBacktest(const py::dict &world, double strike, double maturity, const std::string &hedge, std::size_t rebalances,
-                             std::size_t paths, std::uint64_t seed, bool isCall, const py::object &hedgeVolatility, const py::object &coefficients,
+                             std::size_t paths, std::uint64_t seed, const py::object &isCall, const py::object &hedgeVolatility, const py::object &coefficients,
                              double costRate, double confidence, const py::object &hedgingOptions, const py::object &neutralize,
                              const py::object &maxOptionPosition, const py::object &optionCostRate, std::size_t threads, const Callback &progress,
                              const Callback &cancel)

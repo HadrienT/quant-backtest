@@ -297,6 +297,11 @@ namespace quantBacktest
                     throw Error(std::string("the coefficients of the minimum-variance delta were estimated on ") + (*fitted ? "calls" : "puts") +
                                 " and the hedged option is a " + (config.option.is_call ? "call" : "put") + ": estimate them on its own type");
                 }
+                const MinimumVarianceCoefficients &k = config.coefficients;
+                if (!(std::isfinite(k.a) && std::isfinite(k.b) && std::isfinite(k.c)))
+                {
+                    throw Error("the coefficients 'a', 'b' and 'c' of the minimum-variance delta must be finite numbers");
+                }
             }
             if (!(std::isfinite(config.cost_rate) && config.cost_rate >= 0.0))
             {
