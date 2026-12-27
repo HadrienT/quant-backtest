@@ -19,6 +19,8 @@
 #include "quantBacktest/inference/sharpe_difference.hpp"
 #include "quantBacktest/metrics/cost_report.hpp"
 #include "quantBacktest/report/strategy_report.hpp"
+#include "quantBacktest/risk_models/bias_statistic.hpp"
+#include "quantBacktest/risk_models/factor_risk.hpp"
 #include "quantBacktest/risk_models/pla_test.hpp"
 #include "quantBacktest/risk_models/var_backtest.hpp"
 #include "quantBacktest/script/interpreter.hpp"
@@ -1726,6 +1728,190 @@ namespace
         out["holm"] = toDict(h.holm);
         out["bhy"] = toDict(h.bhy);
         out["average"] = toDict(h.average);
+        return out;
+    }
+
+    // The tables of a factor risk model, kept alive for the time of the call.
+    struct FactorTables
+    {
+        using Codes = py::array_t<std::int64_t, py::array::c_style | py::array::forcecast>;
+
+        Array returns;
+        Array marketEquity;
+        std::optional<Array> styles;
+        std::vector<std::int32_t> industries;
+        qb::FactorMarket market;
+
+        FactorTables(const Array &r, const Array &equity, const std::optional<py::array> &codes, const std::optional<Array> &s)
+            : returns(r), marketEquity(equity), styles(s)
+        {
+            market.returns = table(returns, "returns");
+            market.market_equity = table(marketEquity, "market_equity");
+            const std::size_t rows = market.returns.rows();
+            const std::size_t assets = market.returns.cols();
+            if (codes)
+            {
+                // A float table would hide a NaN or a fraction in the cast.
+                if (codes->dtype().kind() != 'i' && codes->dtype().kind() != 'u')
+                {
+                    throw qb::Error("'industries' must be an array of integers: 0, 1, 2..., and -1 where it is missing");
+                }
+                const Codes values(*codes);
+                if (values.ndim() != 2 || static_cast<std::size_t>(values.shape(0)) != rows || static_cast<std::size_t>(values.shape(1)) != assets)
+                {
+                    throw qb::Error("'industries' must have the shape of 'returns'");
+                }
+                industries.reserve(rows * assets);
+                for (py::ssize_t k = 0; k < values.size(); ++k)
+                {
+                    const std::int64_t code = values.data()[k];
+                    if (code >= static_cast<std::int64_t>(assets))
+                    {
+                        throw qb::Error("there are more industries than assets: number the industries 0, 1, 2...");
+                    }
+                    industries.push_back(code < 0 ? -1 : static_cast<std::int32_t>(code));
+                }
+                market.industries = industries;
+            }
+            if (styles)
+            {
+                if (styles->ndim() != 3 || static_cast<std::size_t>(styles->shape(0)) != rows || static_cast<std::size_t>(styles->shape(1)) != assets)
+                {
+                    throw qb::Error("'styles' must have one value per period, asset and style, in that order");
+                }
+                market.styles = {styles->data(), static_cast<std::size_t>(styles->size())};
+                market.style_count = static_cast<std::size_t>(styles->shape(2));
+            }
+        }
+
+        FactorTables(const FactorTables &) = delete;
+        FactorTables &operator=(const FactorTables &) = delete;
+    };
+
+    std::size_t rowOf(const std::optional<std::int64_t> &row, std::size_t fallback, const char *name)
+    {
+        if (row && *row < 0)
+        {
+            throw qb::Error(std::string("'") + name + "' must be a row of the data, counted from 0");
+        }
+        return row ? static_cast<std::size_t>(*row) : fallback;
+    }
+
+    py::dict factorRiskModel(const Array &returns, const Array &marketEquity, const std::optional<py::array> &industries,
+                             const std::optional<Array> &styles, const std::optional<std::int64_t> &asOf, const std::optional<Array> &portfolios,
+                             const qb::FactorRiskConfig &config)
+    {
+        const FactorTables tables(returns, marketEquity, industries, styles);
+        const std::size_t assets = tables.market.returns.cols();
+        const std::size_t rows = tables.market.returns.rows();
+        const std::size_t row = rowOf(asOf, rows == 0 ? 0 : rows - 1, "as_of");
+        const qb::MatrixView weights = table(portfolios, "portfolios");
+        if (!weights.empty() && weights.cols() != assets)
+        {
+            throw qb::Error("'portfolios' must have one row per portfolio and one column per asset");
+        }
+        qb::FactorRiskModel m;
+        std::vector<qb::PortfolioRisk> risks;
+        {
+            const py::gil_scoped_release release;
+            m = qb::factor_risk_model(tables.market, row, config);
+            for (std::size_t p = 0; p < weights.rows(); ++p)
+            {
+                risks.push_back(qb::portfolio_risk(m, weights.row(p)));
+            }
+        }
+        py::array_t<bool> structural(static_cast<py::ssize_t>(assets));
+        std::transform(m.structural.begin(), m.structural.end(), structural.mutable_data(), [](std::uint8_t x)
+                       { return x != 0; });
+        py::list held;
+        for (const qb::PortfolioRisk &r : risks)
+        {
+            py::dict risk;
+            risk["volatility"] = r.volatility;
+            risk["factor_volatility"] = r.factor_volatility;
+            risk["specific_volatility"] = r.specific_volatility;
+            risk["exposures"] = toArray(r.exposures);
+            risk["factor_contributions"] = toArray(r.factor_contributions);
+            risk["specific_contribution"] = r.specific_contribution;
+            risk["asset_contributions"] = toArray(r.asset_contributions);
+            held.append(risk);
+        }
+        py::dict out;
+        out["as_of"] = m.as_of;
+        out["industries"] = m.industries;
+        out["styles"] = m.styles;
+        out["exposures"] = toArray(m.exposures, m.assets, m.factors);
+        out["factor_covariance"] = toArray(m.factor_covariance, m.factors, m.factors);
+        out["specific_volatility"] = toArray(m.specific_volatility);
+        out["structural"] = structural;
+        out["factor_returns"] = toArray(m.factor_returns, config.lookback, m.factors);
+        out["clipped_eigenvalues"] = m.clipped_eigenvalues;
+        out["portfolios"] = held;
+        out["convention"] = "volatilities per period of the returns, not annualised; factors in order: market, industries, styles";
+        return out;
+    }
+
+    qb::TestPortfolios testPortfolios(const std::optional<Array> &values, std::size_t rows, std::size_t assets, const char *name)
+    {
+        qb::TestPortfolios out;
+        if (!values)
+        {
+            return out;
+        }
+        const py::ssize_t last = values->ndim() - 1;
+        const bool dated = values->ndim() == 3;
+        if ((values->ndim() != 2 && !dated) || static_cast<std::size_t>(values->shape(last)) != assets ||
+            (dated && static_cast<std::size_t>(values->shape(1)) != rows))
+        {
+            throw qb::Error(std::string("'") + name + "' must have the shape (portfolios, assets) or (portfolios, periods, assets)");
+        }
+        out.values = {values->data(), static_cast<std::size_t>(values->size())};
+        out.count = static_cast<std::size_t>(values->shape(0));
+        out.dated = dated;
+        return out;
+    }
+
+    py::dict factorRiskBacktest(const Array &returns, const Array &marketEquity, const std::optional<py::array> &industries,
+                                const std::optional<Array> &styles, const std::optional<Array> &portfolios, const std::optional<Array> &alphas,
+                                const std::optional<std::int64_t> &first, std::size_t horizon, std::size_t neweyWestLags, double confidence,
+                                std::size_t threads, const Callback &progress, const Callback &cancel, const qb::FactorRiskConfig &model)
+    {
+        const FactorTables tables(returns, marketEquity, industries, styles);
+        const std::size_t rows = tables.market.returns.rows();
+        const std::size_t assets = tables.market.returns.cols();
+        const qb::TestPortfolios given = testPortfolios(portfolios, rows, assets, "portfolios");
+        const qb::TestPortfolios optimized = testPortfolios(alphas, rows, assets, "alphas");
+        qb::FactorRiskBacktestConfig config;
+        config.model = model;
+        config.first = rowOf(first, model.lookback, "first");
+        config.horizon = horizon;
+        config.bias = {neweyWestLags, confidence};
+        config.threads = threads;
+        const Control control(progress, cancel);
+        qb::FactorRiskBacktest r;
+        {
+            const py::gil_scoped_release release;
+            r = qb::factor_risk_backtest(tables.market, given, optimized, config, control.get());
+        }
+        const auto estimates = [&](std::size_t begin, std::size_t end)
+        {
+            py::list out;
+            for (std::size_t p = begin; p < end; ++p)
+            {
+                out.append(toDict(r.bias[p]));
+            }
+            return out;
+        };
+        py::array_t<double> weights({static_cast<py::ssize_t>(r.as_of.size()), static_cast<py::ssize_t>(optimized.count), static_cast<py::ssize_t>(assets)});
+        std::copy(r.optimized.begin(), r.optimized.end(), weights.mutable_data());
+        py::dict out;
+        out["as_of"] = toIndexArray(r.as_of);
+        out["bias"] = estimates(0, given.count);
+        out["optimized_bias"] = estimates(given.count, r.portfolios);
+        out["volatility"] = toArray(r.volatility, r.as_of.size(), r.portfolios);
+        out["realized"] = toArray(r.realized, r.as_of.size(), r.portfolios);
+        out["omitted"] = toIndexArray(r.omitted);
+        out["optimized_weights"] = weights;
         return out;
     }
 
@@ -3903,6 +4089,83 @@ PYBIND11_MODULE(quantbacktest, m)
         },
         "The crisis windows the report uses by default: from the peak to the trough of the\n"
         "S&P 500 in 2007-2009, 2011, 2020 and 2022.");
+
+    m.def(
+        "factor_risk_model",
+        [](const Array &returns, const Array &marketEquity, const std::optional<py::array> &industries, const std::optional<Array> &styles,
+           std::size_t lookback, double volatilityHalfLife, double correlationHalfLife, double specificHalfLife, std::size_t volatilityLags,
+           std::size_t correlationLags, std::size_t specificLags, std::size_t minimumObservations, std::size_t simulations, std::uint64_t seed,
+           const std::optional<std::int64_t> &asOf, const std::optional<Array> &portfolios)
+        {
+            return factorRiskModel(returns, marketEquity, industries, styles, asOf, portfolios, {lookback, volatilityHalfLife, correlationHalfLife, specificHalfLife, volatilityLags, correlationLags, specificLags, minimumObservations, simulations, seed});
+        },
+        py::arg("returns"), py::arg("market_equity"), py::arg("industries"), py::arg("styles"),
+        py::kw_only(),
+        py::arg("lookback"), py::arg("volatility_half_life"), py::arg("correlation_half_life"), py::arg("specific_half_life"),
+        py::arg("volatility_lags"), py::arg("correlation_lags"), py::arg("specific_lags"), py::arg("minimum_observations"),
+        py::arg("eigenfactor_simulations"), py::arg("seed"),
+        py::arg("as_of") = py::none(), py::arg("portfolios") = py::none(),
+        "Fundamental factor risk model of equities: V = X F X' + diag(delta^2) (ADR-025).\n\n"
+        "returns, market_equity: one row per period, one column per asset, NaN where missing.\n"
+        "industries: integers 0, 1, 2..., -1 where missing, or None. styles: raw\n"
+        "characteristics (periods, assets, styles), standardised here, or None. A row of\n"
+        "these three tables is known at the close of the row and explains the returns of the\n"
+        "next one.\n"
+        "lookback: periods read. Half-lives in periods; lags of Newey-West, 0 for none.\n"
+        "minimum_observations: under it, an asset takes the specific volatility of the assets\n"
+        "that look like it (structural). eigenfactor_simulations: 0 leaves the adjustment\n"
+        "out. as_of: row of the model, the last one by default; no later row is read.\n"
+        "portfolios: weights, one row per portfolio, whose risk is decomposed.\n\n"
+        "Returns a dict: as_of, industries, styles (counts), exposures, factor_covariance,\n"
+        "specific_volatility, structural, factor_returns (one row per period of the\n"
+        "lookback), clipped_eigenvalues, portfolios (volatility, factor_volatility,\n"
+        "specific_volatility, exposures, factor_contributions, specific_contribution,\n"
+        "asset_contributions), convention. Volatilities are per period.");
+
+    m.def(
+        "factor_risk_backtest",
+        [](const Array &returns, const Array &marketEquity, const std::optional<py::array> &industries, const std::optional<Array> &styles,
+           std::size_t lookback, double volatilityHalfLife, double correlationHalfLife, double specificHalfLife, std::size_t volatilityLags,
+           std::size_t correlationLags, std::size_t specificLags, std::size_t minimumObservations, std::size_t simulations, std::uint64_t seed,
+           std::size_t neweyWestLags, const std::optional<Array> &portfolios, const std::optional<Array> &alphas, const std::optional<std::int64_t> &first,
+           std::size_t horizon, double confidence, std::size_t threads, const Callback &progress, const Callback &cancel)
+        {
+            return factorRiskBacktest(returns, marketEquity, industries, styles, portfolios, alphas, first, horizon, neweyWestLags, confidence,
+                                      threads, progress, cancel, {lookback, volatilityHalfLife, correlationHalfLife, specificHalfLife, volatilityLags, correlationLags, specificLags, minimumObservations, simulations, seed});
+        },
+        py::arg("returns"), py::arg("market_equity"), py::arg("industries"), py::arg("styles"),
+        py::kw_only(),
+        py::arg("lookback"), py::arg("volatility_half_life"), py::arg("correlation_half_life"), py::arg("specific_half_life"),
+        py::arg("volatility_lags"), py::arg("correlation_lags"), py::arg("specific_lags"), py::arg("minimum_observations"),
+        py::arg("eigenfactor_simulations"), py::arg("seed"),
+        py::arg("newey_west_lags"), py::arg("portfolios") = py::none(), py::arg("alphas") = py::none(), py::arg("first") = py::none(),
+        py::arg("horizon") = 1, py::arg("confidence") = 0.95, py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
+        "Backtest of factor_risk_model: the volatility forecast for test portfolios, date after\n"
+        "date, against the return that followed.\n\n"
+        "The first arguments are those of factor_risk_model. portfolios: weights, (portfolios,\n"
+        "assets) or (portfolios, periods, assets), read at the row of the forecast. alphas: same\n"
+        "shapes; each gives the portfolio V^-1 alpha of gross exposure one, built from the model\n"
+        "of the date (a constant alpha: minimum variance). first: row of the first forecast,\n"
+        "`lookback` by default. horizon: periods per forecast, which do not overlap.\n"
+        "newey_west_lags: for the standard error of the bias statistic.\n\n"
+        "Returns a dict: as_of (rows), bias and optimized_bias (one estimate per portfolio: 1\n"
+        "when the forecasts are right on average, above 1 when the risk is under-forecast),\n"
+        "volatility and realized (forecasts x portfolios, the optimized ones last, NaN where a\n"
+        "holding is not covered or has no return), omitted (those, counted), optimized_weights\n"
+        "(forecasts x alphas x assets).");
+
+    m.def(
+        "bias_statistic",
+        [](const Array &returns, const Array &volatilities, std::size_t neweyWestLags, double confidence)
+        {
+            return toDict(qb::bias_statistic(vector(returns, "returns"), vector(volatilities, "volatilities"), {neweyWestLags, confidence}));
+        },
+        py::arg("returns"), py::arg("volatilities"),
+        py::kw_only(),
+        py::arg("newey_west_lags"), py::arg("confidence") = 0.95,
+        "Bias statistic of volatility forecasts: the standard deviation of returns over the\n"
+        "volatility forecast before each of them. 1 when the forecasts are right on average,\n"
+        "above 1 when the risk is under-forecast. Returns an estimate with its interval.");
 
     m.def("var_backtest", &varBacktest,
           py::arg("pnl"), py::arg("value_at_risk"),

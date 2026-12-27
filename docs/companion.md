@@ -687,6 +687,13 @@ Contribution de chaque position à la volatilité, $w_i (\Sigma w)_i / \sqrt{w^\
 dont la somme redonne la volatilité totale ; part du risque expliquée par les
 facteurs, part spécifique. La même décomposition sert pour la VaR.
 
+The factors and the specific part come from a factor risk model (`risk_models/factor_risk.hpp`,
+ADR-025, proposed): $V = X F X^\top + \mathrm{diag}(\delta^2)$, with $X$ the exposures to the market, to
+industries and to styles. It is judged by its **bias statistic**, the standard deviation of realised
+returns over the volatility forecast before them: 1 when the forecasts are right on average, above 1 when
+risk is under-forecast. It must be read on optimized portfolios too, since an optimizer looks for the
+errors of the model.
+
 ---
 
 ## 11. Le backtest d'un desk de dérivés : la couverture
@@ -1088,7 +1095,7 @@ include/quantBacktest/
   validation/    §9 : marche en avant, CPCV, DSR, PBO
   attribution/   §10
   hedging/       §11 : boucle calibrer → valoriser → couvrir → constater
-  risk_models/   §12 : Kupiec, Christoffersen, feux tricolores
+  risk_models/   §12 : Kupiec, Christoffersen, feux tricolores ; §10.3: factor risk model
 src/             implémentations, même découpage
 bindings/python/ pybind11 → wheel `quantbacktest`
 tests/           GoogleTest, un fichier par module, tests de propriété du §16
@@ -1212,6 +1219,11 @@ every trial. See [`../blueprint/README.md`](../blueprint/README.md) §5 and the 
   in the model confidence set; exhibit 5 of Harvey and Liu (2015) and the
   minimum backtest lengths of Bailey et al. (2014) are reproduced; the
   effective number of trials recovers blocks of correlated trials.
+- **Factor risk model (B20)**: on simulated markets of known covariance, forecast over true risk is 1
+  for portfolios that are not optimized; the bias statistic is 1 within its interval; no later row
+  changes a model; the contributions sum to the volatility; the optimized portfolio solves $Vw \propto
+  \alpha$; units of market value and of styles change nothing; an asset without data has no risk rather
+  than a filled one.
 - **Strategy language (B11)**: no future for every operator that runs, checked
   against the registry so that a new operator cannot skip it (the evaluation
   at $t$ is the same when every row after $t$ is scrambled); a fundamental is
@@ -1380,6 +1392,8 @@ la page.
 | Référence | Section |
 |---|---|
 | Christoffersen, *Elements of Financial Risk Management*, 2ᵉ éd., Academic Press, 2012 | §12 |
+| Menchero, Orr & Wang, *The Barra US Equity Model (USE4), Methodology Notes*, MSCI, August 2011 | §10.3 |
+| Hartley, Rao & Kiefer, "Variance Estimation with One Unit per Stratum", *Journal of the American Statistical Association* 64, 1969 † | §10.3 |
 | Kupiec, « Techniques for Verifying the Accuracy of Risk Measurement Models », *Journal of Derivatives* 3(2), 1995 | §12.1 |
 | Christoffersen, « Evaluating Interval Forecasts », *International Economic Review* 39(4), 1998 | §12.1 |
 | Comité de Bâle, *Supervisory Framework for the Use of "Backtesting" in Conjunction with the Internal Models Approach to Market Risk Capital Requirements*, janvier 1996 | §12.2 |
