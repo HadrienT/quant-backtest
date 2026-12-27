@@ -532,6 +532,14 @@ allocation method, made of:
   upper bound, or to cash, as declared. A change smaller than `min_trade` is not traded, except a
   full exit. In every case the engine trades only the difference between the new weight and what
   is held: the new distribution is computed first, then only the net quantity is sold or bought.
+- **an asset that left the universe** since the last estimation: a trigger that would trade it sells
+  it, whole, since the engine refuses any positive target outside the universe. Its weight goes to
+  cash until the next estimation, even if it is a member again before. An asset that no rule moves,
+  or moves by less than `min_trade`, is kept, and receives nothing of what a partial rebalancing
+  takes from the others (issue #110). The sale can leave fewer positions than the risk-contribution
+  cap needs: the run then stops, as above. Like any order, a sale that finds no quote is not sent
+  again before a rule or the calendar asks for it. Keeping it until the next estimation in every case was set aside: the caps
+  would not act on it, and an action `reestimate` already sells it;
 - **a cooldown** in trading days after a rebalancing, during which the triggers are not checked;
   and the triggers are never checked while a decision waits for its execution (`BookView::pending`):
   the book does not show it yet. A decision waits even when it is due after the last day of the
@@ -1224,8 +1232,7 @@ equation is derived in `risk_models/factor_risk.hpp`).
 
 ## ADR-026 — Residual arbitrage: one tradable hedge per sector, a beta fixed at the opening
 
-**Status.** Proposed on 2026-12-27 (issue #61). The maintainer chose the factors that day (point 1: the
-sector ETFs first); they have not accepted the rest yet. `docs/contract.md` changes, by additions only.
+**Status.** Accepted, all seven choices as taken here, by the maintainer on 2026-12-27 (issue #61). `docs/contract.md` changes, by additions only.
 
 **Context.** ADR-022 decided how a position that opens at one threshold and closes at another is held:
 a fold over the past data. It left to this lot the factor model of `stat_arb_residual`, its hedging leg

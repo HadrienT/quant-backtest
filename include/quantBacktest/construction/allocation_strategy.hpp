@@ -204,10 +204,11 @@ namespace quantBacktest
 
         OnUndefined on_undefined = OnUndefined::Fail;
 
-        /// For the equal-weight comparison: on a rebalancing day on which no
-        /// asset can be held, it holds nothing. False: such a day is an
+        /// For the equal-weight comparison: on a day on which no asset can be
+        /// held, or on which the positions to size are too few for the
+        /// risk-contribution cap, it holds nothing. False: such a day is an
         /// `Error`, whatever `on_undefined` says.
-        bool idle_without_assets = false;
+        bool idle_without_portfolio = false;
 
         /// For pairs_distance, and only for it: the lookback, the bounds and
         /// the other fields above are then not read, those that would act on
@@ -319,11 +320,17 @@ namespace quantBacktest
         void estimate(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
         void estimateOrThrow(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
         void sellEverything(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
-        void checkTriggers(const MarketView &market, Decision &decision);
+        void checkTriggers(const MarketView &market, Decision &decision, std::vector<RebalanceReason> &reasons);
+        template <class Rebalance>
+        void orIdle(const MarketView &market, Decision &decision, const std::vector<RebalanceReason> &reasons, Rebalance &&rebalance);
+        void idle(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
         std::vector<Real> signalWeights(const SignalDay &day, std::span<const Index> eligible) const;
         void widenLegs(SignalDay &day, std::span<const Index> eligible) const;
         std::vector<Real> constrained(std::vector<Real> w, const SignalDay &day, std::span<const Index> eligible) const;
         void sizeFull(std::span<Real> weights, std::span<const Real> covariance, std::span<const Index> assets, std::vector<RebalanceReason> &reasons);
+        /// Whether a target weight trades the asset: a full exit does, a change
+        /// below the minimum trade does not.
+        bool moves(Index asset, Real weight) const;
         bool emit(const MarketView &market, Decision &decision, std::vector<Real> weights, bool partial, std::vector<RebalanceReason> reasons, Real sharpe,
                   Real shrinkage, Index eligible);
         std::vector<Real> covarianceOf(const MarketView &market, std::span<const Index> assets) const;
@@ -409,7 +416,8 @@ namespace quantBacktest
     ///
     /// - the equal-weight portfolio, rebalanced on the same days, over every
     ///   asset that can be held (the selection of a script left out), and in
-    ///   cash on a day when none can; for
+    ///   cash on a day when none can, or when its positions are too few for
+    ///   the risk-contribution cap; for
     ///   pairs_distance, over the assets eligible for formation, from the
     ///   first formation date on; for stat_arb_residual, which has no
     ///   calendar, over the stocks quoted over the window, as their hedge is,

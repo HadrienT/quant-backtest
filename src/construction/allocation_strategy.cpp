@@ -503,14 +503,16 @@ namespace quantBacktest
         const RebalancePolicy &policy = config_.rebalancing;
         if (calendar_fires(policy.calendar, market.dates(), t))
         {
-            estimate(market, decision, {{RebalanceCause::Calendar}});
+            orIdle(market, decision, {{RebalanceCause::Calendar}}, [&]
+                   { estimate(market, decision, {{RebalanceCause::Calendar}}); });
             return;
         }
         if (target_.empty())
         {
             if (policy.calendar.rule == CalendarRule::None)
             {
-                estimate(market, decision, {{RebalanceCause::Initial}});
+                orIdle(market, decision, {{RebalanceCause::Initial}}, [&]
+                       { estimate(market, decision, {{RebalanceCause::Initial}}); });
             }
             return;
         }
@@ -520,7 +522,51 @@ namespace quantBacktest
         {
             return;
         }
-        checkTriggers(market, decision);
+        std::vector<RebalanceReason> reasons;
+        orIdle(market, decision, reasons, [&]
+               { checkTriggers(market, decision, reasons); });
+    }
+
+    // The equal-weight comparison under the risk-contribution cap of the
+    // strategy: with too few positions no portfolio respects it, and the
+    // comparison holds nothing, as on a day without an asset (issue #111).
+    template <class Rebalance>
+    void AllocationStrategy::orIdle(const MarketView &market, Decision &decision, const std::vector<RebalanceReason> &reasons, Rebalance &&rebalance)
+    {
+        if (!config_.idle_without_portfolio)
+        {
+            rebalance();
+            return;
+        }
+        try
+        {
+            rebalance();
+        }
+        catch (const TooFewPositions &)
+        {
+            idle(market, decision, reasons);
+        }
+    }
+
+    void AllocationStrategy::idle(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons)
+    {
+        // The unscaled portfolio holds nothing either, even when its scaling
+        // has decided nothing yet.
+        if (!shadow_.empty())
+        {
+            shadow_.assign(market.assets(), 0.0);
+            shadowDay_ = market.day();
+        }
+        // A sale that was not filled is asked again.
+        const bool holds = std::any_of(held_.begin(), held_.end(), [](Real w)
+                                       { return w != 0.0; });
+        if (holds || !target_.empty())
+        {
+            sellEverything(market, decision, std::move(reasons));
+            // Without a calendar, the next day with a portfolio builds it
+            // again, as the first one.
+            target_.clear();
+        }
     }
 
     // ADR-022. The sides are read after every close, whatever orders wait: the
@@ -906,25 +952,9 @@ namespace quantBacktest
             }
         }
         const Index n = eligible.size();
-        if (n == 0 && config_.idle_without_assets)
+        if (n == 0 && config_.idle_without_portfolio)
         {
-            // The unscaled portfolio holds nothing either, even when its
-            // scaling has decided nothing yet.
-            if (!shadow_.empty())
-            {
-                shadow_.assign(assets, 0.0);
-                shadowDay_ = t;
-            }
-            // A sale that was not filled is asked again.
-            const bool holds = std::any_of(held_.begin(), held_.end(), [](Real w)
-                                           { return w != 0.0; });
-            if (holds || !target_.empty())
-            {
-                sellEverything(market, decision, std::move(reasons));
-                // Without a calendar, the next day with an asset builds the
-                // portfolio again, as the first one.
-                target_.clear();
-            }
+            idle(market, decision, std::move(reasons));
             return;
         }
         if (n == 0)
@@ -1316,13 +1346,17 @@ namespace quantBacktest
         }
     }
 
-    void AllocationStrategy::checkTriggers(const MarketView &market, Decision &decision)
+    // An asset that left the universe since the last estimation cannot be
+    // bought, nor kept at a part of its weight. A rule that would trade it
+    // sells it, its weight going to cash until the next estimation; an asset
+    // that no rule moves, or moves by less than the minimum trade, stays as it
+    // is (issue #110, ADR-018).
+    void AllocationStrategy::checkTriggers(const MarketView &market, Decision &decision, std::vector<RebalanceReason> &reasons)
     {
         const RebalancePolicy &policy = config_.rebalancing;
         const Index t = market.day();
         const Index assets = market.assets();
         const Real ppy = config_.periods_per_year;
-        std::vector<RebalanceReason> reasons;
 
         // Drift of each weight held from its target.
         std::vector<Real> width(assets, kNaN);
@@ -1468,18 +1502,35 @@ namespace quantBacktest
                     sized.push_back(i);
                 }
             }
-            std::vector<Real> w(sized.size());
-            for (Index j = 0; j < sized.size(); ++j)
+            // The others are sized again without an asset that is sold: at
+            // most one more pass per asset.
+            const std::vector<RebalanceReason> causes = reasons;
+            for (bool settled = false; !settled;)
             {
-                w[j] = base_[sized[j]];
-            }
-            if (policy.has_risk_rules() && !sized.empty())
-            {
-                sizeFull(w, covarianceOf(market, sized), sized, reasons);
-            }
-            for (Index j = 0; j < sized.size(); ++j)
-            {
-                proposal[sized[j]] = w[j];
+                reasons = causes;
+                std::vector<Real> w(sized.size());
+                for (Index j = 0; j < sized.size(); ++j)
+                {
+                    w[j] = base_[sized[j]];
+                }
+                if (policy.has_risk_rules() && !sized.empty())
+                {
+                    sizeFull(w, covarianceOf(market, sized), sized, reasons);
+                }
+                settled = true;
+                for (Index j = 0; j < sized.size(); ++j)
+                {
+                    const Index i = sized[j];
+                    proposal[i] = w[j];
+                    if (!market.in_universe(t, i) && moves(i, w[j]))
+                    {
+                        proposal[i] = 0.0;
+                        base_[i] = 0.0;
+                        settled = false;
+                    }
+                }
+                std::erase_if(sized, [&](Index i)
+                              { return base_[i] == 0.0; });
             }
             for (Index i = 0; i < assets; ++i)
             {
@@ -1487,59 +1538,98 @@ namespace quantBacktest
                 {
                     target_[i] = proposal[i];
                 }
+                if (proposal[i] != 0.0 && !market.in_universe(t, i))
+                {
+                    proposal[i] = kNaN;
+                }
             }
             emit(market, decision, std::move(proposal), false, std::move(reasons), kNaN, kNaN, sized.size());
             return;
         }
 
-        // A partial rebalancing, from what is held.
-        std::vector<Real> proposal = held_;
-        for (const Index i : drifting)
-        {
-            proposal[i] = target_[i] + std::copysign(width[i], held_[i] - target_[i]);
-        }
+        // A partial rebalancing, from what is held. An asset outside the
+        // universe that a rule moves is sold, and the others are sized again
+        // without it: at most one more pass per asset.
         const bool risk = !volatile_.empty() || contributionFired || targetFired;
-        if (!measured.empty())
+        std::vector<std::uint8_t> sold(assets, 0);
+        std::vector<Real> proposal;
+        for (bool settled = false; !settled;)
         {
-            const Index m = measured.size();
-            std::vector<Real> w(m);
-            for (Index j = 0; j < m; ++j)
+            proposal = held_;
+            for (const Index i : drifting)
             {
-                w[j] = proposal[measured[j]];
+                proposal[i] = target_[i] + std::copysign(width[i], held_[i] - target_[i]);
             }
-            std::vector<std::uint8_t> receives(m, 1);
-            if (!volatile_.empty())
+            for (Index i = 0; i < assets; ++i)
             {
-                const VolatilityCap &cap = *policy.volatility_cap;
-                Real freed = 0.0;
-                for (const Index j : volatile_)
+                if (sold[i] != 0)
                 {
-                    const Real before = sigma_[measured[j]];
-                    const Real was = is_missing(before) ? 1.0 : std::min(1.0, cap.maximum / before);
-                    const Real now = std::min(1.0, cap.maximum / sigma[j]);
-                    const Real resized = w[j] * now / was;
-                    freed += w[j] - resized;
-                    w[j] = resized;
-                    receives[j] = 0;
-                    sigma_[measured[j]] = sigma[j];
-                }
-                if (cap.action == CapAction::Redistribute && freed > 0.0)
-                {
-                    redistribute(w, freed, receives, config_.max_weight);
+                    proposal[i] = 0.0;
                 }
             }
-            if (policy.risk_contribution_cap)
+            if (!measured.empty())
             {
-                const RiskContributionCap &cap = *policy.risk_contribution_cap;
-                cap_risk_contributions(w, covariance, cap.maximum, cap.action, config_.max_weight, receives, measured, nullptr);
+                const Index m = measured.size();
+                std::vector<Real> w(m);
+                std::vector<std::uint8_t> receives(m, 1);
+                for (Index j = 0; j < m; ++j)
+                {
+                    w[j] = proposal[measured[j]];
+                    receives[j] = market.in_universe(t, measured[j]) ? 1 : 0;
+                }
+                if (!volatile_.empty())
+                {
+                    const VolatilityCap &cap = *policy.volatility_cap;
+                    Real freed = 0.0;
+                    for (const Index j : volatile_)
+                    {
+                        const Real before = sigma_[measured[j]];
+                        const Real was = is_missing(before) ? 1.0 : std::min(1.0, cap.maximum / before);
+                        const Real now = std::min(1.0, cap.maximum / sigma[j]);
+                        const Real resized = w[j] * now / was;
+                        freed += w[j] - resized;
+                        w[j] = resized;
+                        receives[j] = 0;
+                    }
+                    if (cap.action == CapAction::Redistribute && freed > 0.0)
+                    {
+                        redistribute(w, freed, receives, config_.max_weight);
+                    }
+                }
+                if (policy.risk_contribution_cap)
+                {
+                    const RiskContributionCap &cap = *policy.risk_contribution_cap;
+                    cap_risk_contributions(w, covariance, cap.maximum, cap.action, config_.max_weight, receives, measured, nullptr);
+                }
+                if (targetFired)
+                {
+                    scale_to_volatility(w, covariance, *policy.volatility_target, ppy, nullptr);
+                }
+                for (Index j = 0; j < m; ++j)
+                {
+                    proposal[measured[j]] = w[j];
+                }
             }
-            if (targetFired)
+            settled = true;
+            for (Index i = 0; i < assets; ++i)
             {
-                scale_to_volatility(w, covariance, *policy.volatility_target, ppy, nullptr);
+                if (sold[i] == 0 && !is_missing(proposal[i]) && !market.in_universe(t, i) && moves(i, proposal[i]))
+                {
+                    sold[i] = 1;
+                    settled = false;
+                }
             }
-            for (Index j = 0; j < m; ++j)
+        }
+        for (const Index j : volatile_)
+        {
+            sigma_[measured[j]] = sigma[j];
+        }
+        for (Index i = 0; i < assets; ++i)
+        {
+            if (sold[i] != 0)
             {
-                proposal[measured[j]] = w[j];
+                target_[i] = 0.0;
+                base_[i] = 0.0;
             }
         }
         if (risk)
@@ -1555,10 +1645,21 @@ namespace quantBacktest
         emit(market, decision, std::move(proposal), true, std::move(reasons), kNaN, kNaN, measured.size());
     }
 
+    bool AllocationStrategy::moves(Index asset, Real weight) const
+    {
+        const Real minimum = config_.rebalancing.min_trade;
+        const Real now = held_[asset];
+        if (weight == now)
+        {
+            return false;
+        }
+        const bool exit = weight == 0.0 && now != 0.0;
+        return exit || is_missing(now) || !(minimum > 0.0) || std::abs(weight - now) >= minimum;
+    }
+
     bool AllocationStrategy::emit(const MarketView &market, Decision &decision, std::vector<Real> weights, bool partial,
                                   std::vector<RebalanceReason> reasons, Real sharpe, Real shrinkage, Index eligible)
     {
-        const Real minimum = config_.rebalancing.min_trade;
         bool trades = false;
         for (Index i = 0; i < weights.size(); ++i)
         {
@@ -1566,15 +1667,8 @@ namespace quantBacktest
             {
                 continue;
             }
-            const Real now = held_[i];
             // Partial: an asset no rule moved is not traded at all.
-            if (partial && weights[i] == now)
-            {
-                weights[i] = kNaN;
-                continue;
-            }
-            const bool exit = weights[i] == 0.0 && now != 0.0;
-            if (minimum > 0.0 && !is_missing(now) && !exit && std::abs(weights[i] - now) < minimum)
+            if (!moves(i, weights[i]) && (partial || config_.rebalancing.min_trade > 0.0))
             {
                 weights[i] = kNaN;
                 continue;
@@ -1681,9 +1775,10 @@ namespace quantBacktest
             equal.cohorts = 1;
             equal.band.reset();
             // It starts as soon as its window is full, before a strategy whose
-            // signal looks further back: a day without an asset is then no
-            // reason to refuse the run (issue #103).
-            equal.idle_without_assets = true;
+            // signal looks further back: a day without an asset, or with too
+            // few positions for the risk-contribution cap, is then no reason
+            // to refuse the run (issues #103 and #111).
+            equal.idle_without_portfolio = true;
             AllocationStrategy equalWeight(equal);
             out.equal_weight = run_strategy(market, equalWeight, roots.get(), again, share(control, done++ / runs, 1.0 / runs));
 
