@@ -233,6 +233,7 @@ namespace quantBacktest
             Vector weights;
             Matrix inverse;
             Matrix expansion;
+            Matrix centre;
             Vector factors;
             Vector residuals;
             Vector leverage;
@@ -282,6 +283,7 @@ namespace quantBacktest
             }
             const Eigen::Index n = idx(kept.size());
             c.expansion = d.expansion;
+            c.centre = d.centre;
             if (n <= c.expansion.cols())
             {
                 throw Error("there are not more assets than factors" + at);
@@ -569,16 +571,20 @@ namespace quantBacktest
             Vector factors = Vector::Zero(now.factors.size());
             Vector residuals = Vector::Zero(idx(assets));
             Vector total = Vector::Zero(idx(assets));
+            Vector leverage = Vector::Zero(idx(assets));
             std::vector<Index> observations(assets, 0);
             for (Index t = 0; t < past.size(); ++t)
             {
-                factors += factorWeights(idx(t)) * past[t].factors.cwiseAbs2();
+                // Under the industry constraint of the period judged, as the
+                // covariance of a model is under that of its date.
+                factors += factorWeights(idx(t)) * (now.centre * past[t].factors).cwiseAbs2();
                 for (Index a = 0; a < past[t].assets.size(); ++a)
                 {
                     const Index i = past[t].assets[a];
                     const Real u = past[t].residuals(idx(a));
                     residuals(idx(i)) += specificWeights(idx(t)) * u * u;
                     total(idx(i)) += specificWeights(idx(t));
+                    leverage(idx(i)) += past[t].leverage(idx(a));
                     ++observations[i];
                 }
             }
@@ -596,7 +602,10 @@ namespace quantBacktest
             for (Index a = 0; a < now.assets.size(); ++a)
             {
                 const Index i = now.assets[a];
-                if (observations[i] >= config.minimum_observations && residuals(idx(i)) > 0.0)
+                // An asset that made its industry has no residual to compare
+                // with: the model refuses it at the same leverage.
+                if (observations[i] >= config.minimum_observations && residuals(idx(i)) > 0.0 &&
+                    leverage(idx(i)) < 0.5 * static_cast<Real>(observations[i]))
                 {
                     const Real u = now.residuals(idx(a));
                     // The regression weights are the roots of the market values.
@@ -748,11 +757,11 @@ namespace quantBacktest
         void check_history(Index as_of, const FactorRiskConfig &config)
         {
             // The oldest cross-section needs the exposures of the row before.
-            const Index first = config.first_forecast();
-            if (as_of < first)
+            if (as_of < config.lookback || as_of - config.lookback < config.regime_lookback)
             {
-                throw Error("the lookback of " + std::to_string(first) + " periods starts before the data: the first possible forecast is at row " +
-                            std::to_string(first));
+                throw Error("the lookback of " + std::to_string(config.lookback) + " periods" +
+                            (config.regime_lookback > 0 ? ", after the " + std::to_string(config.regime_lookback) + " of the volatility regime," : "") +
+                            " starts before the data: the first possible forecast is at row " + std::to_string(config.first_forecast()));
             }
         }
 

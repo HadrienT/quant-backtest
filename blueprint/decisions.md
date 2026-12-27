@@ -1086,7 +1086,9 @@ about one below that of the call: the quadratic was read at the wrong point, wit
 
 ## ADR-025 — An equity factor risk model: exposures are given, estimation noise is taken off, and the bias statistic judges it
 
-**Status.** Proposed on 2026-12-27; the maintainer has not accepted it yet. `docs/contract.md` changes, by additions only.
+**Status.** Proposed on 2026-12-27; the maintainer waits for the trial on real data before accepting
+it. `docs/contract.md` changes: new functions, whose arguments have no default, so an argument added later
+(the volatility regime) breaks their callers. There is none yet.
 
 **Context.** Without a risk model, the profit of a strategy cannot be told apart from a bet on the
 market, a sector or a style before it is realised: `factor_regression` only says it afterwards. The
@@ -1117,7 +1119,9 @@ Orr and Wang, *The Barra US Equity Model (USE4), Methodology Notes*, MSCI, Augus
    appendix B, p. 40-42, without the scaling of eq. B8). The tables say why.
    **So is the volatility regime adjustment** (USE4, sections 4.3 and 5.3, p. 25 and 32), left out with
    `regime_lookback=0`: one multiplier for the factor volatilities and one for the specific ones, read
-   from how large the last returns were against their forecasts. It is measured below.
+   from how large the last returns were against their forecasts, one period at a time and so without the
+   Newey-West lags. An asset that weighed half of its regression or more is left out of the specific one.
+   It is measured below.
 6. **The judge is the bias statistic** (USE4, appendix A, p. 36), with an interval that holds for fat
    tails and serial dependence, on portfolios given by the caller **and** on portfolios optimized with
    the model itself, where its errors show first.
@@ -1222,12 +1226,14 @@ In the last column the volatility of the whole market moves (its logarithm has a
 | optimized, random alpha | 1.009 (0.001); 1% | 1.006 (0.001); 1% | 1.006 (0.001); 1% |
 | optimized, factor alpha | 1.056 (0.006); 7% | 1.055 (0.006); 7% | 1.055 (0.007); 7% |
 
-- **The regime adjustment makes each forecast more exact, and does not change the bias**: the typical error
+- **The regime adjustment makes each forecast more exact, with no measurable change of the bias**: the typical error
   falls from 33-35 % to 26-27 % with a half-life of 42, and to 21-22 % with 21. When the volatility does not
   move it costs one point at most. Averaged over the ten markets, the model without it is not biased for
   the portfolios that are not optimized: its errors go both ways, too low when the volatility rises, too
-  high when it falls. A shorter half-life wins here because the simulated volatility reverts with a
-  half-life of 60 periods; real data must choose it.
+  high when it falls. **This is the best case for it**: one level moves every volatility of the simulated
+  market, which is what one multiplier per block can follow and what a single day of 200 returns shows,
+  so the shorter half-life wins. It says nothing of a volatility that moves in one industry or style.
+  Real data must choose the half-life.
 - *A shock on one industry*, its volatility multiplied by 4 over the last 60 periods: for the largest
   industry less the market (200 assets, 100 markets), the forecast is 0.994 (0.001) of the volatility of
   that portfolio read with the same half-life, against 1.002 (0.002) without a shock. With a half-life of

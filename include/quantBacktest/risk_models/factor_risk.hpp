@@ -162,7 +162,8 @@ namespace quantBacktest
     /// The specific volatilities have their own multiplier, from the residuals
     /// averaged by market value (eq. 5.10 to 5.12, p. 32). Estimated returns
     /// are compared with forecasts of estimated returns, both with their noise,
-    /// and without Newey-West lags, since one period is judged at a time.
+    /// and without Newey-West lags, since one period is judged at a time. An
+    /// asset that weighed half of its regression or more is left out.
     ///
     /// The industries are those of the rows read. Throws when one of them has
     /// no asset in a cross-section, when factors are collinear, and when an
