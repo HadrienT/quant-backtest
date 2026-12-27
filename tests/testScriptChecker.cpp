@@ -437,6 +437,7 @@ namespace quantBacktest::script
         const std::string paper = portfolio("", "");
         EXPECT_EQ(errorsOf(head + paper, shorts), "");
         EXPECT_EQ(errorsOf(head + portfolio("mean", "own"), shorts), "");
+        EXPECT_EQ(errorsOf(head + portfolio("hedge", "daily"), shorts), "");
         EXPECT_EQ(errorsOf(schedule("rebalance none, execute same_close, lag 1d") + paper, shorts), "");
         EXPECT_EQ(errorsOf(head + paper), "line 4, column 11: stat_arb_residual holds a short leg: the run must allow short selling (allow_short)\n");
         for (const auto &[name, value] : parameters)
@@ -448,7 +449,7 @@ namespace quantBacktest::script
             EXPECT_EQ(std::count(errors.begin(), errors.end(), '\n'), 1) << errors;
         }
         for (const auto &[name, value] : std::vector<std::pair<std::string, std::string>>{
-                 {"sectors", "universe"}, {"sectors", "etf"}, {"sectors", "12"}, {"hedges", "universe"}, {"window", "4d"}, {"window", "3m"}, {"reversion", "0d"}, {"open_long", "0"}, {"open_long", "0.5"}, {"open_short", "-1"}, {"close_long", "1.25"}, {"close_long", "-0.1"}, {"close_short", "2"}, {"mean", "zero"}, {"hedge", "daily"}, {"size", "0%"}, {"size", "101%"}, {"size", "2"}})
+                 {"sectors", "universe"}, {"sectors", "etf"}, {"sectors", "12"}, {"hedges", "universe"}, {"window", "4d"}, {"window", "3m"}, {"reversion", "0d"}, {"open_long", "0"}, {"open_long", "0.5"}, {"open_short", "-1"}, {"close_long", "1.25"}, {"close_long", "-0.1"}, {"close_short", "2"}, {"mean", "zero"}, {"hedge", "weekly"}, {"size", "0%"}, {"size", "101%"}, {"size", "2"}})
         {
             const std::string errors = errorsOf(head + portfolio(name, value), shorts);
             EXPECT_EQ(errors.find("line 4, column "), 0u) << name << "=" << value << ": " << errors;
@@ -468,6 +469,50 @@ namespace quantBacktest::script
                       "line 5, column 9: " + overlay.substr(0, overlay.find('(')) +
                           " does not apply to stat_arb_residual: the size of a position is fixed when it opens, and nothing may hold back its closing\n");
         }
+    }
+
+    // ADR-029: the same portfolio on principal components.
+    TEST(ScriptChecker, ChecksTheResidualsOnComponents)
+    {
+        CheckOptions shorts;
+        shorts.allow_short = true;
+        const std::vector<std::pair<std::string, std::string>> parameters{
+            {"hedges", "spy"}, {"correlation", "252d"}, {"components", "15"}, {"window", "60d"}, {"reversion", "30d"}, {"open_long", "1.25"}, {"close_long", "0.5"}, {"open_short", "1.25"}, {"close_short", "0.75"}, {"mean", "centered"}, {"hedge", "daily"}, {"size", "2%"}};
+        const auto script = [&](const std::string &name, const std::string &value, const std::string &schedule = "rebalance none")
+        {
+            std::string text;
+            for (const auto &[parameter, written] : parameters)
+            {
+                const std::string &v = parameter == name ? value : written;
+                if (!v.empty())
+                {
+                    text += (text.empty() ? "" : ", ") + parameter + "=" + v;
+                }
+            }
+            return "strategy \"t\"\nuniverse all\nschedule " + schedule + "\nportfolio stat_arb_pca(" + text + ")\n";
+        };
+        EXPECT_EQ(errorsOf(script("", ""), shorts), "");
+        EXPECT_EQ(errorsOf(script("hedge", "opening"), shorts), "");
+        EXPECT_EQ(errorsOf(script("components", "56"), shorts), "");
+        EXPECT_EQ(errorsOf(script("correlation", "60d"), shorts), "");
+        EXPECT_EQ(errorsOf(script("", "")), "line 4, column 11: stat_arb_pca holds a short leg: the run must allow short selling (allow_short)\n");
+        for (const auto &[name, value] : parameters)
+        {
+            const std::string errors = errorsOf(script(name, ""), shorts);
+            EXPECT_NE(errors.find("'" + name + "'"), std::string::npos) << errors;
+            EXPECT_NE(errors.find("Avellaneda and Lee"), std::string::npos) << errors;
+            EXPECT_EQ(std::count(errors.begin(), errors.end(), '\n'), 1) << errors;
+        }
+        for (const auto &[name, value] : std::vector<std::pair<std::string, std::string>>{
+                 {"hedges", "universe"}, {"correlation", "59d"}, {"correlation", "1y"}, {"components", "0"}, {"components", "57"}, {"components", "1.5"}, {"window", "18d"}, {"hedge", "weekly"}, {"close_short", "2"}})
+        {
+            const std::string errors = errorsOf(script(name, value), shorts);
+            EXPECT_EQ(errors.find("line 4, column "), 0u) << name << "=" << value << ": " << errors;
+            EXPECT_EQ(std::count(errors.begin(), errors.end(), '\n'), 1) << errors;
+        }
+        EXPECT_EQ(errorsOf(script("", "", "rebalance none, cooldown 5d"), shorts),
+                  "line 3, column 35: cooldown does not apply to stat_arb_pca: it could hold back the closing of a position\n");
+        EXPECT_NE(errorsOf(script("", "", "rebalance monthly"), shorts).find("stat_arb_pca reads its residuals after every close"), std::string::npos);
     }
 
     TEST(ScriptChecker, ChecksTheSignalPortfolios)

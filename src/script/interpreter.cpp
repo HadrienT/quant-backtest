@@ -438,6 +438,10 @@ namespace quantBacktest::script
                 {
                     return back(s, portfolio.argument("formation")) >= 0;
                 }
+                if (portfolio.text == "stat_arb_pca")
+                {
+                    return back(s, portfolio.argument("correlation")) >= 0;
+                }
                 if (back(s, portfolio.argument("window")) < 0)
                 {
                     return false;
@@ -1962,11 +1966,11 @@ namespace quantBacktest::script
             pairs.normalized = p.argument("normalized").text == "trading" ? PairNormalization::Trading : PairNormalization::Formation;
             a.pairs = pairs;
         }
-        else if (p.text == "stat_arb_residual")
+        else if (p.text == "stat_arb_residual" || p.text == "stat_arb_pca")
         {
-            // `hedge` has one value.
             a.method = AllocationMethod::StatArbResidual;
             ResidualConfig residuals;
+            residuals.daily_hedge = p.argument("hedge").text == "daily";
             residuals.window = whole(p.argument("window"));
             residuals.reversion = p.argument("reversion").number;
             residuals.open_long = p.argument("open_long").number;
@@ -1975,9 +1979,17 @@ namespace quantBacktest::script
             residuals.close_short = p.argument("close_short").number;
             residuals.centered = p.argument("mean").text == "centered";
             residuals.size = p.argument("size").number;
-            const Groups &sectors = prepared.groups.at(p.argument("sectors").text);
-            residuals.sectors.assign(sectors.group.begin(), sectors.group.end());
-            residuals.sectors_by_date = sectors.by_date;
+            if (p.text == "stat_arb_pca")
+            {
+                residuals.components = whole(p.argument("components"));
+                residuals.estimation = whole(p.argument("correlation"));
+            }
+            else
+            {
+                const Groups &sectors = prepared.groups.at(p.argument("sectors").text);
+                residuals.sectors.assign(sectors.group.begin(), sectors.group.end());
+                residuals.sectors_by_date = sectors.by_date;
+            }
             const Groups &hedges = prepared.groups.at(p.argument("hedges").text);
             residuals.hedges.assign(hedges.group.begin(), hedges.group.end());
             residuals.hedges_by_date = hedges.by_date;

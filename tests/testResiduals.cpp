@@ -16,8 +16,11 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <numeric>
+#include <optional>
 #include <random>
 #include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,6 +48,10 @@ namespace quantBacktest
             std::vector<std::int64_t> sectors;
             std::vector<std::int64_t> hedges;
             Real reversion = 15.0;
+            bool daily = false;
+            /// With components, the asset 0 hedges every stock, and the asset 1
+            /// is one of them.
+            Index components = 0;
 
             ResidualMarket(Index rows, Index stocks, std::uint64_t seed, Real b = 0.75)
             {
@@ -108,6 +115,18 @@ namespace quantBacktest
                 c.sectors_by_date = true;
                 c.hedges = hedges;
                 c.hedges_by_date = true;
+                c.daily_hedge = daily;
+                if (components > 0)
+                {
+                    c.components = components;
+                    c.estimation = window + 10;
+                    c.sectors.clear();
+                    c.sectors_by_date = false;
+                    for (std::int64_t &code : c.hedges)
+                    {
+                        code = code == 0 ? 7 : -1;
+                    }
+                }
                 return c;
             }
 
@@ -190,6 +209,23 @@ namespace quantBacktest
             e.m.addSplit(7, 80, 2.0);
             e.m.dividends.push_back({9, e.m.dates[100], 1.0});
             return e;
+        }
+
+        // The four strategies: a hedge per sector or components, set at the
+        // openings or every day.
+        std::vector<ResidualMarket> variants(const ResidualMarket &market)
+        {
+            std::vector<ResidualMarket> out;
+            for (const Index components : {Index{0}, Index{2}})
+            {
+                for (const bool daily : {false, true})
+                {
+                    out.push_back(market);
+                    out.back().components = components;
+                    out.back().daily = daily;
+                }
+            }
+            return out;
         }
 
         // The definition, written again: the cumulated residual of a regression
@@ -354,6 +390,225 @@ namespace quantBacktest
     }
 
     // Equation 16, at each threshold and on both sides of it.
+    namespace
+    {
+
+        // Returns of `assets` assets on three hidden factors, plus noise.
+        std::vector<std::vector<Real>> factorReturns(Index assets, Index days, std::uint64_t seed)
+        {
+            std::mt19937_64 rng(seed);
+            std::normal_distribution<Real> normal(0.0, 1.0);
+            std::vector<std::vector<Real>> out(assets, std::vector<Real>(days));
+            std::vector<std::array<Real, 3>> loadings(assets);
+            for (std::array<Real, 3> &l : loadings)
+            {
+                l = {1.0 + 0.3 * normal(rng), normal(rng), normal(rng)};
+            }
+            for (Index t = 0; t < days; ++t)
+            {
+                const std::array<Real, 3> f = {0.010 * normal(rng), 0.006 * normal(rng), 0.004 * normal(rng)};
+                for (Index i = 0; i < assets; ++i)
+                {
+                    out[i][t] = loadings[i][0] * f[0] + loadings[i][1] * f[1] + loadings[i][2] * f[2] + 0.01 * (1.0 + static_cast<Real>(i % 4)) * normal(rng);
+                }
+            }
+            return out;
+        }
+
+        std::vector<std::span<const Real>> views(const std::vector<std::vector<Real>> &rows)
+        {
+            return {rows.begin(), rows.end()};
+        }
+
+        // Gaussian elimination in long double: the residuals of y on a constant
+        // and on `factors`.
+        std::vector<Real> leastSquares(const std::vector<Real> &y, const std::vector<std::vector<Real>> &factors)
+        {
+            const Index n = y.size();
+            const Index k = factors.size() + 1;
+            const auto x = [&](Index t, Index j)
+            { return j == 0 ? 0.01L : static_cast<long double>(factors[j - 1][t]); };
+            std::vector<std::vector<long double>> a(k, std::vector<long double>(k + 1, 0.0L));
+            for (Index r = 0; r < k; ++r)
+            {
+                for (Index t = 0; t < n; ++t)
+                {
+                    for (Index c = 0; c < k; ++c)
+                    {
+                        a[r][c] += x(t, r) * x(t, c);
+                    }
+                    a[r][k] += x(t, r) * y[t];
+                }
+            }
+            for (Index p = 0; p < k; ++p)
+            {
+                for (Index r = 0; r < k; ++r)
+                {
+                    if (r != p)
+                    {
+                        const long double f = a[r][p] / a[p][p];
+                        for (Index c = p; c <= k; ++c)
+                        {
+                            a[r][c] -= f * a[p][c];
+                        }
+                    }
+                }
+            }
+            std::vector<Real> out(n);
+            for (Index t = 0; t < n; ++t)
+            {
+                long double e = y[t];
+                for (Index j = 0; j < k; ++j)
+                {
+                    e -= a[j][k] / a[j][j] * x(t, j);
+                }
+                out[t] = static_cast<Real>(e);
+            }
+            return out;
+        }
+
+    } // namespace
+
+    // The definition of an eigenvector, with more days than assets and with
+    // fewer: rho v = lambda v, unit length, decreasing, and the returns of two
+    // portfolios are uncorrelated, of variance lambda.
+    TEST(Eigenportfolios, AreThoseOfTheCorrelationMatrix)
+    {
+        for (const auto &[assets, days] : {std::pair<Index, Index>{12, 80}, {40, 25}})
+        {
+            std::vector<std::vector<Real>> returns = factorReturns(assets, days, 3);
+            // One that does not move.
+            returns[5].assign(days, 0.0);
+            const Index m = 6;
+            const std::optional<Eigenportfolios> found = eigenportfolios(views(returns), m);
+            ASSERT_TRUE(found);
+            ASSERT_EQ(found->eigenvalues.size(), m);
+            ASSERT_EQ(found->weights.size(), m * assets);
+            std::vector<Real> mean(assets), sigma(assets);
+            const Real scale = static_cast<Real>(days - 1);
+            for (Index i = 0; i < assets; ++i)
+            {
+                for (const Real r : returns[i])
+                {
+                    mean[i] += r / static_cast<Real>(days);
+                }
+                for (const Real r : returns[i])
+                {
+                    sigma[i] += (r - mean[i]) * (r - mean[i]) / scale;
+                }
+                sigma[i] = std::sqrt(sigma[i]);
+            }
+            const auto q = [&](Index k, Index i)
+            { return found->weights[k * assets + i]; };
+            for (Index k = 0; k < m; ++k)
+            {
+                EXPECT_EQ(q(k, 5), 0.0);
+                if (k > 0)
+                {
+                    EXPECT_LE(found->eigenvalues[k], found->eigenvalues[k - 1]);
+                }
+                Real length = 0.0;
+                for (Index i = 0; i < assets; ++i)
+                {
+                    length += q(k, i) * sigma[i] * q(k, i) * sigma[i];
+                    if (i == 5)
+                    {
+                        continue;
+                    }
+                    Real product = 0.0;
+                    for (Index j = 0; j < assets; ++j)
+                    {
+                        Real rho = 0.0;
+                        for (Index t = 0; j != 5 && t < days; ++t)
+                        {
+                            rho += (returns[i][t] - mean[i]) * (returns[j][t] - mean[j]) / (scale * sigma[i] * sigma[j]);
+                        }
+                        product += rho * q(k, j) * sigma[j];
+                    }
+                    EXPECT_NEAR(product, found->eigenvalues[k] * q(k, i) * sigma[i], 1e-10);
+                }
+                EXPECT_NEAR(length, 1.0, 1e-10);
+                for (Index l = 0; l <= k; ++l)
+                {
+                    Real covariance = 0.0;
+                    for (Index t = 0; t < days; ++t)
+                    {
+                        Real a = 0.0, b = 0.0;
+                        for (Index i = 0; i < assets; ++i)
+                        {
+                            a += q(k, i) * (returns[i][t] - mean[i]);
+                            b += q(l, i) * (returns[i][t] - mean[i]);
+                        }
+                        covariance += a * b / scale;
+                    }
+                    EXPECT_NEAR(covariance, k == l ? found->eigenvalues[k] : 0.0, 1e-10);
+                }
+            }
+        }
+        // All of them: the eigenvalues sum to the number of assets.
+        const std::vector<std::vector<Real>> returns = factorReturns(8, 50, 4);
+        const std::optional<Eigenportfolios> all = eigenportfolios(views(returns), 8);
+        ASSERT_TRUE(all);
+        EXPECT_NEAR(std::accumulate(all->eigenvalues.begin(), all->eigenvalues.end(), 0.0), 8.0, 1e-10);
+        // More than there are: assets, days, or assets that are not another.
+        EXPECT_FALSE(eigenportfolios(views(returns), 9));
+        EXPECT_FALSE(eigenportfolios(views(factorReturns(30, 10, 4)), 10));
+        std::vector<std::vector<Real>> twins = factorReturns(4, 50, 4);
+        twins[3] = twins[2];
+        EXPECT_TRUE(eigenportfolios(views(twins), 3));
+        EXPECT_FALSE(eigenportfolios(views(twins), 4));
+    }
+
+    TEST(ComponentResiduals, AreTheDirectComputation)
+    {
+        const Index assets = 20, days = 90, window = 40, m = 3;
+        const std::vector<std::vector<Real>> returns = factorReturns(assets, days, 8);
+        const std::vector<Real> hedge = factorReturns(1, window, 9)[0];
+        const auto models = fit_component_residuals(views(returns), hedge, m);
+        const std::optional<Eigenportfolios> portfolios = eigenportfolios(views(returns), m);
+        ASSERT_TRUE(portfolios);
+        std::vector<std::vector<Real>> factors(m, std::vector<Real>(window, 0.0));
+        for (Index k = 0; k < m; ++k)
+        {
+            for (Index t = 0; t < window; ++t)
+            {
+                for (Index i = 0; i < assets; ++i)
+                {
+                    factors[k][t] += portfolios->weights[k * assets + i] * returns[i][days - window + t];
+                }
+            }
+        }
+        Index compared = 0;
+        for (Index i = 0; i < assets; ++i)
+        {
+            const std::vector<Real> y(returns[i].end() - static_cast<std::ptrdiff_t>(window), returns[i].end());
+            // The process does not see a factor that the residual has nothing
+            // of: `direct` on the residual and the hedge's own residual.
+            const std::vector<Real> residual = leastSquares(y, factors);
+            const Score expected = direct(residual, leastSquares(hedge, {residual}));
+            const Score onHedge = direct(y, hedge);
+            if (std::isnan(expected.days))
+            {
+                EXPECT_FALSE(models[i]);
+                continue;
+            }
+            ASSERT_TRUE(models[i]);
+            ++compared;
+            EXPECT_NEAR(models[i]->beta, onHedge.beta, 1e-10);
+            EXPECT_NEAR(models[i]->mean, expected.mean, 1e-9);
+            EXPECT_NEAR(models[i]->sigma, expected.sigma, 1e-9);
+            EXPECT_NEAR(models[i]->reversion / expected.days, 1.0, 1e-6);
+        }
+        EXPECT_GT(compared, 10u);
+        // A hedge that does not move, and too few assets for the components.
+        for (const auto &none : {fit_component_residuals(views(returns), std::vector<Real>(window, 0.01), m),
+                                 fit_component_residuals(std::vector<std::span<const Real>>{returns[0], returns[1]}, hedge, m)})
+        {
+            EXPECT_TRUE(std::none_of(none.begin(), none.end(), [](const auto &model)
+                                     { return model.has_value(); }));
+        }
+    }
+
     TEST(ResidualSignal, IsEquationSixteen)
     {
         const ResidualConfig config = ResidualMarket(40, 2, 1).config();
@@ -465,47 +720,48 @@ namespace quantBacktest
 
     TEST(ResidualFold, NothingAfterTheDayIsRead)
     {
-        const ResidualMarket market = eventful();
-        const MarketData data = market.data();
-        const EventIndex events(data);
-        const ResidualConfig config = market.config();
-        std::mt19937_64 rng(4);
-        std::uniform_real_distribution<Real> uniform(0.0, 1.0);
-        for (Index t = 25; t < market.m.days; t += 7)
+        for (const ResidualMarket &market : variants(eventful()))
         {
-            const ResidualBook full = fold_residuals(data, events, config, t);
-            const ResidualMarket cut = market.part(0, t + 1);
-            const MarketData cutData = cut.data();
-            EXPECT_TRUE(sameBook(full, fold_residuals(cutData, EventIndex(cutData), cut.config(), t))) << t;
+            const MarketData data = market.data();
+            const EventIndex events(data);
+            const ResidualConfig config = market.config();
+            std::mt19937_64 rng(4);
+            std::uniform_real_distribution<Real> uniform(0.0, 1.0);
+            for (Index t = 45; t < market.m.days; t += 7)
+            {
+                const ResidualBook full = fold_residuals(data, events, config, t);
+                const ResidualMarket cut = market.part(0, t + 1);
+                const MarketData cutData = cut.data();
+                EXPECT_TRUE(sameBook(full, fold_residuals(cutData, EventIndex(cutData), cut.config(), t))) << t;
 
-            ResidualMarket scrambled = market;
-            for (Index k = (t + 1) * market.m.assets; k < market.m.close.size(); ++k)
-            {
-                scrambled.m.close[k] = uniform(rng) < 0.1 ? NaN : 1.0 + 200.0 * uniform(rng);
-                scrambled.m.universe[k] = uniform(rng) < 0.5 ? 1 : 0;
-                scrambled.fees[k] = uniform(rng) < 0.5 ? NaN : 0.0;
-                scrambled.sectors[k] = static_cast<std::int64_t>(3.0 * uniform(rng)) - 1;
-                scrambled.hedges[k] = static_cast<std::int64_t>(k % market.m.assets) - 2;
+                ResidualMarket scrambled = market;
+                for (Index k = (t + 1) * market.m.assets; k < market.m.close.size(); ++k)
+                {
+                    scrambled.m.close[k] = uniform(rng) < 0.1 ? NaN : 1.0 + 200.0 * uniform(rng);
+                    scrambled.m.universe[k] = uniform(rng) < 0.5 ? 1 : 0;
+                    scrambled.fees[k] = uniform(rng) < 0.5 ? NaN : 0.0;
+                    scrambled.sectors[k] = static_cast<std::int64_t>(3.0 * uniform(rng)) - 1;
+                    scrambled.hedges[k] = static_cast<std::int64_t>(k % market.m.assets) - 2;
+                }
+                const Date today = market.m.dates[t];
+                for (Split &s : scrambled.m.splits)
+                {
+                    s.ratio = s.date > today ? 7.0 : s.ratio;
+                }
+                for (Dividend &d : scrambled.m.dividends)
+                {
+                    d.amount = d.ex_date > today ? 50.0 : d.amount;
+                }
+                if (t + 1 < market.m.days)
+                {
+                    scrambled.m.delistings.push_back({3, market.m.dates[t + 1], DelistingKind::Merger});
+                }
+                const MarketData other = scrambled.data();
+                EXPECT_TRUE(sameBook(full, fold_residuals(other, EventIndex(other), scrambled.config(), t))) << t;
             }
-            const Date today = market.m.dates[t];
-            for (Split &s : scrambled.m.splits)
-            {
-                s.ratio = s.date > today ? 7.0 : s.ratio;
-            }
-            for (Dividend &d : scrambled.m.dividends)
-            {
-                d.amount = d.ex_date > today ? 50.0 : d.amount;
-            }
-            if (t + 1 < market.m.days)
-            {
-                scrambled.m.delistings.push_back({3, market.m.dates[t + 1], DelistingKind::Merger});
-            }
-            const MarketData other = scrambled.data();
-            EXPECT_TRUE(sameBook(full, fold_residuals(other, EventIndex(other), scrambled.config(), t))) << t;
         }
     }
 
-    // A split and a dividend change nothing for the holder of a share.
     TEST(ResidualFold, ReadsTotalReturns)
     {
         const ResidualMarket plain(120, 4, 21);
@@ -729,88 +985,97 @@ namespace quantBacktest
 
     TEST(ResidualsStrategy, TheCacheIsTheFold)
     {
-        const ResidualMarket market = eventful();
-        const MarketData data = market.data();
-        const EventIndex events(data);
-        Watched strategy(allocation(market.config()));
-        (void)run_backtest(data, strategy, backtest());
-        for (Index t = 0; t < market.m.days; t += 3)
+        for (const ResidualMarket &market : variants(eventful()))
         {
-            const ResidualBook book = fold_residuals(data, events, market.config(), t);
-            std::vector<LiveResidual> expected;
-            for (Index i = 0; i < market.m.assets; ++i)
+            const MarketData data = market.data();
+            const EventIndex events(data);
+            Watched strategy(allocation(market.config()));
+            (void)run_backtest(data, strategy, backtest());
+            for (Index t = 0; t < market.m.days; t += 3)
             {
-                if (book.stocks()[i].side != 0 || book.stocks()[i].modelled)
+                const ResidualBook book = fold_residuals(data, events, market.config(), t);
+                std::vector<LiveResidual> expected;
+                for (Index i = 0; i < market.m.assets; ++i)
                 {
-                    expected.push_back({i, book.stocks()[i], std::nullopt});
+                    if (book.stocks()[i].side != 0 || book.stocks()[i].modelled)
+                    {
+                        expected.push_back({i, book.stocks()[i], std::nullopt});
+                    }
                 }
+                std::vector<LiveResidual> live = strategy.live[t];
+                for (LiveResidual &p : live)
+                {
+                    EXPECT_EQ(p.opened.has_value(), p.state.side != 0);
+                    p.opened.reset();
+                }
+                EXPECT_TRUE(sameLive(live, expected)) << t;
             }
-            std::vector<LiveResidual> live = strategy.live[t];
-            for (LiveResidual &p : live)
-            {
-                EXPECT_EQ(p.opened.has_value(), p.state.side != 0);
-                p.opened.reset();
-            }
-            EXPECT_TRUE(sameLive(live, expected)) << t;
         }
     }
 
     TEST(ResidualsStrategy, DecideAtIsTheBacktestOnEveryDay)
     {
-        ResidualMarket market = eventful();
-        // A closing that finds no quote on its execution day, of a stock that
-        // does not open again at once: it can only be sent again.
+        for (ResidualMarket &market : variants(eventful()))
         {
-            AllocationStrategy strategy(allocation(market.config()));
-            (void)run_backtest(market.data(), strategy, backtest());
-            const auto &positions = strategy.residuals();
-            const auto position = std::find_if(positions.begin(), positions.end(), [&](const ResidualRecord &p)
-                                               { return p.stock == 9 && p.opened >= market.m.dates[60] && p.closed && p.cause == RebalanceCause::PairClosed; });
-            ASSERT_NE(position, positions.end());
-            const auto day = std::find(market.m.dates.begin(), market.m.dates.end(), *position->closed);
-            market.close(static_cast<Index>(day - market.m.dates.begin()) + 1, 9) = NaN;
-        }
-        const AllocationConfig config = allocation(market.config());
-        for (const Index lag : {Index{0}, Index{1}})
-        {
-            Watched full(config);
-            (void)run_backtest(market.data(), full, backtest(lag));
-            const std::vector<AllocationRecord> &history = full.inner.history();
-            std::set<RebalanceCause> causes;
-            for (const AllocationRecord &r : history)
+            // A closing that finds no quote on its execution day, of a stock that
+            // does not open again at once: it can only be sent again.
             {
-                for (const RebalanceReason &reason : r.reasons)
-                {
-                    causes.insert(reason.cause);
-                }
+                AllocationStrategy strategy(allocation(market.config()));
+                (void)run_backtest(market.data(), strategy, backtest());
+                const auto &positions = strategy.residuals();
+                const auto position = std::find_if(positions.begin(), positions.end(), [&](const ResidualRecord &p)
+                                                   { return p.stock > 1 && p.stock != 5 && p.opened >= market.m.dates[60] && p.closed && p.cause == RebalanceCause::PairClosed; });
+                ASSERT_NE(position, positions.end());
+                const auto day = std::find(market.m.dates.begin(), market.m.dates.end(), *position->closed);
+                market.close(static_cast<Index>(day - market.m.dates.begin()) + 1, position->stock) = NaN;
             }
-            if (lag == 0)
+            const AllocationConfig config = allocation(market.config());
+            for (const Index lag : {Index{0}, Index{1}})
             {
-                EXPECT_EQ(causes, (std::set<RebalanceCause>{RebalanceCause::PairOpened, RebalanceCause::PairClosed, RebalanceCause::PairBroken,
-                                                            RebalanceCause::ModelRejected, RebalanceCause::Resent}));
-            }
-            for (Index t = 0; t < market.m.days; ++t)
-            {
-                const ResidualMarket cut = market.part(0, t + 1);
-                const DecisionAt d = decide_at(cut.data(), allocation(cut.config()), backtest(lag));
-                const auto found = std::find_if(history.begin(), history.end(), [&](const AllocationRecord &r)
-                                                { return r.date == market.m.dates[t]; });
-                ASSERT_EQ(d.rebalances, found != history.end()) << t;
-                if (d.rebalances)
+                Watched full(config);
+                (void)run_backtest(market.data(), full, backtest(lag));
+                const std::vector<AllocationRecord> &history = full.inner.history();
+                std::set<RebalanceCause> causes;
+                for (const AllocationRecord &r : history)
                 {
-                    EXPECT_TRUE(std::equal(d.record->weights.begin(), d.record->weights.end(), found->weights.begin(), found->weights.end(), sameBits)) << t;
-                    EXPECT_EQ(d.record->eligible, found->eligible);
-                    ASSERT_EQ(d.record->reasons.size(), found->reasons.size());
-                    for (Index k = 0; k < found->reasons.size(); ++k)
+                    for (const RebalanceReason &reason : r.reasons)
                     {
-                        EXPECT_EQ(d.record->reasons[k].cause, found->reasons[k].cause);
-                        EXPECT_EQ(d.record->reasons[k].asset, found->reasons[k].asset);
-                        EXPECT_EQ(d.record->reasons[k].other, found->reasons[k].other);
-                        EXPECT_TRUE(sameBits(d.record->reasons[k].observed, found->reasons[k].observed));
+                        causes.insert(reason.cause);
                     }
                 }
-                EXPECT_TRUE(std::equal(d.held.begin(), d.held.end(), full.held[t].begin(), full.held[t].end(), sameBits)) << t;
-                EXPECT_TRUE(sameLive(d.residuals, full.live[t])) << t;
+                if (lag == 0)
+                {
+                    std::set<RebalanceCause> expected{RebalanceCause::PairOpened, RebalanceCause::PairClosed, RebalanceCause::PairBroken,
+                                                      RebalanceCause::ModelRejected, RebalanceCause::Resent};
+                    if (market.daily)
+                    {
+                        expected.insert(RebalanceCause::HedgeAdjusted);
+                    }
+                    EXPECT_EQ(causes, expected) << market.components << " " << market.daily;
+                }
+                for (Index t = 0; t < market.m.days; ++t)
+                {
+                    const ResidualMarket cut = market.part(0, t + 1);
+                    const DecisionAt d = decide_at(cut.data(), allocation(cut.config()), backtest(lag));
+                    const auto found = std::find_if(history.begin(), history.end(), [&](const AllocationRecord &r)
+                                                    { return r.date == market.m.dates[t]; });
+                    ASSERT_EQ(d.rebalances, found != history.end()) << t;
+                    if (d.rebalances)
+                    {
+                        EXPECT_TRUE(std::equal(d.record->weights.begin(), d.record->weights.end(), found->weights.begin(), found->weights.end(), sameBits)) << t;
+                        EXPECT_EQ(d.record->eligible, found->eligible);
+                        ASSERT_EQ(d.record->reasons.size(), found->reasons.size());
+                        for (Index k = 0; k < found->reasons.size(); ++k)
+                        {
+                            EXPECT_EQ(d.record->reasons[k].cause, found->reasons[k].cause);
+                            EXPECT_EQ(d.record->reasons[k].asset, found->reasons[k].asset);
+                            EXPECT_EQ(d.record->reasons[k].other, found->reasons[k].other);
+                            EXPECT_TRUE(sameBits(d.record->reasons[k].observed, found->reasons[k].observed));
+                        }
+                    }
+                    EXPECT_TRUE(std::equal(d.held.begin(), d.held.end(), full.held[t].begin(), full.held[t].end(), sameBits)) << t;
+                    EXPECT_TRUE(sameLive(d.residuals, full.live[t])) << t;
+                }
             }
         }
     }
@@ -869,6 +1134,125 @@ namespace quantBacktest
         // The spread that was planted reverts: the strategy earns it, before
         // costs. It says nothing of a real market.
         EXPECT_GT(runs.gross->value.back(), 1e6);
+    }
+
+    // Executed at the close it is decided on and without cost, the book is
+    // neutral to every hedge after every close: the value held in the stocks,
+    // times the betas of the day, is that of the hedge. Set at the openings,
+    // it is not.
+    TEST(ResidualsStrategy, ADailyHedgeIsNeutralEveryDay)
+    {
+        for (const ResidualMarket &market : variants(ResidualMarket(200, 10, 17)))
+        {
+            const ProportionalCost free(0.0);
+            BacktestConfig config = backtest(0, &free);
+            config.timing = ExecutionTiming::SameClose;
+            const MarketData data = market.data();
+            Watched strategy(allocation(market.config()));
+            const BacktestResult run = run_backtest(data, strategy, config);
+            const Index a = market.m.assets;
+            Real worst = 0.0;
+            Index open = 0;
+            for (Index t = 0; t < market.m.days; ++t)
+            {
+                std::vector<Real> left(a, 0.0);
+                for (const LiveResidual &p : strategy.live[t])
+                {
+                    if (p.state.side != 0)
+                    {
+                        left[p.state.hedge] += p.state.beta * run.shares[t * a + p.stock] * data.close(t, p.stock) / run.value[t];
+                        ++open;
+                    }
+                }
+                for (Index h = 0; h < (market.components > 0 ? 1u : 2u); ++h)
+                {
+                    worst = std::max(worst, std::abs(left[h] + run.shares[t * a + h] * data.close(t, h) / run.value[t]));
+                }
+            }
+            EXPECT_GT(open, 200u);
+            if (market.daily)
+            {
+                EXPECT_LT(worst, 1e-12);
+            }
+            else
+            {
+                EXPECT_GT(worst, 1e-4);
+            }
+        }
+    }
+
+    // An order that waits: the hedge of a stock not bought yet is that of the
+    // size asked for, on every day until it is held.
+    TEST(ResidualsStrategy, ADailyHedgeWaitsForNothing)
+    {
+        for (ResidualMarket &market : variants(ResidualMarket(160, 8, 23)))
+        {
+            if (!market.daily)
+            {
+                continue;
+            }
+            Watched strategy(allocation(market.config()));
+            (void)run_backtest(market.data(), strategy, backtest(3));
+            const Index a = market.m.assets;
+            Index waiting = 0;
+            for (const AllocationRecord &record : strategy.inner.history())
+            {
+                const Index t = static_cast<Index>(std::find(market.m.dates.begin(), market.m.dates.end(), record.date) - market.m.dates.begin());
+                std::vector<Real> expected(a, 0.0);
+                std::vector<bool> used(a, false);
+                for (const LiveResidual &p : strategy.live[t])
+                {
+                    if (p.state.side != 0)
+                    {
+                        const Real now = strategy.held[t][p.stock];
+                        const bool holds = now != 0.0 && (now > 0.0) == (p.state.side > 0);
+                        waiting += holds ? 0 : 1;
+                        used[p.state.hedge] = true;
+                        expected[p.state.hedge] -= p.state.beta * (holds ? now : 0.05 * p.state.side);
+                    }
+                }
+                for (Index h = 0; h < 2; ++h)
+                {
+                    if (used[h])
+                    {
+                        EXPECT_NEAR(std::isnan(record.weights[h]) ? strategy.held[t][h] : record.weights[h], expected[h], 1e-14) << t;
+                    }
+                }
+            }
+            EXPECT_GT(waiting, 20u);
+        }
+    }
+
+    TEST(ResidualFold, WithComponentsOneAssetHedgesEveryStock)
+    {
+        ResidualMarket market(120, 6, 2);
+        market.components = 2;
+        const MarketData data = market.data();
+        const EventIndex events(data);
+        ResidualConfig config = market.config();
+        EXPECT_EQ(residual_hedges(MarketView(data, events, 40), config), (std::vector<Index>{npos, 0, 0, 0, 0, 0, 0, 0}));
+        // The correlation matrix reads 40 returns: no model before.
+        EXPECT_EQ(fold_residuals(data, events, config, 39).modelled(), 0u);
+        EXPECT_GT(fold_residuals(data, events, config, 40).modelled(), 0u);
+        EXPECT_TRUE(residual_eligible(MarketView(data, events, 39), config).empty());
+        EXPECT_EQ(residual_eligible(MarketView(data, events, 40), config).size(), 7u);
+        // As many components as stocks leave no residual.
+        config.components = 7;
+        EXPECT_EQ(fold_residuals(data, events, config, 60).modelled(), 0u);
+        config = market.config();
+        config.hedges[60 * market.m.assets + 1] = 3;
+        EXPECT_THROW(fold_residuals(data, events, config, 60), Error);
+        // A close missing: the stock waits for the matrix, the others do not.
+        market.close(70, 4) = NaN;
+        const MarketData gap = market.data();
+        const EventIndex gaps(gap);
+        for (Index t = 71; t <= 110; ++t)
+        {
+            EXPECT_FALSE(fold_residuals(gap, gaps, market.config(), t).stocks()[4].modelled);
+        }
+        EXPECT_GT(fold_residuals(gap, gaps, market.config(), 75).modelled(), 0u);
+        const std::vector<Index> eligible = residual_eligible(MarketView(gap, gaps, 111), market.config());
+        EXPECT_EQ(std::count(eligible.begin(), eligible.end(), Index{4}), 1);
     }
 
     // One position, executed at the closes of its own signals without cost:
@@ -938,6 +1322,23 @@ namespace quantBacktest
         {
             AllocationConfig bad = good;
             change(bad);
+            EXPECT_THROW(AllocationStrategy{bad}, Error);
+        }
+        ResidualMarket onComponents = market;
+        onComponents.components = 2;
+        const AllocationConfig fine = allocation(onComponents.config());
+        (void)AllocationStrategy(fine);
+        for (const auto change : {+[](ResidualConfig &c)
+                                  { c.estimation = 29; },
+                                  +[](ResidualConfig &c)
+                                  { c.components = 27; },
+                                  +[](ResidualConfig &c)
+                                  { c.components = 0; },
+                                  +[](ResidualConfig &c)
+                                  { c.sectors = c.hedges; }})
+        {
+            AllocationConfig bad = fine;
+            change(*bad.residuals);
             EXPECT_THROW(AllocationStrategy{bad}, Error);
         }
         BacktestConfig longOnly = backtest();

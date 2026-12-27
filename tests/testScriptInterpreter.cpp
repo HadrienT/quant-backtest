@@ -903,6 +903,32 @@ namespace quantBacktest::script
                                   { return p.stock == 2 && p.hedge == 1; }),
                       byDate);
         }
+        // On principal components, with a hedge set every day.
+        {
+            const Program components = compiled("strategy \"t\"\nuniverse all\nschedule rebalance none\nportfolio stat_arb_pca(hedges=etf, correlation=50d, "
+                                                "components=3, window=40d, reversion=20d, open_long=1, close_long=0.4, open_short=1.1, close_short=0.6, "
+                                                "mean=centered, hedge=daily, size=3%)\n",
+                                                shorts);
+            EXPECT_EQ(describe(components.warm_up), "50 trading days");
+            std::vector<std::int64_t> market_etf(14, -1);
+            market_etf[1] = 0;
+            ScriptData tables;
+            tables.groups = {{"etf", market_etf}};
+            EXPECT_THROW(script::plan(components, tables, data.assets, data.dates.first(50), 252.0), Error);
+            EXPECT_NO_THROW(script::plan(components, tables, data.assets, data.dates.first(51), 252.0));
+            const ScriptPlan plan = script::plan(components, tables, data.assets, data.dates, 252.0);
+            AllocationConfig built;
+            built.method = AllocationMethod::StatArbResidual;
+            built.rebalancing = RebalancePolicy{};
+            built.residuals = ResidualConfig{40, 20.0, 1.0, 1.1, 0.4, 0.6, true, 0.03, {}, false, market_etf, false, true, 3, 50};
+            const ComparedRuns scripted = run_with_comparisons(data, plan.allocation, config);
+            const ComparedRuns reference = run_with_comparisons(data, built, config);
+            EXPECT_TRUE(identical(scripted.strategy.value, reference.strategy.value));
+            EXPECT_TRUE(identical(scripted.equal_weight.value, reference.equal_weight.value));
+            EXPECT_EQ(scripted.description, reference.description);
+            EXPECT_GT(scripted.residuals.size(), 20u);
+            EXPECT_GE(scripted.allocations.front().date, market.dates[50]);
+        }
         // A table that is not given, and data shorter than the window.
         ScriptData missing;
         missing.groups = {{"sector", sector}};

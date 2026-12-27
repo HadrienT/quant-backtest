@@ -139,7 +139,7 @@ namespace quantBacktest
 
             void decide(const MarketView &market, const BookView &, Decision &decision) override
             {
-                if (market.day() < residuals_.window || !calendar_fires({CalendarRule::FirstDayOfMonth, 0, std::nullopt}, market.dates(), market.day()))
+                if (market.day() < residuals_.history() || !calendar_fires({CalendarRule::FirstDayOfMonth, 0, std::nullopt}, market.dates(), market.day()))
                 {
                     return;
                 }
@@ -733,9 +733,30 @@ namespace quantBacktest
             sent[change.stock] = 1;
             sent[change.hedge] = 1;
         }
+        const std::vector<ResidualState> &stocks = residualBook_->stocks();
+        std::vector<Real> weights = residualBook_->weights(held_);
+        if (config_.residuals->daily_hedge)
+        {
+            // Every hedge of an open position, on a day with a quote.
+            std::vector<std::uint8_t> hedges(assets, 0);
+            for (const ResidualState &state : stocks)
+            {
+                if (state.side != 0)
+                {
+                    hedges[state.hedge] = 1;
+                }
+            }
+            for (Index i = 0; i < assets; ++i)
+            {
+                if (hedges[i] != 0 && sent[i] == 0 && !is_missing(market.close(market.day(), i)) && weights[i] != held_[i])
+                {
+                    sent[i] = 1;
+                    reasons.push_back({RebalanceCause::HedgeAdjusted, i, held_[i], weights[i]});
+                }
+            }
+        }
         resend(market, book, sent, reasons);
 
-        std::vector<Real> weights = residualBook_->weights();
         for (Index i = 0; i < assets; ++i)
         {
             weights[i] = sent[i] != 0 ? weights[i] : kNaN;
@@ -1756,8 +1777,10 @@ namespace quantBacktest
         {
             EqualWeightOfResiduals equalWeight(*allocation.residuals);
             out.equal_weight = run_strategy(market, equalWeight, nullptr, again, share(control, done++ / runs, 1.0 / runs));
-            out.equal_weight_rule = "the stocks in the universe and quoted on every day of the window, as the hedge of their sector is, in equal weights, "
-                                    "rebalanced on the first trading day of each month: the strategy has no calendar to follow";
+            out.equal_weight_rule = std::string(allocation.residuals->components > 0
+                                                    ? "the stocks in the universe and quoted on every day of the window of the correlation matrix"
+                                                    : "the stocks in the universe and quoted on every day of the window, as the hedge of their sector is") +
+                                    ", in equal weights, rebalanced on the first trading day of each month: the strategy has no calendar to follow";
             out.buy_and_hold_omitted = "not given: the first decision of a portfolio of residuals is the first position to open, a small part of the capital "
                                        "against its hedge, and holding it would compare nothing";
         }

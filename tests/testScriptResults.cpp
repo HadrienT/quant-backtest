@@ -237,9 +237,9 @@ namespace quantBacktest::script
             {
                 continue; // came with ADR-022, and its 20 pairs need 40 assets: testPairs.cpp
             }
-            if (name == "Residuals on sector ETFs, Avellaneda and Lee")
+            if (name == "Residuals on sector ETFs, Avellaneda and Lee" || name == "Residuals on principal components, Avellaneda and Lee")
             {
-                continue; // came with ADR-026, and needs the hedges of the sectors: testResiduals.cpp
+                continue; // came with ADR-026 and ADR-029, and need their hedges: testResiduals.cpp
             }
             CheckOptions options;
             options.allow_short = e.allow_short;

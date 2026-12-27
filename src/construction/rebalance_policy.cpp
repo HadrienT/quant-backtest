@@ -93,6 +93,8 @@ namespace quantBacktest
                 return "pair_broken";
             case RebalanceCause::ModelRejected:
                 return "model_rejected";
+            case RebalanceCause::HedgeAdjusted:
+                return "hedge_adjusted";
             case RebalanceCause::Resent:
                 return "resent";
         }

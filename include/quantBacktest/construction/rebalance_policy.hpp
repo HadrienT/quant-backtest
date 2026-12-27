@@ -245,6 +245,9 @@ namespace quantBacktest
         /// changes of its positions take the causes of the pairs, a stock and
         /// its hedge being one.
         ModelRejected,
+        /// The hedge of the residuals set again, when it is every day: the
+        /// weight held and the weight asked for.
+        HedgeAdjusted,
         /// The target of an asset whose last order was not filled in full,
         /// sent again.
         Resent,

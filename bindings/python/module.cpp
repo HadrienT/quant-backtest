@@ -4170,7 +4170,7 @@ PYBIND11_MODULE(quantbacktest, m)
           "pairs, a dict of arrays with one row per pair: formed, asset, other, distance, sigma, and\n"
           "openings, a dict of arrays with one row per position: pair (its row), side (+1: long\n"
           "asset, short other), opened, closed (NaT while open), cause.\n\n"
-          "For a portfolio stat_arb_residual, the same, other being the hedge of the stock, and\n"
+          "For a portfolio stat_arb_residual or stat_arb_pca, the same, other being the hedge of the stock, and\n"
           "conventions['equal_weight'] says what the comparison holds, the strategy having no\n"
           "calendar. The result has a key residuals, a dict of arrays with one row per position:\n"
           "asset, other, side (+1: long the stock), beta (of the hedge, fixed that day), score (the\n"
@@ -4193,7 +4193,7 @@ PYBIND11_MODULE(quantbacktest, m)
           "reach the engine. For a portfolio pairs_distance, also pairs: the pairs that can\n"
           "trade after that close (formed, asset, other, distance, sigma, side, opened, spread:\n"
           "the difference of the two indices, in standard deviations). For a portfolio\n"
-          "stat_arb_residual, also residuals: the stocks with a model or a position after that\n"
+          "stat_arb_residual or stat_arb_pca, also residuals: the stocks with a model or a position after that\n"
           "close (asset, other, side, beta, score, reversion in trading days, opened).");
 
     m.def("fingerprint", &fingerprint,
