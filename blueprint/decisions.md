@@ -532,6 +532,11 @@ allocation method, made of:
   upper bound, or to cash, as declared. A change smaller than `min_trade` is not traded, except a
   full exit. In every case the engine trades only the difference between the new weight and what
   is held: the new distribution is computed first, then only the net quantity is sold or bought.
+- **an asset that left the universe** since the last estimation: a trigger that would trade it sells
+  it, whole, since the engine refuses any positive target outside the universe. Its weight goes to
+  cash until the next estimation, even if it is a member again before. An asset that no rule moves
+  is kept (issue #110). Keeping it until the next estimation in every case was set aside: the caps
+  would not act on it, and an action `reestimate` already sells it;
 - **a cooldown** in trading days after a rebalancing, during which the triggers are not checked;
   and the triggers are never checked while a decision waits for its execution (`BookView::pending`):
   the book does not show it yet. A decision waits even when it is due after the last day of the

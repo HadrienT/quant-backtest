@@ -477,8 +477,8 @@ namespace quantBacktest
         // of them carries at least 1 / n.
         if (static_cast<Real>(positive) * maximum < 1.0 - 1e-12)
         {
-            throw Error("no portfolio of " + std::to_string(positive) + " positions can keep every share of the variance under " + percent(maximum) +
-                        ": the shares sum to one");
+            throw CapNotMet("no portfolio of " + std::to_string(positive) + " positions can keep every share of the variance under " + percent(maximum) +
+                            ": the shares sum to one");
         }
         const MatrixView sigma{covariance.data(), m, m};
         std::vector<std::uint8_t> receives(m, 1);
@@ -524,7 +524,7 @@ namespace quantBacktest
             shareAt(lo, trial);
             std::copy(trial.begin(), trial.end(), weights.begin());
         }
-        throw Error("the risk-contribution cap of " + percent(maximum) + " could not be met");
+        throw CapNotMet("the risk-contribution cap of " + percent(maximum) + " could not be met");
     }
 
     Real realized_volatility(std::span<const Real> returns, bool demean, Real periods_per_year)
