@@ -31,12 +31,27 @@ namespace quantBacktest
             return static_cast<Eigen::Index>(i);
         }
 
-        Index industry_count(const FactorMarket &market)
+        /// Industries of the rows `first` to `last`, both included: one more
+        /// than the largest code.
+        Index industry_count(const FactorMarket &market, Index first, Index last)
         {
+            if (market.industries.empty())
+            {
+                return 0;
+            }
+            const Index assets = market.returns.cols();
             Index count = 0;
-            for (const std::int32_t code : market.industries)
+            for (const std::int32_t code : market.industries.subspan(first * assets, (last + 1 - first) * assets))
             {
                 count = std::max(count, code < 0 ? Index{0} : static_cast<Index>(code) + 1);
+            }
+            if (count > assets)
+            {
+                throw Error("there are more industries than assets: number the industries 0, 1, 2...");
+            }
+            if (count < 2)
+            {
+                throw Error("a single industry is the market: give at least two industries, or none");
             }
             return count;
         }
@@ -79,14 +94,6 @@ namespace quantBacktest
                 {
                     throw Error("a style is infinite");
                 }
-            }
-            if (industry_count(market) > assets)
-            {
-                throw Error("there are more industries than assets: number the industries 0, 1, 2...");
-            }
-            if (!market.industries.empty() && industry_count(market) < 2)
-            {
-                throw Error("a single industry is the market: give at least two industries, or none");
             }
         }
 
@@ -348,7 +355,8 @@ namespace quantBacktest
             }
         };
 
-        Matrix eigenfactor_adjusted(const Matrix &covariance, const CovarianceEstimator &estimate, Index periods, const FactorRiskConfig &config)
+        template <typename Estimator>
+        Matrix eigenfactor_adjusted(const Matrix &covariance, const Estimator &estimate, const FactorRiskConfig &config)
         {
             const Eigen::SelfAdjointEigenSolver<Matrix> truth(covariance);
             const Vector variances = truth.eigenvalues().cwiseMax(0.0);
@@ -360,7 +368,7 @@ namespace quantBacktest
             }
             const Matrix root = variances.cwiseSqrt().asDiagonal() * truth.eigenvectors().transpose();
             Vector ratio = Vector::Zero(size);
-            Matrix draws(idx(periods), size);
+            Matrix draws(idx(config.lookback), size);
             for (Index m = 0; m < config.eigenfactor_simulations; ++m)
             {
                 Random random(config.seed, m);
@@ -383,86 +391,108 @@ namespace quantBacktest
             return truth.eigenvectors() * variances.cwiseProduct(ratio).asDiagonal() * truth.eigenvectors().transpose();
         }
 
-        /// Solves E[u_hat^2] = sum_j (I - H)_ij^2 delta_j^2 for delta^2, given
-        /// the variance `observed` of the residuals of each asset. The sum over
-        /// j is (1 - 2 h_i) delta_i^2 + x_i' N x_i, N the noise of the factor
-        /// returns, so no assets x assets matrix is formed. `observed` is zero
-        /// for an asset without any residual.
-        Vector specific_variance(std::span<const CrossSection> sections, const Vector &weights, const Vector &observed)
+        /// The specific returns read with one set of weights and lags.
+        struct SpecificVariance
         {
-            Vector total = Vector::Zero(observed.size());
-            Vector leverage = Vector::Zero(observed.size());
-            Vector own = Vector::Zero(observed.size());
-            for (Index t = 0; t < sections.size(); ++t)
+            /// Variance of the residuals of each asset, zero without any.
+            Vector observed;
+            /// Solution delta^2 >= 0 of
+            ///
+            ///     observed_i = sum_j (I - H)_ij^2 delta_j^2,
+            ///
+            /// averaged over the periods. The sum over j is
+            /// (1 - 2 h_i) delta_i^2 + x_i' N x_i, N the noise of the factor
+            /// returns, so no assets x assets matrix is formed.
+            Vector variance;
+        };
+
+        SpecificVariance specific_variance(std::span<const CrossSection> sections, Index assets, Real halfLife, Index lags)
+        {
+            const Index periods = sections.size();
+            const Vector weights = decay_weights(periods, halfLife);
+            Matrix residuals = Matrix::Zero(idx(periods), idx(assets));
+            Vector total = Vector::Zero(idx(assets));
+            Vector leverage = Vector::Zero(idx(assets));
+            Vector own = Vector::Zero(idx(assets));
+            for (Index t = 0; t < periods; ++t)
             {
+                const Real weight = weights(idx(t));
                 for (Index a = 0; a < sections[t].assets.size(); ++a)
                 {
                     const Eigen::Index i = idx(sections[t].assets[a]);
                     const Real h = sections[t].leverage(idx(a));
-                    total(i) += weights(idx(t));
-                    leverage(i) += weights(idx(t)) * h;
-                    own(i) += weights(idx(t)) * h * h;
+                    residuals(idx(t), i) = std::sqrt(weight) * sections[t].residuals(idx(a));
+                    total(i) += weight;
+                    leverage(i) += weight * h;
+                    own(i) += weight * h * h;
                 }
             }
+            SpecificVariance out;
+            out.observed = residuals.colwise().squaredNorm();
+            for (Index lag = 1; lag <= lags; ++lag)
+            {
+                const Eigen::Index kept = idx(periods - lag);
+                const Real bartlett = 2.0 * (1.0 - static_cast<Real>(lag) / static_cast<Real>(lags + 1));
+                out.observed += bartlett * residuals.bottomRows(kept).cwiseProduct(residuals.topRows(kept)).colwise().sum().transpose();
+            }
+            // Share of its own variance that the residual of an asset keeps;
+            // nothing is left of an asset alone in its industry.
+            Vector kept = Vector::Zero(idx(assets));
             for (Eigen::Index i = 0; i < total.size(); ++i)
             {
                 if (total(i) > 0.0)
                 {
-                    leverage(i) /= total(i);
+                    out.observed(i) = std::max(out.observed(i), 0.0) / total(i);
+                    kept(i) = 1.0 + (own(i) - 2.0 * leverage(i)) / total(i);
                     own(i) /= total(i);
                 }
-                if (leverage(i) >= 0.5)
-                {
-                    throw Error("asset " + std::to_string(i) +
-                                " weighs too much in its industry for its specific risk to be told from the industry's: merge that industry with another");
-                }
             }
-            Vector variance = observed;
-            for (int iteration = 0; iteration < 200; ++iteration)
+            out.variance = out.observed;
+            for (int iteration = 0; iteration < 500; ++iteration)
             {
-                Vector expected = Vector::Zero(observed.size());
-                for (Index t = 0; t < sections.size(); ++t)
+                Vector spill = Vector::Zero(idx(assets));
+                for (Index t = 0; t < periods; ++t)
                 {
                     const CrossSection &c = sections[t];
-                    const Vector spill = (c.projection * c.inner_noise(variance)).cwiseProduct(c.projection).rowwise().sum();
+                    const Vector noise = (c.projection * c.inner_noise(out.variance)).cwiseProduct(c.projection).rowwise().sum();
                     for (Index a = 0; a < c.assets.size(); ++a)
                     {
-                        expected(idx(c.assets[a])) += weights(idx(t)) * spill(idx(a));
+                        spill(idx(c.assets[a])) += weights(idx(t)) * noise(idx(a));
                     }
                 }
                 bool settled = true;
-                for (Eigen::Index i = 0; i < observed.size(); ++i)
+                for (Eigen::Index i = 0; i < total.size(); ++i)
                 {
-                    if (!(variance(i) > 0.0))
+                    if (!(kept(i) > 1e-6))
                     {
                         continue;
                     }
                     // The variance that solves equation i, the others held
-                    // still; when it is negative, a step that keeps the sign.
-                    const Real spill = expected(i) / total(i);
-                    const Real alone = (observed(i) - spill + own(i) * variance(i)) / (1.0 - 2.0 * leverage(i) + own(i));
-                    const Real next = alone > 0.1 * variance(i) ? alone : variance(i) * std::max(0.1, observed(i) / ((1.0 - 2.0 * leverage(i)) * variance(i) + spill));
-                    settled = settled && std::abs(next - variance(i)) <= 1e-9 * observed(i);
-                    variance(i) = next;
+                    // still. A residual smaller than the noise the others put
+                    // in it says zero.
+                    const Real others = spill(i) / total(i) - own(i) * out.variance(i);
+                    const Real next = std::max((out.observed(i) - others) / kept(i), 0.0);
+                    settled = settled && std::abs(next - out.variance(i)) <= 1e-9 * std::max(out.observed(i), others);
+                    out.variance(i) = next;
                 }
                 if (settled)
                 {
-                    return variance;
+                    return out;
                 }
             }
-            throw Error("the specific variances cannot be told from the factor returns: there are too few assets per factor");
+            throw Error("the specific variances cannot be told from the factor returns: too few assets per factor, or an asset that dominates its industry");
         }
 
-        /// Specific volatility of the assets of `d` that have too short a
-        /// history, from those that have a long one.
-        void fill_structural(const Design &d, Index industries, const std::vector<Index> &observations, Index minimum, FactorRiskModel &model)
+        /// Specific volatility of the assets of `d` marked structural, from
+        /// that of the others.
+        void fill_structural(const Design &d, Index industries, FactorRiskModel &model)
         {
             std::vector<Eigen::Index> full;
             std::vector<Eigen::Index> brief;
             std::vector<bool> present(industries, false);
             for (Index a = 0; a < d.assets.size(); ++a)
             {
-                const bool enough = observations[d.assets[a]] >= minimum;
+                const bool enough = model.structural[d.assets[a]] == 0;
                 (enough ? full : brief).push_back(idx(a));
                 if (enough && industries > 0)
                 {
@@ -476,24 +506,20 @@ namespace quantBacktest
             const Eigen::Index n = idx(full.size());
             if (n <= d.exposures.cols())
             {
-                throw Error("not enough assets have the minimum number of observations to give a specific volatility to the others");
+                throw Error("not enough assets have a specific volatility of their own to give one to the others");
             }
             for (const Eigen::Index a : brief)
             {
                 if (industries > 0 && !present[d.industry[static_cast<Index>(a)]])
                 {
                     throw Error("industry " + std::to_string(d.industry[static_cast<Index>(a)]) +
-                                " has no asset with the minimum number of observations");
+                                " has no asset with a specific volatility of its own");
                 }
             }
             Vector volatility(n);
             for (Eigen::Index a = 0; a < n; ++a)
             {
                 volatility(a) = model.specific_volatility[d.assets[static_cast<Index>(full[static_cast<Index>(a)])]];
-                if (!(volatility(a) > 0.0))
-                {
-                    throw Error("an asset has a specific volatility of zero");
-                }
             }
             const Matrix x = d.exposures(full, Eigen::placeholders::all);
             const Vector logs = volatility.array().log();
@@ -516,46 +542,88 @@ namespace quantBacktest
             const Design d = design_at(market, as_of, industries);
             const Eigen::Index factors = d.exposures.cols();
 
+            if (idx(periods) <= factors)
+            {
+                throw Error("the lookback must hold more periods than there are factors");
+            }
+
+            // Each period has its own constraint on the industries, since the
+            // market values move. The factor returns are written under that of
+            // `as_of`: the mean of the industries under today's market values
+            // goes to the market, which changes the return of no asset. The
+            // industry of largest value today is then left out, so that the
+            // constraint holds exactly whatever is done to the covariance.
+            Matrix select = d.expansion.transpose();
+            if (industries > 0)
+            {
+                select.setZero();
+                Eigen::Index largest = 0;
+                Vector share = Vector::Zero(idx(industries));
+                for (Index a = 0; a < d.assets.size(); ++a)
+                {
+                    share(idx(d.industry[a])) += d.weights(idx(a)) * d.weights(idx(a));
+                }
+                share.maxCoeff(&largest);
+                share /= share.sum();
+                Eigen::Index row = 0;
+                for (Eigen::Index k = 0; k < factors; ++k)
+                {
+                    if (k == 1 + largest)
+                    {
+                        continue;
+                    }
+                    select(row, k) = 1.0;
+                    if (k == 0)
+                    {
+                        select.row(row).segment(1, idx(industries)) += share.transpose();
+                    }
+                    else if (k <= idx(industries))
+                    {
+                        select.row(row).segment(1, idx(industries)) -= share.transpose();
+                    }
+                    ++row;
+                }
+            }
+
             Matrix factorReturns(idx(periods), factors);
-            Matrix residuals = Matrix::Zero(idx(periods), idx(assets));
             std::vector<Index> observations(assets, 0);
-            const Vector specificWeights = decay_weights(periods, config.specific_half_life);
-            Vector total = Vector::Zero(idx(assets));
+            Vector leverage = Vector::Zero(idx(assets));
             for (Index t = 0; t < periods; ++t)
             {
                 factorReturns.row(idx(t)) = sections[t].factors.transpose();
                 for (Index a = 0; a < sections[t].assets.size(); ++a)
                 {
-                    const Index i = sections[t].assets[a];
-                    residuals(idx(t), idx(i)) = std::sqrt(specificWeights(idx(t))) * sections[t].residuals(idx(a));
-                    total(idx(i)) += specificWeights(idx(t));
-                    ++observations[i];
+                    leverage(idx(sections[t].assets[a])) += sections[t].leverage(idx(a));
+                    ++observations[sections[t].assets[a]];
                 }
             }
-            Vector observed = residuals.colwise().squaredNorm();
-            for (Index lag = 1; lag <= config.specific_lags; ++lag)
+            for (const Index i : d.assets)
             {
-                const Eigen::Index kept = idx(periods - lag);
-                const Real bartlett = 2.0 * (1.0 - static_cast<Real>(lag) / static_cast<Real>(config.specific_lags + 1));
-                observed += bartlett * residuals.bottomRows(kept).cwiseProduct(residuals.topRows(kept)).colwise().sum().transpose();
+                if (observations[i] >= config.minimum_observations && leverage(idx(i)) >= 0.5 * static_cast<Real>(observations[i]))
+                {
+                    throw Error("asset " + std::to_string(i) +
+                                " weighs too much in its industry for its specific risk to be told from the industry's: merge that industry with another");
+                }
             }
-            for (Eigen::Index i = 0; i < observed.size(); ++i)
-            {
-                observed(i) = total(i) > 0.0 ? std::max(observed(i), 0.0) / total(i) : 0.0;
-            }
-            const Vector variance = specific_variance(sections, specificWeights, observed);
+            const SpecificVariance specific = specific_variance(sections, assets, config.specific_half_life, config.specific_lags);
+            // The noise to take off the factor covariance is the one it holds,
+            // so it is read with the weights and lags of the factors.
+            const bool same = config.specific_half_life == config.volatility_half_life && config.specific_lags == config.volatility_lags;
+            const Vector noise = same ? specific.variance : specific_variance(sections, assets, config.volatility_half_life, config.volatility_lags).variance;
 
             const CovarianceEstimator estimator(config);
-            Matrix covariance = estimator(factorReturns);
+            const auto covariance_of = [&](const Matrix &returns) -> Matrix
+            { return d.expansion * estimator(returns * select.transpose()) * d.expansion.transpose(); };
+            Matrix covariance = covariance_of(factorReturns);
             if (config.eigenfactor_simulations > 0)
             {
-                covariance = eigenfactor_adjusted(covariance, estimator, periods, config);
+                covariance = eigenfactor_adjusted(covariance, covariance_of, config);
             }
             for (Index t = 0; t < periods; ++t)
             {
                 const CrossSection &c = sections[t];
-                const Matrix loading = c.expansion * c.inverse;
-                covariance -= estimator.volatilityWeights(idx(t)) * (loading * c.inner_noise(variance) * loading.transpose());
+                const Matrix loading = d.expansion * (select * c.expansion) * c.inverse;
+                covariance -= estimator.volatilityWeights(idx(t)) * (loading * c.inner_noise(noise) * loading.transpose());
             }
             const Eigen::SelfAdjointEigenSolver<Matrix> solver(0.5 * (covariance + covariance.transpose()));
 
@@ -586,16 +654,18 @@ namespace quantBacktest
                 {
                     model.exposures[i * model.factors + k] = d.exposures(idx(a), idx(k));
                 }
-                if (observations[i] >= config.minimum_observations)
+                // Too short a history, or a residual that the noise of the
+                // factor returns explains alone: the other assets say more.
+                if (observations[i] >= config.minimum_observations && specific.variance(idx(i)) > 1e-6 * specific.observed(idx(i)))
                 {
-                    if (!(variance(idx(i)) > 1e-6 * observed(idx(i))))
-                    {
-                        throw Error("the specific risk of asset " + std::to_string(i) + " cannot be told from the noise of the factor returns");
-                    }
-                    model.specific_volatility[i] = std::sqrt(variance(idx(i)));
+                    model.specific_volatility[i] = std::sqrt(specific.variance(idx(i)));
+                }
+                else
+                {
+                    model.structural[i] = 1;
                 }
             }
-            fill_structural(d, industries, observations, config.minimum_observations, model);
+            fill_structural(d, industries, model);
             return model;
         }
 
@@ -645,7 +715,7 @@ namespace quantBacktest
         market.market_equity = data.market_equity.first_rows(as_of + 1);
         market.industries = data.industries.empty() ? data.industries : data.industries.first(cells);
         market.styles = data.styles.first(cells * data.style_count);
-        const Index industries = industry_count(market);
+        const Index industries = industry_count(market, as_of - config.lookback, as_of);
         std::vector<CrossSection> sections;
         sections.reserve(config.lookback);
         for (Index row = as_of + 1 - config.lookback; row <= as_of; ++row)
@@ -808,16 +878,16 @@ namespace quantBacktest
             out.as_of.push_back(row);
         }
         const Index forecasts = out.as_of.size();
-        if (forecasts < 2)
+        if (forecasts < kMinimumBiasPeriods)
         {
-            throw Error("the data hold fewer than two forecasts after the first date");
+            throw Error("the data hold fewer than " + std::to_string(kMinimumBiasPeriods) + " forecasts after the first date");
         }
         out.portfolios = portfolios.count + alphas.count;
         out.volatility.assign(forecasts * out.portfolios, kNaN);
         out.realized.assign(forecasts * out.portfolios, kNaN);
         out.optimized.assign(forecasts * alphas.count * assets, 0.0);
 
-        const Index industries = industry_count(market);
+        const Index industries = industry_count(market, config.first - config.model.lookback, out.as_of.back());
         const Index threads = std::max<Index>(config.threads, 1);
         const Index oldest = config.first + 1 - config.model.lookback;
         std::vector<CrossSection> sections(out.as_of.back() + 1 - oldest);
@@ -879,7 +949,7 @@ namespace quantBacktest
                 }
             }
             out.omitted.push_back(forecasts - returns.size());
-            if (returns.size() < 2 || returns.size() <= config.bias.newey_west_lags)
+            if (returns.size() < kMinimumBiasPeriods || returns.size() <= config.bias.newey_west_lags)
             {
                 throw Error("test portfolio " + std::to_string(p) + " has too few forecasts: it holds assets without a model or without a return");
             }

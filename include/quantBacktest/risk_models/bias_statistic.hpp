@@ -9,6 +9,10 @@
 namespace quantBacktest
 {
 
+    /// The interval is asymptotic: at this length it is already too narrow
+    /// (its measured coverage is in ADR-025), and shorter ones are refused.
+    inline constexpr Index kMinimumBiasPeriods = 30;
+
     struct BiasConfig
     {
         /// Lags of the Newey-West variance of the statistic. There is no

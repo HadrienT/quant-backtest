@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Print the tables of ADR-025: the factor risk model on simulated markets.
 
-Three tables, on markets whose risk is known:
+Three tables on markets whose risk is known, and one on the interval:
 1. what a forecast of the model leaves out, against the true covariance, with and
    without the corrections of the model, over independent markets;
 2. the bias statistic on the returns that follow, one market per row;
-3. the same when the volatility of the market moves, which the model does not know.
+3. the same when the volatility of the market moves, which the model does not know;
+4. how often the interval of the bias statistic holds 1 when the forecasts are right.
 
 It needs the quantbacktest wheel (scripts/build_wheel.sh).
 
@@ -181,6 +182,17 @@ def bias(assets, forecasts, seed, regimes, threads):
     return r["bias"] + r["optimized_bias"]
 
 
+def coverage(periods, samples=5000):
+    """Share of the 95 % intervals that hold 1, for exact Gaussian forecasts."""
+    z = np.random.default_rng(periods).normal(size=(samples, periods))
+    ones = np.ones(periods)
+    held = 0
+    for row in z:
+        b = qb.bias_statistic(row, ones, newey_west_lags=0)
+        held += b["lower"] <= 1 <= b["upper"]
+    return held / samples
+
+
 def show(title, columns, rows):
     print(f"\n{title}\n")
     print("| portfolio | " + " | ".join(columns) + " |")
@@ -216,6 +228,9 @@ def main():
         ["market A", "market B", "volatility that moves"],
         list(zip(*columns)),
     )
+    print("\nCoverage of the 95 % interval of the bias statistic, 5000 samples\n")
+    for periods in (30, 60, 125, 250, 1000):
+        print(f"{periods} forecasts: {coverage(periods):.3f}")
 
 
 if __name__ == "__main__":

@@ -267,11 +267,16 @@ namespace quantBacktest
 
     TEST(BiasStatistic, IsTheDeviationOfTheStandardisedReturns)
     {
-        const std::vector<Real> returns = {0.01, -0.02, 0.03, 0.0};
-        const std::vector<Real> volatilities = {0.01, 0.01, 0.02, 0.03};
-        // z = 1, -2, 1.5, 0: mean 0.125, squares around it 7.1875.
+        // z = 1, -2, 1.5, 0: mean 0.125, squares around it 7.1875, ten times.
+        std::vector<Real> returns;
+        std::vector<Real> volatilities;
+        for (int k = 0; k < 10; ++k)
+        {
+            returns.insert(returns.end(), {0.01, -0.02, 0.03, 0.0});
+            volatilities.insert(volatilities.end(), {0.01, 0.01, 0.02, 0.03});
+        }
         const Estimate b = bias_statistic(returns, volatilities, {});
-        EXPECT_NEAR(b.value, std::sqrt(7.1875 / 3.0), 1e-14);
+        EXPECT_NEAR(b.value, std::sqrt(71.875 / 39.0), 1e-14);
         std::vector<Real> doubled = volatilities;
         for (Real &x : doubled)
         {
@@ -280,10 +285,11 @@ namespace quantBacktest
         const Estimate half = bias_statistic(returns, doubled, {});
         EXPECT_NEAR(half.value, 0.5 * b.value, 1e-14);
         EXPECT_NEAR(half.standard_error, 0.5 * b.standard_error, 1e-14);
-        EXPECT_THROW(bias_statistic(returns, std::vector<Real>(3, 1.0), {}), Error);
-        EXPECT_THROW(bias_statistic(returns, std::vector<Real>(4, 0.0), {}), Error);
-        EXPECT_THROW(bias_statistic(std::vector<Real>(4, 0.01), std::vector<Real>(4, 1.0), {}), Error);
-        EXPECT_THROW(bias_statistic(returns, volatilities, {.newey_west_lags = 4}), Error);
+        EXPECT_THROW(bias_statistic(returns, std::vector<Real>(39, 1.0), {}), Error);
+        EXPECT_THROW(bias_statistic(returns, std::vector<Real>(40, 0.0), {}), Error);
+        EXPECT_THROW(bias_statistic(std::vector<Real>(40, 0.01), std::vector<Real>(40, 1.0), {}), Error);
+        EXPECT_THROW(bias_statistic(returns, volatilities, {.newey_west_lags = 40}), Error);
+        EXPECT_THROW(bias_statistic(std::span<const Real>(returns).first(29), std::span<const Real>(volatilities).first(29), {}), Error);
     }
 
     // Exact forecasts: the interval holds 1 about as often as it says, with
@@ -419,7 +425,7 @@ namespace quantBacktest
         WorldConfig c;
         c.assets = 80;
         c.industries = 4;
-        c.periods = sample(1001, 411);
+        c.periods = sample(1001, 431);
         const World world(c);
         Index count = 0;
         const std::vector<Real> given = given_portfolios(world, count);
@@ -557,7 +563,7 @@ namespace quantBacktest
     TEST(FactorRisk, LagsForecastTheRiskOfALongerHorizon)
     {
         WorldConfig c;
-        c.periods = sample(3000, 531);
+        c.periods = sample(3000, 671);
         c.assets = 60;
         c.industries = 3;
         c.styles = 1;
@@ -613,7 +619,7 @@ namespace quantBacktest
         WorldConfig c;
         c.assets = 60;
         c.industries = 3;
-        c.periods = 113;
+        c.periods = 131;
         const World world(c);
         Index count = 0;
         const std::vector<Real> w = given_portfolios(world, count);
@@ -725,7 +731,7 @@ namespace quantBacktest
         WorldConfig c;
         c.assets = 60;
         c.industries = 3;
-        c.periods = 160;
+        c.periods = 190;
         World world(c);
         const Index n = c.assets;
         for (Index t = 0; t < 140; ++t)

@@ -84,7 +84,7 @@ namespace quantBacktest
         /// 1 where the specific volatility comes from the structural model.
         std::vector<std::uint8_t> structural;
         /// Estimated returns of the factors, one row per period of the
-        /// lookback, oldest first.
+        /// lookback, oldest first, under the industry constraint of its period.
         std::vector<Real> factor_returns;
         /// Eigenvalues of the factor covariance set to zero because the
         /// estimation noise removed was larger than they were.
@@ -128,17 +128,21 @@ namespace quantBacktest
     ///
     /// the equation solved for delta^2 (Hartley, Rao and Kiefer, "Variance
     /// Estimation with One Unit per Stratum", JASA 64, 1969), summed over the
-    /// lookback, by a fixed point that keeps the variances positive.
+    /// lookback, by a fixed point that keeps the variances non-negative. The
+    /// noise taken off the factors is read with the weights and lags of their
+    /// volatilities, the specific volatility with its own.
     ///
     /// *Specific volatility.* Exponential weights and Newey-West lags per
-    /// asset. An asset with too short a history takes exp(X b), b from the
+    /// asset. An asset with too short a history, or whose residual is no larger
+    /// than the noise the others put in it, takes exp(X b), b from the
     /// regression of the log volatility of the others on their exposures,
     /// scaled so that the mean over those others is exact (USE4, eq. 5.3 and
     /// 5.4, p. 29).
     ///
-    /// Throws when an industry has no asset in a cross-section, when factors
-    /// are collinear, and when an asset weighs so much in its industry that
-    /// its specific risk cannot be told from the industry's.
+    /// The industries are those of the rows read. Throws when one of them has
+    /// no asset in a cross-section, when factors are collinear, and when an
+    /// asset weighs so much in its industry that its specific risk cannot be
+    /// told from the industry's.
     FactorRiskModel factor_risk_model(const FactorMarket &data, Index as_of, const FactorRiskConfig &config);
 
     /// The risk of one portfolio, and where it comes from. The contributions
@@ -207,6 +211,11 @@ namespace quantBacktest
         std::vector<Real> optimized;
     };
 
+    /// One classification must hold over all the rows read, from `lookback`
+    /// before the first forecast: an industry that appears on the way is an
+    /// error. The regressions of the whole history are kept in memory, 16 bytes
+    /// per row, asset and factor.
+    ///
     /// Forecasts the volatility of the test portfolios date after date, each
     /// time with the data known then, and compares with what followed.
     /// `alphas` gives portfolios built from the model itself by

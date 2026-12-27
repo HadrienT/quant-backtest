@@ -2,6 +2,7 @@
 
 #include "quantBacktest/core/error.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -20,12 +21,13 @@ namespace quantBacktest
         {
             throw Error("the confidence level must be between 0 and 1");
         }
-        if (periods < 2 || config.newey_west_lags >= periods)
+        if (periods < kMinimumBiasPeriods || config.newey_west_lags >= periods)
         {
-            throw Error("the bias statistic needs at least two periods, and more periods than Newey-West lags");
+            throw Error("the bias statistic needs at least " + std::to_string(kMinimumBiasPeriods) + " periods, and more periods than Newey-West lags");
         }
         std::vector<Real> z(periods);
         Real mean = 0.0;
+        Real largest = 0.0;
         for (Index t = 0; t < periods; ++t)
         {
             if (!std::isfinite(returns[t]) || !std::isfinite(volatilities[t]) || !(volatilities[t] > 0.0))
@@ -34,6 +36,7 @@ namespace quantBacktest
             }
             z[t] = returns[t] / volatilities[t];
             mean += z[t];
+            largest = std::max(largest, std::abs(z[t]));
         }
         const Real count = static_cast<Real>(periods);
         mean /= count;
@@ -43,7 +46,7 @@ namespace quantBacktest
             squares += (x - mean) * (x - mean);
         }
         const Real bias = std::sqrt(squares / (count - 1.0));
-        if (!(bias > 0.0))
+        if (!(bias > 1e-12 * largest))
         {
             throw Error("the bias statistic is not defined: the standardised returns do not move");
         }
