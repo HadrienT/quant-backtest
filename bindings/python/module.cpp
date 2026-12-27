@@ -1846,6 +1846,8 @@ namespace
         out["structural"] = structural;
         out["factor_returns"] = toArray(m.factor_returns, config.lookback, m.factors);
         out["clipped_eigenvalues"] = m.clipped_eigenvalues;
+        out["factor_multiplier"] = m.factor_multiplier;
+        out["specific_multiplier"] = m.specific_multiplier;
         out["portfolios"] = held;
         out["convention"] = "volatilities per period of the returns, not annualised; factors in order: market, industries, styles";
         return out;
@@ -1883,7 +1885,7 @@ namespace
         const qb::TestPortfolios optimized = testPortfolios(alphas, rows, assets, "alphas");
         qb::FactorRiskBacktestConfig config;
         config.model = model;
-        config.first = rowOf(first, model.lookback, "first");
+        config.first = rowOf(first, model.first_forecast(), "first");
         config.horizon = horizon;
         config.bias = {neweyWestLags, confidence};
         config.threads = threads;
@@ -4095,15 +4097,16 @@ PYBIND11_MODULE(quantbacktest, m)
         [](const Array &returns, const Array &marketEquity, const std::optional<py::array> &industries, const std::optional<Array> &styles,
            std::size_t lookback, double volatilityHalfLife, double correlationHalfLife, double specificHalfLife, std::size_t volatilityLags,
            std::size_t correlationLags, std::size_t specificLags, std::size_t minimumObservations, std::size_t simulations, std::uint64_t seed,
+           std::size_t regimeLookback, double regimeHalfLife,
            const std::optional<std::int64_t> &asOf, const std::optional<Array> &portfolios)
         {
-            return factorRiskModel(returns, marketEquity, industries, styles, asOf, portfolios, {lookback, volatilityHalfLife, correlationHalfLife, specificHalfLife, volatilityLags, correlationLags, specificLags, minimumObservations, simulations, seed});
+            return factorRiskModel(returns, marketEquity, industries, styles, asOf, portfolios, {lookback, volatilityHalfLife, correlationHalfLife, specificHalfLife, volatilityLags, correlationLags, specificLags, minimumObservations, simulations, seed, regimeLookback, regimeHalfLife});
         },
         py::arg("returns"), py::arg("market_equity"), py::arg("industries"), py::arg("styles"),
         py::kw_only(),
         py::arg("lookback"), py::arg("volatility_half_life"), py::arg("correlation_half_life"), py::arg("specific_half_life"),
         py::arg("volatility_lags"), py::arg("correlation_lags"), py::arg("specific_lags"), py::arg("minimum_observations"),
-        py::arg("eigenfactor_simulations"), py::arg("seed"),
+        py::arg("eigenfactor_simulations"), py::arg("seed"), py::arg("regime_lookback"), py::arg("regime_half_life"),
         py::arg("as_of") = py::none(), py::arg("portfolios") = py::none(),
         "Fundamental factor risk model of equities: V = X F X' + diag(delta^2) (ADR-025).\n\n"
         "returns, market_equity: one row per period, one column per asset, NaN where missing.\n"
@@ -4114,11 +4117,14 @@ PYBIND11_MODULE(quantbacktest, m)
         "lookback: periods read. Half-lives in periods; lags of Newey-West, 0 for none.\n"
         "minimum_observations: under it, an asset takes the specific volatility of the assets\n"
         "that look like it (structural). eigenfactor_simulations: 0 leaves the adjustment\n"
-        "out. as_of: row of the model, the last one by default; no later row is read.\n"
+        "out. regime_lookback, regime_half_life: periods and half-life of the volatility regime\n"
+        "adjustment, 0 and 0 to leave it out; it reads that many periods before the lookback.\n"
+        "as_of: row of the model, the last one by default; no later row is read.\n"
         "portfolios: weights, one row per portfolio, whose risk is decomposed.\n\n"
         "Returns a dict: as_of, industries, styles (counts), exposures, factor_covariance,\n"
         "specific_volatility, structural, factor_returns (one row per period of the\n"
-        "lookback), clipped_eigenvalues, portfolios (volatility, factor_volatility,\n"
+        "lookback), clipped_eigenvalues, factor_multiplier and specific_multiplier (of the\n"
+        "volatility regime, 1 without it), portfolios (volatility, factor_volatility,\n"
         "specific_volatility, exposures, factor_contributions, specific_contribution,\n"
         "asset_contributions), convention. Volatilities are per period.");
 
@@ -4127,17 +4133,18 @@ PYBIND11_MODULE(quantbacktest, m)
         [](const Array &returns, const Array &marketEquity, const std::optional<py::array> &industries, const std::optional<Array> &styles,
            std::size_t lookback, double volatilityHalfLife, double correlationHalfLife, double specificHalfLife, std::size_t volatilityLags,
            std::size_t correlationLags, std::size_t specificLags, std::size_t minimumObservations, std::size_t simulations, std::uint64_t seed,
+           std::size_t regimeLookback, double regimeHalfLife,
            std::size_t neweyWestLags, const std::optional<Array> &portfolios, const std::optional<Array> &alphas, const std::optional<std::int64_t> &first,
            std::size_t horizon, double confidence, std::size_t threads, const Callback &progress, const Callback &cancel)
         {
             return factorRiskBacktest(returns, marketEquity, industries, styles, portfolios, alphas, first, horizon, neweyWestLags, confidence,
-                                      threads, progress, cancel, {lookback, volatilityHalfLife, correlationHalfLife, specificHalfLife, volatilityLags, correlationLags, specificLags, minimumObservations, simulations, seed});
+                                      threads, progress, cancel, {lookback, volatilityHalfLife, correlationHalfLife, specificHalfLife, volatilityLags, correlationLags, specificLags, minimumObservations, simulations, seed, regimeLookback, regimeHalfLife});
         },
         py::arg("returns"), py::arg("market_equity"), py::arg("industries"), py::arg("styles"),
         py::kw_only(),
         py::arg("lookback"), py::arg("volatility_half_life"), py::arg("correlation_half_life"), py::arg("specific_half_life"),
         py::arg("volatility_lags"), py::arg("correlation_lags"), py::arg("specific_lags"), py::arg("minimum_observations"),
-        py::arg("eigenfactor_simulations"), py::arg("seed"),
+        py::arg("eigenfactor_simulations"), py::arg("seed"), py::arg("regime_lookback"), py::arg("regime_half_life"),
         py::arg("newey_west_lags"), py::arg("portfolios") = py::none(), py::arg("alphas") = py::none(), py::arg("first") = py::none(),
         py::arg("horizon") = 1, py::arg("confidence") = 0.95, py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
         "Backtest of factor_risk_model: the volatility forecast for test portfolios, date after\n"
@@ -4146,7 +4153,7 @@ PYBIND11_MODULE(quantbacktest, m)
         "assets) or (portfolios, periods, assets), read at the row of the forecast. alphas: same\n"
         "shapes; each gives the portfolio V^-1 alpha of gross exposure one, built from the model\n"
         "of the date (a constant alpha: minimum variance). first: row of the first forecast,\n"
-        "`lookback` by default. horizon: periods per forecast, which do not overlap.\n"
+        "`lookback` + `regime_lookback` by default. horizon: periods per forecast, which do not overlap.\n"
         "newey_west_lags: for the standard error of the bias statistic.\n\n"
         "Returns a dict: as_of (rows), bias and optimized_bias (one estimate per portfolio: 1\n"
         "when the forecasts are right on average, above 1 when the risk is under-forecast),\n"
