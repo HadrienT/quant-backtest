@@ -4,6 +4,8 @@
 #include "quantBacktest/core/random.hpp"
 #include "quantBacktest/metrics/performance.hpp"
 
+#include "world_smile.hpp"
+
 #include "quantModeling/engines/analytic/heston_cos.hpp"
 #include "quantModeling/models/equity/heston.hpp"
 #include "quantModeling/models/equity/sabr.hpp"
@@ -125,6 +127,11 @@ namespace quantBacktest
             MarketState observe(Real spot, Real variance, Real ttm) const
             {
                 MarketState state;
+                if (world_.jumps.intensity > 0.0)
+                {
+                    observeWithJumps(state, spot, std::max(variance, 0.0), ttm);
+                    return state;
+                }
                 if (world_.kind == WorldKind::BlackScholes)
                 {
                     const BlackScholesValue value = blackScholes(world_, option_, spot, ttm, world_.volatility);
@@ -139,14 +146,8 @@ namespace quantBacktest
                 const Real discount = std::exp(-world_.rate * ttm);
                 const Real forward = spot * std::exp((world_.rate - world_.dividend_yield) * ttm);
                 const Real k = option_.strike;
-                // Standard deviation of the log return to maturity, from the
-                // expected integrated variance of the model.
-                const HestonParameters &h = world_.heston;
-                const Real floored = std::max(variance, 0.0);
-                const Real integrated = h.theta * ttm + (floored - h.theta) * -std::expm1(-h.kappa * ttm) / h.kappa;
-                const Real width = std::sqrt(std::max(integrated, 1e-12));
-                const Real bump = k * std::clamp(0.1 * width, 1e-4, kStrikeBump);
-                variance = floored;
+                variance = std::max(variance, 0.0);
+                const Real bump = strikeBump(variance, ttm);
                 const qm::HestonParams params = hestonParams(world_.heston, variance);
                 const bool needsStrikes = hedge_ == HedgeKind::SkewAdjusted || hedge_ == HedgeKind::TrueModel;
                 if (!needsStrikes)
@@ -182,7 +183,62 @@ namespace quantBacktest
                 return state;
             }
 
+            // The option in the local-volatility model calibrated on the date.
+            world_smile::LocalVolValue localVol(Real spot, Real variance, Real ttm, Real shortest) const
+            {
+                return world_smile::local_vol_value(world_, std::max(variance, 0.0), spot, option_, ttm, shortest);
+            }
+
           private:
+            // Bump in strike, small next to the standard deviation of the log
+            // return to maturity that the diffusion of the model expects.
+            Real strikeBump(Real variance, Real ttm) const
+            {
+                const HestonParameters &h = world_.heston;
+                const Real integrated = world_.kind == WorldKind::Heston
+                                            ? h.theta * ttm + (variance - h.theta) * -std::expm1(-h.kappa * ttm) / h.kappa
+                                            : variance * ttm;
+                const Real width = std::sqrt(std::max(integrated, 1e-12));
+                return option_.strike * std::clamp(0.1 * width, 1e-4, kStrikeBump);
+            }
+
+            // The same reading in a world with jumps, Merton's or Bates's.
+            void observeWithJumps(MarketState &state, Real spot, Real variance, Real ttm) const
+            {
+                const Real k = option_.strike;
+                const auto prices = [&](Real v, const std::vector<Real> &strikes)
+                { return world_smile::prices(world_, v, spot, strikes, ttm, option_.is_call); };
+                if (hedge_ != HedgeKind::SkewAdjusted && hedge_ != HedgeKind::TrueModel)
+                {
+                    state.price = prices(variance, {k})[0];
+                    state.implied = impliedVolatility(state.price, spot, k, ttm);
+                    return;
+                }
+                const Real bump = strikeBump(variance, ttm);
+                const std::vector<Real> smile = prices(variance, {k - bump, k, k + bump});
+                state.price = smile[1];
+                state.implied = impliedVolatility(state.price, spot, k, ttm);
+                if (hedge_ == HedgeKind::SkewAdjusted)
+                {
+                    state.smileSlope = (impliedVolatility(smile[2], spot, k + bump, ttm) - impliedVolatility(smile[0], spot, k - bump, ttm)) / (2.0 * bump);
+                    return;
+                }
+                // Homogeneity in (spot, strike), as without jumps.
+                const Real dSpot = (state.price - k * (smile[2] - smile[0]) / (2.0 * bump)) / spot;
+                state.trueGamma = k * k / (spot * spot) * (smile[2] - 2.0 * smile[1] + smile[0]) / (bump * bump);
+                const Real step = std::max(1e-4, 0.01 * variance);
+                const Real low = std::max(variance - step, 0.0);
+                const Real dVariance = (prices(variance + step, {k})[0] - prices(low, {k})[0]) / (variance + step - low);
+                const bool heston = world_.kind == WorldKind::Heston;
+                // In the variance under Heston, in the volatility otherwise.
+                state.trueVega = heston ? dVariance : 2.0 * world_.volatility * dVariance;
+                const world_smile::JumpMoments jump = world_smile::jump_moments(world_, variance, spot, k, ttm, option_.is_call);
+                const Real covariance = jump.price_times_jump - jump.price - state.price * world_smile::mean_jump(world_.jumps);
+                const Real correlated = heston ? world_.heston.rho * world_.heston.xi / spot * dVariance : 0.0;
+                state.trueDelta = (variance * (dSpot + correlated) + world_.jumps.intensity * covariance / spot) /
+                                  (variance + world_.jumps.intensity * world_smile::mean_square_jump(world_.jumps));
+            }
+
             const SimulatedWorld &world_;
             const HedgedOption &option_;
             HedgeKind hedge_;
@@ -192,7 +248,7 @@ namespace quantBacktest
         // Euler scheme on the log price, the variance floored at zero inside
         // the drift and the diffusion ("full truncation", Lord, Koekkoek and
         // van Dijk 2010).
-        void advance(const SimulatedWorld &world, Random &random, Real dt, Real &spot, Real &variance)
+        void diffuse(const SimulatedWorld &world, Random &random, Real dt, Real &spot, Real &variance)
         {
             const Real drift = world.rate - world.dividend_yield;
             if (world.kind == WorldKind::BlackScholes)
@@ -213,6 +269,30 @@ namespace quantBacktest
                 spot *= std::exp((drift - 0.5 * positive) * step + std::sqrt(positive) * root * z1);
                 variance += h.kappa * (h.theta - positive) * step + h.xi * std::sqrt(positive) * root * z2;
             }
+        }
+
+        // One step of the world: its diffusion, then its jumps. They are
+        // independent of it, so adding those of the whole step at its end is
+        // exact in law on the dates of the hedge.
+        void advance(const SimulatedWorld &world, Random &random, Real dt, Real &spot, Real &variance)
+        {
+            diffuse(world, random, dt, spot, variance);
+            const JumpParameters &j = world.jumps;
+            if (!(j.intensity > 0.0))
+            {
+                return;
+            }
+            Real count = 0.0;
+            for (Real time = -std::log1p(-random.uniform()) / j.intensity; time <= dt; time -= std::log1p(-random.uniform()) / j.intensity)
+            {
+                count += 1.0;
+            }
+            Real move = -j.intensity * world_smile::mean_jump(j) * dt;
+            if (count > 0.0)
+            {
+                move += count * j.mean + std::sqrt(count) * j.deviation * random.normal();
+            }
+            spot *= std::exp(move);
         }
 
         Index neutralGreeks(NeutralGreeks neutralize)
@@ -271,6 +351,11 @@ namespace quantBacktest
                     throw Error("the number of simulation steps per hedging interval must be at least 1");
                 }
             }
+            const JumpParameters &jumps = w.jumps;
+            if (!(std::isfinite(jumps.intensity) && jumps.intensity >= 0.0) || !std::isfinite(jumps.mean) || !(std::isfinite(jumps.deviation) && jumps.deviation >= 0.0))
+            {
+                throw Error("the jumps of the world need an intensity and a deviation that are not negative, and a finite mean");
+            }
             if (!positive(config.option.strike) || !positive(config.option.maturity))
             {
                 throw Error("the option needs a positive strike and a positive maturity");
@@ -302,6 +387,20 @@ namespace quantBacktest
                 {
                     throw Error("the coefficients 'a', 'b' and 'c' of the minimum-variance delta must be finite numbers");
                 }
+            }
+            const Real shortest = config.shortest_quoted_maturity;
+            if (!(std::isfinite(shortest) && shortest >= 0.0))
+            {
+                throw Error("the shortest quoted maturity must be a non-negative number of years");
+            }
+            if (config.hedge != HedgeKind::LocalVolatility && shortest != 0.0)
+            {
+                throw Error("the shortest quoted maturity is for the local-volatility hedge only");
+            }
+            if (config.hedge == HedgeKind::LocalVolatility && jumps.intensity > 0.0 && shortest == 0.0)
+            {
+                throw Error("a local volatility recalibrated in a world with jumps needs the shortest maturity quoted ('shortest_quoted_maturity', positive): "
+                            "read down to maturity zero, the local volatility has no limit off the money, and the delta at the spot does not exist");
             }
             if (!(std::isfinite(config.cost_rate) && config.cost_rate >= 0.0))
             {
@@ -358,6 +457,8 @@ namespace quantBacktest
             Real gamma = 0.0;
             Real vega = 0.0;
             bool calibrated = false;
+            // Local volatility: the model's price minus the world's.
+            Real repricing = kNaN;
         };
 
         // Reads one option on the market. `atHedgeVolatility`: the hedged option
@@ -422,6 +523,14 @@ namespace quantBacktest
                         }
                         view.delta += value.vega / (spot * std::sqrt(ttm)) *
                                       (config.coefficients.a + config.coefficients.b * delta + config.coefficients.c * delta * delta);
+                        break;
+                    }
+                    case HedgeKind::LocalVolatility:
+                    {
+                        const world_smile::LocalVolValue model = market.localVol(spot, variance, ttm, config.shortest_quoted_maturity);
+                        view.delta = model.delta;
+                        view.gamma = model.gamma;
+                        view.repricing = model.price - state.price;
                         break;
                     }
                     case HedgeKind::TrueModel:
@@ -543,6 +652,10 @@ namespace quantBacktest
             Real errorProducts = 0.0;
             Real errorSquares = 0.0;
             Index uncalibrated = 0;
+            // Local volatility: the model's price of the option minus the world's.
+            Real repricingSquares = 0.0;
+            Real largestRepricing = 0.0;
+            Index repriced = 0;
             Real shareCosts = 0.0;
             Real optionCosts = 0.0;
             Real largestQuantity = 0.0;
@@ -555,7 +668,30 @@ namespace quantBacktest
             std::vector<Real> initialPrices;
         };
 
-        PathResult simulatePath(const HedgingConfig &config, Index path)
+        // One interval of a path, for the table by bucket.
+        struct Interval
+        {
+            Real moneyness = 0.0; // strike over forward, at its start
+            Real left = 0.0;      // years to maturity, at its start
+            Real price = 0.0;
+            Real noise = 0.0;
+            Real error = 0.0;
+        };
+
+        // Expected gain, per year, of a position hedged at the fixed volatility
+        // on the jumps of the world: lambda E[C(SY) - C - delta S (Y - 1)]. The
+        // mean of a Black-Scholes price over a log-normal spot is a
+        // Black-Scholes price of a higher variance.
+        Real jumpGain(const SimulatedWorld &world, const HedgedOption &option, const BlackScholesValue &value, Real spot, Real ttm, Real volatility)
+        {
+            const JumpParameters &j = world.jumps;
+            const Real mean = world_smile::mean_jump(j);
+            const Real after = blackScholes(world, option, spot * (1.0 + mean), ttm, std::sqrt(volatility * volatility + j.deviation * j.deviation / ttm)).price;
+            return j.intensity * (after - value.price - value.delta * spot * mean);
+        }
+
+        // `intervals`, if given, receives each interval of the path.
+        PathResult simulatePath(const HedgingConfig &config, Index path, std::vector<Interval> *intervals = nullptr)
         {
             const SimulatedWorld &world = config.world;
             const HedgedOption &option = config.option;
@@ -611,6 +747,12 @@ namespace quantBacktest
             {
                 view = readOption(config, market, option, fixed, spot, variance, timeToMaturity(option, k), view.volatility, "the option");
                 out.uncalibrated += view.calibrated ? 0 : 1;
+                if (std::isfinite(view.repricing))
+                {
+                    out.repricingSquares += view.repricing * view.repricing;
+                    out.largestRepricing = std::max(out.largestRepricing, std::abs(view.repricing));
+                    ++out.repriced;
+                }
                 hedge = view.delta;
                 if (hedges == 0)
                 {
@@ -693,6 +835,10 @@ namespace quantBacktest
                     const Real realised = world.kind == WorldKind::Heston ? std::max(varianceBefore, 0.0) : world.volatility * world.volatility;
                     out.gammaIntegral += std::exp(world.rate * (ttmBefore - dt)) * 0.5 * before.greeks.gamma * spotBefore * spotBefore *
                                          (realised - config.hedge_volatility * config.hedge_volatility) * dt;
+                    if (world.jumps.intensity > 0.0)
+                    {
+                        out.gammaIntegral += std::exp(world.rate * (ttmBefore - dt)) * jumpGain(world, option, before.greeks, spotBefore, ttmBefore, config.hedge_volatility) * dt;
+                    }
                 }
 
                 advance(world, random, dt, spot, variance);
@@ -764,6 +910,11 @@ namespace quantBacktest
                 out.errorSquares += error * error;
                 out.errorProducts += k > 1 ? error * previousError : 0.0;
                 previousError = error;
+                if (intervals != nullptr)
+                {
+                    intervals->push_back({option.strike / (spotBefore * std::exp((world.rate - world.dividend_yield) * ttmBefore)), ttmBefore, before.price,
+                                          before.greeks.gamma * spotBefore * spotBefore * before.volatility * before.volatility * dt / std::numbers::sqrt2, error});
+                }
                 value = newValue;
             }
             out.pnl = value;
@@ -838,12 +989,20 @@ namespace quantBacktest
                     return "Black-Scholes delta at the implied volatility of each date";
                 case HedgeKind::SkewAdjusted:
                     return "Black-Scholes delta plus vega times the slope of the smile in strike (local-volatility rule of thumb)";
+                case HedgeKind::LocalVolatility:
+                    return "delta of Dupire's local volatility, recalibrated on each date on the whole smile of the world and frozen for the derivative in the spot";
                 case HedgeKind::MinimumVariance:
                     return "minimum-variance delta of Hull and White (2017) with the given coefficients";
                 case HedgeKind::TrueModel:
                     return "minimum-variance delta of the model the world follows";
             }
             return "";
+        }
+
+        std::string worldName(const SimulatedWorld &world)
+        {
+            const std::string diffusion = world.kind == WorldKind::Heston ? "Heston" : "Black-Scholes";
+            return diffusion + " world" + (world.jumps.intensity > 0.0 ? " with log-normal jumps, priced without a premium" : "");
         }
 
         // Runs fn, turning an error of the pricing library into ours.
@@ -937,7 +1096,22 @@ namespace quantBacktest
         if (config.hedge == HedgeKind::BlackScholesFixed)
         {
             out.gamma_integral = meanEstimate(integral, config.confidence,
-                                              "mean of the sum of e^{r(T-t)} (1/2) gamma S^2 (realised variance - hedging variance) dt " + unit);
+                                              std::string("mean of the sum of e^{r(T-t)} (1/2) gamma S^2 (realised variance - hedging variance) dt ") +
+                                                  (world.jumps.intensity > 0.0 ? "plus the expected gain on the jumps, " : "") + unit);
+        }
+        if (config.hedge == HedgeKind::LocalVolatility)
+        {
+            Real squares = 0.0;
+            Real largest = 0.0;
+            Index repriced = 0;
+            for (const PathResult &path : paths)
+            {
+                squares += path.repricingSquares;
+                largest = std::max(largest, path.largestRepricing);
+                repriced += path.repriced;
+            }
+            out.repricing_error = std::sqrt(squares / static_cast<Real>(repriced));
+            out.largest_repricing_error = largest;
         }
 
         out.explanation = explain(paths, &PathResult::option, config, "change of the option's value");
@@ -971,7 +1145,7 @@ namespace quantBacktest
             out.option_hedge = std::move(hedge);
         }
 
-        out.convention = std::string("simulated ") + (world.kind == WorldKind::Heston ? "Heston" : "Black-Scholes") + " world; hedge: " + hedgeName(config.hedge) +
+        out.convention = "simulated " + worldName(world) + "; hedge: " + hedgeName(config.hedge) +
                          "; " + std::to_string(config.rebalances) + " equally spaced rebalancings; the option is priced by the quantModeling library";
         if (withOptions)
         {
@@ -991,6 +1165,206 @@ namespace quantBacktest
         return out;
     }
 
+    HedgingBuckets run_hedging_buckets(const HedgingBucketsConfig &config, const RunControl &control)
+    {
+        const HedgingConfig &base = config.base;
+        if (config.options.empty())
+        {
+            throw Error("the table by bucket needs at least one option");
+        }
+        if (!base.hedging_options.empty() || base.neutralize != NeutralGreeks::None)
+        {
+            throw Error("the table by bucket hedges with the underlying only: it takes no hedging options");
+        }
+        if (!(std::isfinite(config.dates_per_year) && config.dates_per_year > 0.0))
+        {
+            throw Error("'dates_per_year' must be a positive number");
+        }
+        const auto checkEdges = [](const std::vector<Real> &edges, const char *name)
+        {
+            bool good = edges.size() >= 2 && edges.front() >= 0.0;
+            for (Index i = 0; i < edges.size(); ++i)
+            {
+                good = good && std::isfinite(edges[i]) && (i == 0 || edges[i] > edges[i - 1]);
+            }
+            if (!good)
+            {
+                throw Error(std::string("'") + name + "' needs at least two edges, not negative, finite and strictly increasing");
+            }
+        };
+        checkEdges(config.moneyness_edges, "moneyness_edges");
+        checkEdges(config.maturity_edges, "maturity_edges");
+
+        std::vector<HedgingConfig> runs;
+        for (const HedgedOption &option : config.options)
+        {
+            HedgingConfig run = base;
+            run.option = option;
+            const Real intervals = option.maturity * config.dates_per_year;
+            const Real whole = std::round(intervals);
+            if (!(whole >= 1.0 && std::abs(intervals - whole) <= 1e-6 * whole))
+            {
+                throw Error("an option of maturity " + std::to_string(option.maturity) + " does not live a whole number of intervals at " +
+                            std::to_string(config.dates_per_year) + " dates per year");
+            }
+            run.rebalances = static_cast<Index>(whole);
+            validate(run);
+            runs.push_back(std::move(run));
+        }
+
+        std::vector<std::vector<Interval>> lives(runs.size() * base.paths);
+        std::vector<Index> uncalibrated(lives.size());
+        guarded([&]
+                {
+                    parallel_for(lives.size(), base.threads, control, [&](Index job)
+                                 { uncalibrated[job] = simulatePath(runs[job / base.paths], job % base.paths, &lives[job]).uncalibrated; });
+                    return 0; });
+
+        const Index columns = config.moneyness_edges.size() - 1;
+        const Index rows = config.maturity_edges.size() - 1;
+        struct Errors
+        {
+            std::vector<Real> values;
+            std::vector<Index> path;
+            Real products = 0.0;
+            Real noiseSquares = 0.0;
+            Real prices = 0.0;
+        };
+        std::vector<Errors> cells(rows * columns);
+        const Index none = cells.size();
+        const auto cellOf = [&](const Interval &interval)
+        {
+            const std::vector<Real> &m = config.moneyness_edges;
+            const std::vector<Real> &t = config.maturity_edges;
+            // The time left is a difference of dates: an edge is met to rounding.
+            const Real left = interval.left * (1.0 - kSameExpiry);
+            const auto column = std::upper_bound(m.begin(), m.end(), interval.moneyness);
+            const auto row = std::lower_bound(t.begin(), t.end(), left);
+            if (column == m.begin() || column == m.end() || row == t.begin() || row == t.end())
+            {
+                return none;
+            }
+            return static_cast<Index>(row - t.begin() - 1) * columns + static_cast<Index>(column - m.begin() - 1);
+        };
+
+        HedgingBuckets out;
+        // Path by path, so that the errors of one path follow each other.
+        for (Index p = 0; p < base.paths; ++p)
+        {
+            for (Index o = 0; o < runs.size(); ++o)
+            {
+                const Index job = o * base.paths + p;
+                out.uncalibrated_steps += uncalibrated[job];
+                Index previous = none;
+                Real previousError = 0.0;
+                for (const Interval &interval : lives[job])
+                {
+                    const Index cell = cellOf(interval);
+                    if (cell == none)
+                    {
+                        ++out.outside;
+                    }
+                    else
+                    {
+                        Errors &e = cells[cell];
+                        e.values.push_back(interval.error);
+                        e.path.push_back(p);
+                        e.products += previous == cell ? interval.error * previousError : 0.0;
+                        e.noiseSquares += interval.noise * interval.noise;
+                        e.prices += interval.price;
+                    }
+                    previous = cell;
+                    previousError = interval.error;
+                }
+            }
+        }
+
+        const Real z = normal_quantile(0.5 + 0.5 * base.confidence);
+        const auto estimate = [&](Real value, Real error, const char *what)
+        {
+            Estimate e;
+            e.value = value;
+            e.standard_error = error;
+            e.lower = value - z * error;
+            e.upper = value + z * error;
+            e.confidence = base.confidence;
+            e.method = std::string(what) + " over the intervals of the bucket, standard error clustered by path, normal interval";
+            e.convention = "hedging error of one interval, in currency, for one option bought and delta-hedged, in excess of the risk-free rate";
+            return e;
+        };
+        for (Index cell = 0; cell < cells.size(); ++cell)
+        {
+            Errors &e = cells[cell];
+            HedgingBucket bucket;
+            const Index row = cell / columns;
+            const Index column = cell % columns;
+            bucket.moneyness_lower = config.moneyness_edges[column];
+            bucket.moneyness_upper = config.moneyness_edges[column + 1];
+            bucket.maturity_lower = config.maturity_edges[row];
+            bucket.maturity_upper = config.maturity_edges[row + 1];
+            bucket.observations = e.values.size();
+            for (Index i = 0; i < e.path.size(); ++i)
+            {
+                bucket.paths += i == 0 || e.path[i] != e.path[i - 1] ? 1 : 0;
+            }
+            if (bucket.paths < 4)
+            {
+                bucket.mean = estimate(kNaN, kNaN, "mean");
+                bucket.standard_deviation = estimate(kNaN, kNaN, "standard deviation");
+                bucket.skewness = bucket.kurtosis = bucket.autocorrelation = kNaN;
+                bucket.quantile_01 = bucket.quantile_05 = bucket.quantile_95 = bucket.quantile_99 = kNaN;
+                bucket.discretisation_noise = bucket.mean_price = kNaN;
+                out.buckets.push_back(std::move(bucket));
+                continue;
+            }
+            const Real n = static_cast<Real>(e.values.size());
+            const Real average = mean(e.values);
+            const Real deviation = standard_deviation(e.values);
+            // Sums over each path of what one error adds to the mean, and to the
+            // variance (linearised).
+            Real meanSquares = 0.0;
+            Real varianceSquares = 0.0;
+            Real errorSquares = 0.0;
+            Real pathMean = 0.0;
+            Real pathVariance = 0.0;
+            for (Index i = 0; i < e.values.size(); ++i)
+            {
+                const Real centred = e.values[i] - average;
+                errorSquares += e.values[i] * e.values[i];
+                pathMean += centred;
+                pathVariance += centred * centred - deviation * deviation;
+                if (i + 1 == e.values.size() || e.path[i + 1] != e.path[i])
+                {
+                    meanSquares += pathMean * pathMean;
+                    varianceSquares += pathVariance * pathVariance;
+                    pathMean = 0.0;
+                    pathVariance = 0.0;
+                }
+            }
+            const Real clusters = static_cast<Real>(bucket.paths);
+            const Real correction = clusters / (clusters - 1.0);
+            bucket.mean = estimate(average, std::sqrt(correction * meanSquares) / n, "mean");
+            bucket.standard_deviation = estimate(deviation, deviation > 0.0 ? std::sqrt(correction * varianceSquares) / (2.0 * deviation * n) : 0.0, "standard deviation");
+            bucket.skewness = skewness(e.values);
+            bucket.kurtosis = kurtosis(e.values);
+            bucket.autocorrelation = errorSquares > 0.0 ? e.products / errorSquares : 0.0;
+            bucket.discretisation_noise = std::sqrt(e.noiseSquares / n);
+            bucket.mean_price = e.prices / n;
+            std::sort(e.values.begin(), e.values.end());
+            bucket.quantile_01 = quantile(e.values, 0.01);
+            bucket.quantile_05 = quantile(e.values, 0.05);
+            bucket.quantile_95 = quantile(e.values, 0.95);
+            bucket.quantile_99 = quantile(e.values, 0.99);
+            out.buckets.push_back(std::move(bucket));
+        }
+        std::ostringstream text;
+        text << "simulated " << worldName(base.world) << "; hedge: " << hedgeName(base.hedge) << "; " << runs.size() << " option(s) on the same " << base.paths
+             << " paths, rebalanced " << config.dates_per_year
+             << " times a year; each interval is counted in the bucket of its start, by strike over forward (lower edge included) and by years left (upper edge included)";
+        out.convention = text.str();
+        return out;
+    }
+
     MinimumVarianceCoefficients fit_minimum_variance_delta(const HedgingConfig &config, const RunControl &control)
     {
         HedgingConfig observed = config;
@@ -1001,6 +1375,7 @@ namespace quantBacktest
         observed.neutralize = NeutralGreeks::None;
         observed.max_option_position = 0.0;
         observed.option_cost_rate = 0.0;
+        observed.shortest_quoted_maturity = 0.0;
         validate(observed);
 
         // Normal equations of the regression, one accumulator per path.
