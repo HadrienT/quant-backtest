@@ -555,6 +555,13 @@ namespace quantBacktest
     // before they existed (b119018). On the machine that wrote them the two
     // builds agree to the bit on every output of 30 configurations; the tolerance
     // is for the logarithm and the exponential of another standard library.
+    //
+    // The four Heston rows that read an option price (all but the fixed
+    // volatility) were rewritten when quantModeling was pinned at 5143f50: its
+    // COS pricer integrates a wider range (quant-modeling#471). The premium of
+    // the call of section 11.5 went from 3.9141994 to 3.9142018, and the Fourier
+    // integral of Lewis, summed apart, gives 3.9142018. The six other rows did
+    // not move.
     TEST(OptionHedge, WithoutHedgingOptionsTheRunIsTheOneOfBefore)
     {
         struct Golden
@@ -572,10 +579,10 @@ namespace quantBacktest
             {WorldKind::BlackScholes, HedgeKind::MinimumVariance, 0.78997233477527662, -0.81741237805853473, 0.46477011007739455},
             {WorldKind::BlackScholes, HedgeKind::TrueModel, 0.4310045438364779, -0.15015823002603668, -0.20349937801128234},
             {WorldKind::Heston, HedgeKind::BlackScholesFixed, 1.0931167517995448, 0.15468384377143707, -0.16091974173740065},
-            {WorldKind::Heston, HedgeKind::BlackScholesImplied, 1.0704201241580316, -0.00094562695281297238, 0.056879217557885983},
-            {WorldKind::Heston, HedgeKind::SkewAdjusted, 0.96002455853848245, -0.61690385629802336, 0.37498906956642863},
-            {WorldKind::Heston, HedgeKind::MinimumVariance, 1.019007394117414, -0.94578234008160678, 0.8789795567354286},
-            {WorldKind::Heston, HedgeKind::TrueModel, 0.96492016484336607, -0.57839178509314593, 0.3372699595986437},
+            {WorldKind::Heston, HedgeKind::BlackScholesImplied, 1.0704144271316227, -0.00094787339607194099, 0.056876584393308977},
+            {WorldKind::Heston, HedgeKind::SkewAdjusted, 0.96001699033119037, -0.61690598577320088, 0.37498622849843299},
+            {WorldKind::Heston, HedgeKind::MinimumVariance, 1.0190033541521271, -0.94578459779002344, 0.87897690655658611},
+            {WorldKind::Heston, HedgeKind::TrueModel, 0.96492489198823606, -0.57839171348457796, 0.33726922417501182},
         };
         for (const Golden &g : golden)
         {

@@ -1082,6 +1082,76 @@ namespace
         return out;
     }
 
+    py::array_t<std::int64_t> toIntegers(const std::vector<std::int64_t> &values)
+    {
+        return py::array_t<std::int64_t>(static_cast<py::ssize_t>(values.size()), values.data());
+    }
+
+    // Every position of a portfolio of residuals (ADR-026).
+    py::dict toResiduals(const std::vector<qb::ResidualRecord> &positions)
+    {
+        std::vector<std::int64_t> asset;
+        std::vector<std::int64_t> other;
+        std::vector<std::int64_t> side;
+        std::vector<double> beta;
+        std::vector<double> score;
+        std::vector<qb::Date> opened;
+        std::vector<std::optional<qb::Date>> closed;
+        py::list cause;
+        for (const qb::ResidualRecord &p : positions)
+        {
+            asset.push_back(static_cast<std::int64_t>(p.stock));
+            other.push_back(static_cast<std::int64_t>(p.hedge));
+            side.push_back(p.side);
+            beta.push_back(p.beta);
+            score.push_back(p.score);
+            opened.push_back(p.opened);
+            closed.push_back(p.closed);
+            cause.append(p.closed ? py::object(py::str(qb::cause_name(p.cause))) : py::object(py::none()));
+        }
+        py::dict out;
+        out["asset"] = toIntegers(asset);
+        out["other"] = toIntegers(other);
+        out["side"] = toIntegers(side);
+        out["beta"] = toArray(beta);
+        out["score"] = toArray(score);
+        out["opened"] = fromDates(opened);
+        out["closed"] = fromDates(closed);
+        out["cause"] = cause;
+        return out;
+    }
+
+    // The stocks with a model or a position on the day of a decision.
+    py::dict toResiduals(const std::vector<qb::LiveResidual> &stocks)
+    {
+        std::vector<std::int64_t> asset;
+        std::vector<std::int64_t> other;
+        std::vector<std::int64_t> side;
+        std::vector<double> beta;
+        std::vector<double> score;
+        std::vector<double> reversion;
+        std::vector<std::optional<qb::Date>> opened;
+        for (const qb::LiveResidual &p : stocks)
+        {
+            asset.push_back(static_cast<std::int64_t>(p.stock));
+            other.push_back(static_cast<std::int64_t>(p.state.hedge));
+            side.push_back(p.state.side);
+            beta.push_back(p.state.beta);
+            score.push_back(p.state.score);
+            reversion.push_back(p.state.reversion);
+            opened.push_back(p.opened);
+        }
+        py::dict out;
+        out["asset"] = toIntegers(asset);
+        out["other"] = toIntegers(other);
+        out["side"] = toIntegers(side);
+        out["beta"] = toArray(beta);
+        out["score"] = toArray(score);
+        out["reversion"] = toArray(reversion);
+        out["opened"] = fromDates(opened);
+        return out;
+    }
+
     py::list columnNames(const std::vector<qb::StrategyColumn> &columns, const py::object &assets, std::size_t width);
 
     py::dict toConventions(const qb::Conventions &c, const std::string &strategy)
@@ -1168,10 +1238,15 @@ namespace
         }
 
         const bool pairs = allocation.pairs.has_value();
+        const bool residuals = allocation.residuals.has_value();
         py::dict conventions = toConventions(runs.strategy.conventions, runs.description);
         if (!runs.buy_and_hold_omitted.empty())
         {
             conventions["buy_and_hold"] = runs.buy_and_hold_omitted;
+        }
+        if (!runs.equal_weight_rule.empty())
+        {
+            conventions["equal_weight"] = runs.equal_weight_rule;
         }
         const py::list quality = toQuality(runs.strategy.quality);
 
@@ -1185,7 +1260,7 @@ namespace
         for (std::size_t k = 0; k < rebalancings; ++k)
         {
             const qb::AllocationRecord &record = runs.allocations[k];
-            reasons.append(toReasons(record.reasons, pairs));
+            reasons.append(toReasons(record.reasons, pairs || residuals));
             allocationDates[k] = record.date;
             weights.insert(weights.end(), record.weights.begin(), record.weights.end());
             inSample[k] = record.in_sample_sharpe;
@@ -1233,6 +1308,10 @@ namespace
         if (pairs)
         {
             out["pairs"] = toPairs(runs.pairs);
+        }
+        if (residuals)
+        {
+            out["residuals"] = toResiduals(runs.residuals);
         }
         out["undefined_days"] = toUndefined(runs.undefined_days, allocation.on_undefined);
         out["conventions"] = conventions;
@@ -1316,6 +1395,7 @@ namespace
     py::dict decisionOutput(const qb::DecisionAt &d, const std::vector<qb::Date> &all, const py::object &assets, const qb::AllocationConfig &allocation)
     {
         const bool pairs = allocation.pairs.has_value();
+        const bool residuals = allocation.residuals.has_value();
         const py::list names = columnNames(d.columns, assets, d.held.size());
         const bool named = !assets.is_none() || !d.columns.empty();
         py::dict out;
@@ -1338,7 +1418,7 @@ namespace
             out["weights"] = toArray(r.weights);
             out["weights_by_asset"] = byAsset(r.weights, names, named);
             out["untouched"] = untouched;
-            out["reasons"] = toReasons(r.reasons, pairs);
+            out["reasons"] = toReasons(r.reasons, pairs || residuals);
             out["eligible"] = r.eligible;
             out["in_sample_sharpe"] = r.in_sample_sharpe;
             out["shrinkage"] = r.shrinkage;
@@ -1354,6 +1434,10 @@ namespace
         if (pairs)
         {
             out["pairs"] = toPairs(d.pairs);
+        }
+        if (residuals)
+        {
+            out["residuals"] = toResiduals(d.residuals);
         }
         // Sized at the decision close (issue #45): the shares or contracts to
         // hold once executed, one per column of 'close' (a contract, not a
@@ -4085,7 +4169,12 @@ PYBIND11_MODULE(quantbacktest, m)
           "why), a reason has a key other, the second asset of its pair, and the result a key\n"
           "pairs, a dict of arrays with one row per pair: formed, asset, other, distance, sigma, and\n"
           "openings, a dict of arrays with one row per position: pair (its row), side (+1: long\n"
-          "asset, short other), opened, closed (NaT while open), cause.");
+          "asset, short other), opened, closed (NaT while open), cause.\n\n"
+          "For a portfolio stat_arb_residual, the same, other being the hedge of the stock, and\n"
+          "conventions['equal_weight'] says what the comparison holds, the strategy having no\n"
+          "calendar. The result has a key residuals, a dict of arrays with one row per position:\n"
+          "asset, other, side (+1: long the stock), beta (of the hedge, fixed that day), score (the\n"
+          "s-score that opened it), opened, closed (NaT while open), cause.");
 
     m.def("decide_strategy", &decideStrategy,
           py::arg("script"), py::arg("dates"), py::arg("close"),
@@ -4103,7 +4192,9 @@ PYBIND11_MODULE(quantbacktest, m)
           "after as_of, of the prices and of the tables of the script, are cut before they\n"
           "reach the engine. For a portfolio pairs_distance, also pairs: the pairs that can\n"
           "trade after that close (formed, asset, other, distance, sigma, side, opened, spread:\n"
-          "the difference of the two indices, in standard deviations).");
+          "the difference of the two indices, in standard deviations). For a portfolio\n"
+          "stat_arb_residual, also residuals: the stocks with a model or a position after that\n"
+          "close (asset, other, side, beta, score, reversion in trading days, opened).");
 
     m.def("fingerprint", &fingerprint,
           "SHA-256 of the given numpy arrays (type, shape and bytes, in order), as 64\n"

@@ -1278,3 +1278,109 @@ regression in memory: 16 bytes per row, asset and factor, so about 0.7 GB for 5,
 **References.** Hartley, H. O., Rao, J. N. K. and Kiefer, G. (1969), "Variance Estimation with One Unit per
 Stratum", *Journal of the American Statistical Association* 64 (cited for the method, not read here; the
 equation is derived in `risk_models/factor_risk.hpp`).
+
+---
+
+## ADR-026 — Residual arbitrage: one tradable hedge per sector, a beta fixed at the opening
+
+**Status.** Accepted, all seven choices as taken here, by the maintainer on 2026-12-27 (issue #61). `docs/contract.md` changes, by additions only.
+
+**Context.** ADR-022 decided how a position that opens at one threshold and closes at another is held:
+a fold over the past data. It left to this lot the factor model of `stat_arb_residual`, its hedging leg
+and its parameters. Avellaneda and Lee (2010) test two families of factors: the ETF of the sector of
+each stock (sections 2.3 and 5) and the principal components of the correlation matrix (section 2.1 and 5).
+
+**What the maintainer decides.**
+
+| | Question | Taken here | Otherwise | Why |
+|---|---|---|---|---|
+| 1 | The factors | The ETF of the sector (**chosen by the maintainer**) | 15 principal components; the factor risk model of ADR-025 | The hedge is one order per position. A component is a portfolio of every stock; the model of ADR-025 gives returns nobody can trade directly, and set time-series betas aside |
+| 2 | How the script names the hedges | Two tables of `groups` in the same codes: `sectors` for the stocks, `hedges` for the ETFs | A mapping from stock to ETF; a list of names in the script | A script does not know the columns of the data. Both tables may change over time |
+| 3 | The hedge between opening and closing | `hedge=opening`: the beta of the opening day, and the ETF goes back to the initial sizes of its open positions when one of them opens or closes | The paper hedges the book every day | A daily hedge orders every ETF every day. The cost of this choice is a residual exposure to the sector, which grows as the legs drift |
+| 4 | A model that no longer reverts fast enough | The position closes | Only refuse new positions, the other rule the paper gives (p. 21) | Its s-score has no meaning left to close it on |
+| 5 | A missing close | Nothing that day, then no model until the window is full again, which closes the position | Regress on the days that remain | No source gives a rule for a window with holes |
+| 6 | After an event (delisting, universe, recall, change of sector) | May open again from the next day | Out for a while, as a pair is until its set ends | A stock has no set. Already in ADR-022, point 9 |
+| 7 | The number of positions | Not bounded; `size` is that of one position | A cap on the gross exposure | A cap needs a rule for which position to refuse, which the paper does not give. Without `allow_borrowing`, the engine scales purchases down to the cash |
+
+**Decision.**
+
+1. **The model of a stock, every day** (appendix, p. 44-45), on the total returns of the last `window` days,
+   $R^S_n = \beta_0 + \beta R^I_n + \epsilon_n$, then $X_k = \sum_{j \le k} \epsilon_j$ and
+   $X_{n+1} = a + b X_n + \zeta_{n+1}$. It gives
+   $m = a / (1 - b)$, $\sigma_{eq} = \sqrt{\mathrm{Var}(\zeta) / (1 - b^2)}$ and $1/\kappa = -1 / \ln b$ in trading days.
+   $\mathrm{Var}(\zeta)$ is the sample variance ($n - 1$) over the `window` − 1 steps. There is no model when
+   $b \notin (0, 1)$, when the ETF does not move, or when the residual is zero up to rounding. The model is
+   kept when $1/\kappa$ < `reversion`: 30 days in the paper, written $\kappa > 252/30$.
+2. **The s-score** is $s = -m / \sigma_{eq}$, since the last $X$ is zero by construction. With `mean=centered`,
+   $m$ is taken around its mean over the stocks whose model is kept that day (appendix, p. 46). The paper does
+   not say over which stocks: a rejected model can have a mean as large as one likes, $b$ being close to 1.
+3. **The sides** follow equation 16, with the step of ADR-022: a long opens at $s$ < −`open_long` and closes
+   at $s$ > −`close_long`; a short opens at $s$ > `open_short` and closes at $s$ < `close_short`. A side opens only
+   if its short leg can be borrowed: the stock, or the ETF of a long whose beta is positive.
+4. **The legs.** `size` of the value in the stock, −`size` × beta in the ETF. The stock is not traded until
+   the position closes. The ETF nets all its positions.
+5. **What can be traded.** A stock and its hedge are both in the universe and quoted on every day of the
+   window. The hedge must be in the universe because the engine refuses a positive target outside it,
+   and a sector short on balance is hedged by buying its ETF. An asset with a sector in `hedges` is
+   never traded for its own residual. Two hedges for one sector on one day are an error.
+6. **No calendar.** The script writes `rebalance none`. The equal-weight comparison, which has none to
+   follow, holds the same stocks from the first day of the month after the first full window, rebalanced
+   monthly.
+7. **The results** have a table `residuals`, one row per position. The causes are those of the pairs,
+   a stock and its hedge being one, and `model_rejected`.
+
+**What the s-score measures** (derived here, checked by
+`ResidualModelFit.RecoversAPlantedProcess`). The constant $\beta_0$ of the first regression takes off the
+residual a straight line from its first to its last value: that is why the last $X$ is zero. The mean of
+what is left is, for a residual $x$ whose own mean over the window is $\bar x$,
+$m \approx \bar x - (x_0 + x_n)/2$. So $-m$ is the distance to the mean of **the average of the two ends of the
+window**, not of its last day: a stock that was far from its mean 60 days ago and is back there today still
+has an s-score of about half of that distance. On 20,000 simulated residuals whose beta is known, windows
+of 60 days (`python scripts/residual_score_study.py`), correlations:
+
+| $1/\kappa$ | s-score and first day | s-score and last day | s-score and next 5 days | last day and next 5 days |
+|---|---|---|---|---|
+| 5 days | 0.57 | 0.59 | −0.33 | −0.56 |
+| 10 days | 0.47 | 0.49 | −0.22 | −0.44 |
+| 20 days | 0.33 | 0.34 | −0.12 | −0.33 |
+
+The s-score foresees the next move about half as well as the last residual itself would, or less. This is
+the construction of the paper, kept as it is. A variant without the constant would be another signal, to
+be tried and counted as one.
+
+**Set aside.**
+- *The factor risk model of ADR-025.* Its factors are characteristics known on the day and its factor returns
+  come from regressions across stocks. The residual of Avellaneda and Lee is a regression in time on
+  something that can be sold. Its styles would need a portfolio per factor to be hedged.
+- *The modified s-score with the drift* (section 4.2, eq. 17): the authors find that it changes little and
+  show no backtest with it.
+- *Trading time*, the returns scaled by the volume (section 6): another signal, with its own parameters.
+- *A hedge by an equal-weight portfolio of the sector*, for data without ETFs: every opening would trade
+  every stock of the sector.
+
+**Limits.** Nothing was run on real data. In the tests the residuals are mean-reverting by construction, so a
+profit there says that the accounting is right, not that the strategy earns anything. The paper was
+read through a tool that extracts its text (the site of the authors is not open to this session): the
+equations above were derived again from the definition of the process, but the page numbers and the
+wording of the paper are to be checked against the document. The state is recomputed from the first day of the data
+by `decide_at`, as for the pairs.
+
+**Acceptance**, on synthetic data, in `tests/testResiduals.cpp` unless another file is named.
+1. The model equals a direct computation, and recovers planted parameters on a long window.
+2. The step of equation 16 at each threshold and on both sides of it.
+3. The sides of planted residuals are those of equation 16 applied by hand to s-scores computed by the
+   test, with both values of `mean`; a model rejected closes and prevents an opening.
+4. What the strategy keeps is the fold, on every third day of a run with every event; nothing after the day is
+   read, by cutting the data and by scrambling them.
+5. Two runs whose data start on different days agree on a stock from the first day its s-score is outside
+   $[-1.25, -0.50]$ and $[0.75, 1.25]$ (ADR-022, point 9).
+6. `decide_at` is the backtest on every day, bit for bit, with `lag=0d` and `lag=1d`, in a run that holds
+   every cause.
+7. Each event closes the position that day; a loan refused on the long leg does not; a missing close
+   keeps it that day, then keeps the stock out for a window.
+8. Each target is the sum of the open legs; the profit of one position is that of its two legs.
+9. Each missing parameter and each refusal is a located error (`tests/testScriptChecker.cpp`); the read-back
+   says every rule; the script is the engine, bit for bit.
+
+**References.** Avellaneda, M. and Lee, J.-H. (2010), "Statistical arbitrage in the US equities market",
+*Quantitative Finance* 10(7), 761-782, in the authors' copy of June 16, 2009.

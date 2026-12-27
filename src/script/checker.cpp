@@ -235,7 +235,7 @@ namespace quantBacktest::script
             }
             if (op == "volatility" || op == "ewma_volatility" || op == "beta" || op == "residual_volatility" || op == "realized" || op == "ewma" ||
                 op == "equal_weight" || op == "minimum_variance" || op == "maximum_sharpe" || op == "risk_parity" || op == "long_short" ||
-                op == "rank_weights" || op == "proportional" || op == "betting_against_beta")
+                op == "rank_weights" || op == "proportional" || op == "betting_against_beta" || op == "stat_arb_residual")
             {
                 return {span(node.argument("window"))};
             }
@@ -1006,7 +1006,31 @@ namespace quantBacktest::script
                 {
                     error(node.argument("formation").at, "the standard deviation of a pair needs at least 2 daily returns: write formation=2d or more");
                 }
-                if ((op == "rank_weights" || op == "proportional" || op == "betting_against_beta" || op == "ts_momentum" || op == "pairs_distance") &&
+                if (op == "stat_arb_residual")
+                {
+                    for (const char *table : {"sectors", "hedges"})
+                    {
+                        const Node &group = node.argument(table);
+                        if (group.kind != Node::Kind::Group || group.text == "universe")
+                        {
+                            error(group.at, std::string("'") + table + "' of stat_arb_residual is a table of 'groups', such as sector");
+                        }
+                    }
+                    if (node.argument("sectors").text == node.argument("hedges").text)
+                    {
+                        error(node.argument("hedges").at, "'sectors' and 'hedges' are two tables: an asset that stands for a sector is not a stock of it");
+                    }
+                    for (const std::string side : {"long", "short"})
+                    {
+                        const Node &close = node.argument("close_" + side);
+                        if (close.number >= node.argument("open_" + side).number)
+                        {
+                            error(close.at, "a " + side + " closes nearer to zero than it opens: close_" + side + " must be below open_" + side);
+                        }
+                    }
+                }
+                if ((op == "rank_weights" || op == "proportional" || op == "betting_against_beta" || op == "ts_momentum" || op == "pairs_distance" ||
+                     op == "stat_arb_residual") &&
                     node.type == Type::Portfolio && !options_.allow_short)
                 {
                     error(node.at, op + " holds a short leg: the run must allow short selling (allow_short)");
@@ -1687,9 +1711,44 @@ namespace quantBacktest::script
                 }
             }
 
+            // The residuals are read every day and a position closes on its
+            // s-score, whatever the weights are (ADR-026).
+            void residualsDomain(const Program &program)
+            {
+                for (const Node &o : program.overlays)
+                {
+                    error(o.at, o.text + " does not apply to stat_arb_residual: the size of a position is fixed when it opens, and nothing may hold back its "
+                                         "closing");
+                }
+                const Node &drift = program.schedule.argument("drift");
+                if (!drift.is_none())
+                {
+                    error(drift.at, "drift does not apply to stat_arb_residual: a leg grows with its own return until its position closes");
+                }
+                for (const char *name : {"cooldown", "min_trade"})
+                {
+                    const Node &value = program.schedule.argument(name);
+                    if (value.number != 0.0)
+                    {
+                        error(value.at, std::string(name) + " does not apply to stat_arb_residual: it could hold back the closing of a position");
+                    }
+                }
+                const Node &rebalance = program.schedule.argument("rebalance");
+                if (!rebalance.is_none())
+                {
+                    error(rebalance.at, "stat_arb_residual reads its residuals after every close and trades when one crosses a threshold: it takes no calendar, "
+                                        "write rebalance none");
+                }
+            }
+
             void domain(const Program &program)
             {
                 const Node &portfolio = program.portfolio;
+                if (portfolio.text == "stat_arb_residual")
+                {
+                    residualsDomain(program);
+                    return;
+                }
                 if (portfolio.text == "pairs_distance")
                 {
                     pairsDomain(program);

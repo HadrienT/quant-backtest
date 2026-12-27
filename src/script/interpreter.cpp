@@ -1962,6 +1962,27 @@ namespace quantBacktest::script
             pairs.normalized = p.argument("normalized").text == "trading" ? PairNormalization::Trading : PairNormalization::Formation;
             a.pairs = pairs;
         }
+        else if (p.text == "stat_arb_residual")
+        {
+            // `hedge` has one value.
+            a.method = AllocationMethod::StatArbResidual;
+            ResidualConfig residuals;
+            residuals.window = whole(p.argument("window"));
+            residuals.reversion = p.argument("reversion").number;
+            residuals.open_long = p.argument("open_long").number;
+            residuals.open_short = p.argument("open_short").number;
+            residuals.close_long = p.argument("close_long").number;
+            residuals.close_short = p.argument("close_short").number;
+            residuals.centered = p.argument("mean").text == "centered";
+            residuals.size = p.argument("size").number;
+            const Groups &sectors = prepared.groups.at(p.argument("sectors").text);
+            residuals.sectors.assign(sectors.group.begin(), sectors.group.end());
+            residuals.sectors_by_date = sectors.by_date;
+            const Groups &hedges = prepared.groups.at(p.argument("hedges").text);
+            residuals.hedges.assign(hedges.group.begin(), hedges.group.end());
+            residuals.hedges_by_date = hedges.by_date;
+            a.residuals = std::move(residuals);
+        }
         else if (p.text == "long_short" && (!p.argument("short").is_none() || p.argument("weights").text != "equal" ||
                                             std::any_of(program.overlays.begin(), program.overlays.end(), [](const Node &o)
                                                         { return o.text == "buy_hold_band"; })))
@@ -2104,7 +2125,7 @@ namespace quantBacktest::script
         }
         const bool legs = p.text == "long_short" && a.method == AllocationMethod::EqualWeight;
         if (p.text == "long_short" || p.text == "rank_weights" || p.text == "proportional" || p.text == "betting_against_beta" || p.text == "ts_momentum" ||
-            (!a.pairs && !p.argument("where").is_none()) || a.neutral.beta)
+            (!a.pairs && !a.residuals && !p.argument("where").is_none()) || a.neutral.beta)
         {
             a.selection = std::make_shared<ScriptSelection>(program, std::move(prepared), periodsPerYear, legs);
         }
