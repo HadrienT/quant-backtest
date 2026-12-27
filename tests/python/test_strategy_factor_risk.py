@@ -133,6 +133,83 @@ def test_dates_without_a_model_are_left_out(book):
     assert "239 dates held and covered" in figures["risk_share_market"]["convention"]
 
 
+def test_a_missing_next_return_does_not_change_the_forecast(book):
+    """The volatility is known before the return, so it cannot depend on it."""
+    run, dates, (returns, *rest) = book
+    flat = dict(
+        dates=dates[140:],
+        value=np.full(260, 1e5),
+        exposure=np.where(np.arange(80) % 2, 1000.0, -500.0) * np.ones((260, 1)),
+    )
+    whole = qb.strategy_factor_risk(flat, returns, *rest, dates=dates, **ARGS)
+    returns = returns.copy()
+    returns[301, 4] = np.nan
+    risk = qb.strategy_factor_risk(flat, returns, *rest, dates=dates, **ARGS)
+    assert (risk["omitted"], risk["unrealized"], risk["idle"]) == (0, 1, 0)
+    np.testing.assert_array_equal(np.flatnonzero(np.isnan(risk["realized"])), [150])
+    np.testing.assert_array_equal(risk["volatility"][:151], whole["volatility"][:151])
+    np.testing.assert_allclose(risk["gross"], 0.6)
+    monthly = report(flat, factor_risk=risk, periods_per_year=12)["exposure"]
+    assert monthly["figures"]["average_ex_ante_volatility"]["value"] == pytest.approx(
+        risk["volatility"].mean() * np.sqrt(12)
+    )
+
+
+def test_decomposition_over_a_longer_horizon():
+    tables, _, _ = market(2, periods=400)
+    w = np.full((1, 80), 1 / 80)
+    r = qb.factor_risk_backtest(*tables, portfolios=w, horizon=4, **ARGS)
+    parts = r["factor_contributions"].sum(axis=2) + r["specific_contribution"]
+    np.testing.assert_allclose(parts, r["volatility"], rtol=1e-12)
+
+
+def test_the_report_refuses_an_altered_risk(book):
+    run, dates, tables = book
+    risk = qb.strategy_factor_risk(run, *tables, dates=dates, **ARGS)
+
+    def altered(key, change):
+        value = np.array(risk[key], copy=True)
+        change(value)
+        return dict(risk, **{key: value})
+
+    def put(at, x):
+        return lambda a: a.__setitem__(at, x)
+
+    for key, at, x in (
+        ("factor_contributions", (100, 2), np.nan),
+        ("specific_contribution", 100, np.nan),
+        ("exposures", (100, 2), np.inf),
+        ("volatility", 100, np.inf),
+        ("volatility", 100, -1.0),
+        ("volatility", 100, 0.5),
+    ):
+        with pytest.raises(qb.Error, match="do not sum"):
+            report(run, factor_risk=altered(key, put(at, x)))
+    with pytest.raises(qb.Error, match="another book"):
+        report(run, factor_risk=altered("gross", put(100, 0.5)))
+    with pytest.raises(qb.Error, match="dates in order"):
+        report(run, factor_risk=dict(risk, dates=risk["dates"][::-1]))
+    with pytest.raises(qb.Error, match="not a number"):
+        report(run, factor_risk=dict(risk, bias=dict(risk["bias"], value=np.nan)))
+    for names in (["market", "a"], ["specific", "a"], ["a", "a"]):
+        risk = qb.strategy_factor_risk(
+            run, *tables, dates=dates, style_names=names, **ARGS
+        )
+        with pytest.raises(qb.Error, match="different names"):
+            report(run, factor_risk=risk)
+
+
+def test_a_book_or_a_calendar_that_makes_no_sense_is_refused(book):
+    run, dates, tables = book
+    s = {k: run["strategy"][k].copy() for k in ("dates", "value", "exposure")}
+    with pytest.raises(qb.Error, match="increasing"):
+        wrong = np.r_[dates[:140][::-1], dates[140:]]
+        qb.strategy_factor_risk(s, *tables, dates=wrong, **ARGS)
+    s["value"][100] = 0.0
+    with pytest.raises(qb.Error, match=str(dates[240])):
+        qb.strategy_factor_risk(s, *tables, dates=dates, **ARGS)
+
+
 def test_what_does_not_fit_the_run_is_refused(book):
     run, dates, tables = book
     assert "strategy_factor_risk" in report(run)["omitted"]["exposure.ex_ante_risk"]

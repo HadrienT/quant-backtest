@@ -2002,7 +2002,7 @@ namespace quantBacktest
             const FactorRiskPath &risk = *in.factor_risk;
             const Index rows = risk.dates.size();
             const Index factors = risk.factor_names.size();
-            if (rows == 0 || factors < 1 + risk.industries || risk.volatility.size() != rows || risk.specific_contribution.size() != rows ||
+            if (rows == 0 || factors < 1 + risk.industries || risk.volatility.size() != rows || risk.specific_contribution.size() != rows || risk.gross.size() != rows ||
                 risk.exposures.size() != rows * factors || risk.factor_contributions.size() != rows * factors)
             {
                 throw Error("strategy report: the ex-ante risk must have one row per date and one name per factor");
@@ -2013,6 +2013,49 @@ namespace quantBacktest
                 {
                     throw Error("strategy report: the ex-ante risk was not computed on this run, " + format_date(risk.dates[t]) + " is not one of its dates in order");
                 }
+            }
+            for (Index k = 0; k < factors; ++k)
+            {
+                const std::string &name = risk.factor_names[k];
+                if ((k == 0) != (name == "market") || name == "specific" || std::count(risk.factor_names.begin(), risk.factor_names.end(), name) > 1)
+                {
+                    throw Error("strategy report: the factors of the ex-ante risk need different names, the first 'market' and none 'specific': '" + name + "'");
+                }
+            }
+            for (Index t = 0; t < rows; ++t)
+            {
+                const Index day = static_cast<Index>(std::lower_bound(in.dates.begin(), in.dates.end(), risk.dates[t]) - in.dates.begin());
+                if (!in.exposure.empty())
+                {
+                    Real gross = 0.0;
+                    for (const Real x : in.exposure.row(day))
+                    {
+                        gross += std::abs(x / in.value[day]);
+                    }
+                    if (!(std::abs(gross - risk.gross[t]) <= 1e-9 * std::max(gross, Real{1.0})))
+                    {
+                        throw Error("strategy report: the ex-ante risk was computed on another book, its gross exposure differs on " + format_date(risk.dates[t]));
+                    }
+                }
+                if (is_missing(risk.volatility[t]))
+                {
+                    continue;
+                }
+                Real sum = risk.specific_contribution[t];
+                bool finite = risk.volatility[t] >= 0.0 && std::isfinite(risk.volatility[t]);
+                for (Index k = 0; k < factors; ++k)
+                {
+                    sum += risk.factor_contributions[t * factors + k];
+                    finite = finite && std::isfinite(risk.exposures[t * factors + k]);
+                }
+                if (!finite || !(std::abs(sum - risk.volatility[t]) <= 1e-9 * risk.volatility[t]))
+                {
+                    throw Error("strategy report: the contributions of the ex-ante risk do not sum to its volatility on " + format_date(risk.dates[t]));
+                }
+            }
+            if (!std::isfinite(risk.bias.value))
+            {
+                throw Error("strategy report: the bias statistic of the ex-ante risk is not a number");
             }
             if (risk.bias.confidence != config.performance.confidence)
             {

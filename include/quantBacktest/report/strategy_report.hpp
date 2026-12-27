@@ -96,6 +96,9 @@ namespace quantBacktest
         std::vector<Real> exposures;
         std::vector<Real> factor_contributions;
         std::vector<Real> specific_contribution;
+        /// Sum of the absolute weights of the book judged, per date: the report
+        /// refuses the risk of another book.
+        std::vector<Real> gross;
         Index industries = 0;
         std::vector<std::string> factor_names;
         Estimate bias;

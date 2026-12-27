@@ -225,8 +225,9 @@ namespace quantBacktest
         /// The portfolios given, then the optimized ones.
         Index portfolios = 0;
         /// One row per forecast, one column per portfolio: the volatility
-        /// forecast for the horizon and the return that followed. NaN where
-        /// the portfolio holds an asset not covered or without a return.
+        /// forecast for the horizon, NaN where the portfolio holds an asset not
+        /// covered, and the return that followed, NaN there and where a holding
+        /// has no return.
         std::vector<Real> volatility;
         std::vector<Real> realized;
         /// The decomposition of each of these volatilities, as in
@@ -236,10 +237,11 @@ namespace quantBacktest
         std::vector<Real> exposures;
         std::vector<Real> factor_contributions;
         std::vector<Real> specific_contribution;
-        /// Per portfolio: the forecasts left out for that reason, and those of
-        /// a portfolio that held nothing. The volatility of the latter is zero
-        /// and the bias statistic does not count them.
+        /// Per portfolio, the forecasts that the bias statistic does not count:
+        /// without a model for a holding, without a return for one, and those of
+        /// a portfolio that held nothing, whose volatility is zero.
         std::vector<Index> omitted;
+        std::vector<Index> unrealized;
         std::vector<Index> idle;
         std::vector<Estimate> bias;
         /// Weights of the optimized portfolios: forecasts x portfolios x

@@ -1033,10 +1033,6 @@ namespace quantBacktest
                         realized += weights[i] * market.returns(row + h, i);
                     }
                 }
-                if (is_missing(realized))
-                {
-                    continue;
-                }
                 const Index cell = f * out.portfolios + p;
                 const Real scale = std::sqrt(static_cast<Real>(config.horizon));
                 const PortfolioRisk risk = portfolio_risk(model, weights);
@@ -1055,23 +1051,36 @@ namespace quantBacktest
             std::vector<Real> returns;
             std::vector<Real> volatilities;
             Index idle = 0;
+            Index omitted = 0;
+            Index unrealized = 0;
             for (Index f = 0; f < forecasts; ++f)
             {
                 if (out.volatility[f * out.portfolios + p] == 0.0)
                 {
                     ++idle;
                 }
-                else if (!is_missing(out.realized[f * out.portfolios + p]))
+                else if (is_missing(out.volatility[f * out.portfolios + p]))
+                {
+                    ++omitted;
+                }
+                else if (is_missing(out.realized[f * out.portfolios + p]))
+                {
+                    ++unrealized;
+                }
+                else
                 {
                     returns.push_back(out.realized[f * out.portfolios + p]);
                     volatilities.push_back(out.volatility[f * out.portfolios + p]);
                 }
             }
             out.idle.push_back(idle);
-            out.omitted.push_back(forecasts - returns.size() - idle);
+            out.omitted.push_back(omitted);
+            out.unrealized.push_back(unrealized);
             if (returns.size() < kMinimumBiasPeriods || returns.size() <= config.bias.newey_west_lags)
             {
-                throw Error("test portfolio " + std::to_string(p) + " has too few forecasts: it holds nothing, or assets without a model or without a return");
+                throw Error("portfolio " + std::to_string(p) + " has " + std::to_string(returns.size()) + " forecasts to judge, and the bias statistic needs " +
+                            std::to_string(kMinimumBiasPeriods) + " at least, and more than its Newey-West lags: it holds nothing on " + std::to_string(idle) +
+                            " dates, an asset without a model on " + std::to_string(omitted) + " and an asset without a return on " + std::to_string(unrealized));
             }
             out.bias.push_back(bias_statistic(returns, volatilities, config.bias));
         }

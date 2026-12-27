@@ -1922,6 +1922,7 @@ namespace
         out["factor_contributions"] = cube(r.factor_contributions);
         out["specific_contribution"] = toArray(r.specific_contribution, r.as_of.size(), r.portfolios);
         out["omitted"] = toIndexArray(r.omitted);
+        out["unrealized"] = toIndexArray(r.unrealized);
         out["idle"] = toIndexArray(r.idle);
         out["optimized_weights"] = weights;
         return out;
@@ -1962,13 +1963,26 @@ namespace
         {
             throw qb::Error("the dates of the run must be consecutive rows of 'dates': a forecast covers the next row");
         }
-        // Nothing is read after the run: a later row holds no position.
+        for (std::size_t t = 1; t < rowDates.size(); ++t)
+        {
+            if (rowDates[t] <= rowDates[t - 1])
+            {
+                throw qb::Error("'dates' must be increasing");
+            }
+        }
+        std::vector<double> gross(runDates.size(), 0.0);
         std::vector<double> weights(rows * assets, 0.0);
         for (std::size_t t = 0; t < runDates.size(); ++t)
         {
             for (std::size_t i = 0; i < assets; ++i)
             {
-                weights[(offset + t) * assets + i] = exposure.data()[t * assets + i] / value.data()[t];
+                const double w = exposure.data()[t * assets + i] / value.data()[t];
+                weights[(offset + t) * assets + i] = w;
+                gross[t] += std::abs(w);
+            }
+            if (!(value.data()[t] > 0.0) || !std::isfinite(gross[t]))
+            {
+                throw qb::Error("the value of the run must be positive and its exposures finite, on " + qb::format_date(runDates[t]));
             }
         }
         const std::size_t end = offset + runDates.size();
@@ -2022,7 +2036,10 @@ namespace
         out["factor_contributions"] = toArray(r.factor_contributions, r.as_of.size(), r.factors);
         out["specific_contribution"] = toArray(r.specific_contribution);
         out["omitted"] = r.omitted[0];
+        out["unrealized"] = r.unrealized[0];
         out["idle"] = r.idle[0];
+        const auto bookGross = gross.begin() + static_cast<std::ptrdiff_t>(config.first - offset);
+        out["gross"] = toArray(std::vector<double>(bookGross, bookGross + static_cast<std::ptrdiff_t>(r.as_of.size())));
         out["convention"] = "factor risk model of ADR-025, on the exposures at the close over the value of the book, held still over the next period; cash and costs carry no risk";
         return out;
     }
@@ -3154,13 +3171,14 @@ namespace
         {
             const py::dict d = keysOf(factorRisk, "factor_risk",
                                       {"dates", "factor_names", "industries", "bias", "volatility", "realized", "exposures", "factor_contributions",
-                                       "specific_contribution", "omitted", "idle", "convention"},
+                                       "specific_contribution", "gross", "omitted", "unrealized", "idle", "convention"},
                                       {"dates", "factor_names", "industries", "bias", "volatility", "exposures", "factor_contributions",
-                                       "specific_contribution", "convention"});
+                                       "specific_contribution", "gross", "convention"});
             riskPath.emplace();
             riskPath->dates = toDates(d["dates"], "dates of factor_risk");
             riskPath->factor_names = py::cast<std::vector<std::string>>(d["factor_names"]);
             riskPath->industries = py::cast<std::size_t>(d["industries"]);
+            riskPath->gross = runSeries(d, "gross");
             riskPath->bias = toEstimate(py::cast<py::dict>(d["bias"]));
             riskPath->volatility = runSeries(d, "volatility");
             riskPath->exposures = runSeries(d, "exposures");
@@ -4292,10 +4310,11 @@ PYBIND11_MODULE(quantbacktest, m)
         "Returns a dict: as_of (rows), bias and optimized_bias (one estimate per portfolio: 1\n"
         "when the forecasts are right on average, above 1 when the risk is under-forecast),\n"
         "volatility and realized (forecasts x portfolios, the optimized ones last, NaN where a\n"
-        "holding is not covered or has no return), exposures and factor_contributions\n"
+        "holding is not covered; realized also where one has no return), exposures and factor_contributions\n"
         "(forecasts x portfolios x factors), specific_contribution (the contributions sum to\n"
-        "volatility), omitted (the NaN, counted), idle (forecasts of a portfolio that held\n"
-        "nothing, out of the bias statistic), optimized_weights (forecasts x alphas x assets).");
+        "volatility), and the forecasts that the bias statistic does not count: omitted (a\n"
+        "holding is not covered), unrealized (one has no return), idle (nothing is held);\n"
+        "optimized_weights (forecasts x alphas x assets).");
 
     m.def(
         "strategy_factor_risk",
@@ -4320,11 +4339,15 @@ PYBIND11_MODULE(quantbacktest, m)
         "run: the result of run_allocation, or one backtest result. The tables and the model\n"
         "arguments are those of factor_risk_model, one column per asset of the run and one row\n"
         "per date of the run, or of 'dates', of which the dates of the run must be consecutive\n"
-        "rows: earlier rows give the lookback, later ones are not read.\n\n"
+        "rows: earlier rows give the lookback, later ones change nothing. The last close of the\n"
+        "run has no forecast, since no return follows it. Put the return of a delisting in\n"
+        "returns: without it the bias statistic leaves that day out. Futures have no market\n"
+        "value, so the model does not cover them. At least 30 dates must be judged.\n\n"
         "Returns a dict: dates, factor_names, industries (count), bias (statistic of the\n"
-        "forecasts), volatility and realized (per period; NaN where a holding is not covered, 0\n"
-        "where nothing is held), exposures and factor_contributions (dates x factors),\n"
-        "specific_contribution, omitted and idle (dates not covered, dates without a position),\n"
+        "forecasts), volatility and realized (per period; NaN where a holding is not covered,\n"
+        "realized also where one has no return; 0 where nothing is held), exposures and factor_contributions (dates x factors),\n"
+        "specific_contribution, gross (sum of the absolute weights), omitted, unrealized and\n"
+        "idle (dates not covered, without a return, without a position),\n"
         "convention.");
 
     m.def(
