@@ -3,6 +3,7 @@
 
 #include "quantBacktest/core/types.hpp"
 
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -40,6 +41,42 @@ namespace quantBacktest
     /// The portfolio of least variance within the bounds. Uses only the
     /// covariance: no expected return to estimate.
     std::vector<Real> minimum_variance(MatrixView covariance, std::span<const Real> lower, std::span<const Real> upper);
+
+    /// The largest amount a portfolio may trade to be reached: the sum of
+    /// |w_i - from_i| is at most `maximum`, sales and purchases together
+    /// (twice the one-way turnover).
+    struct TradeLimit
+    {
+        std::span<const Real> from;
+        Real maximum = 0.0;
+    };
+
+    /// What a portfolio must respect, next to a budget of 100 %.
+    struct PortfolioConstraints
+    {
+        std::span<const Real> lower;
+        std::span<const Real> upper;
+        /// One row per asset characteristic, and the exposure to it the
+        /// portfolio must have.
+        MatrixView exposures{};
+        std::span<const Real> values{};
+        /// One row per limit: the row times the weights is at most its value
+        /// in `at_most` (a cap on a sector: ones on its assets; a floor: the
+        /// opposite of both).
+        MatrixView limits{};
+        std::span<const Real> at_most{};
+        std::optional<TradeLimit> trades;
+
+        bool only_bounds() const noexcept { return exposures.empty() && limits.empty() && !trades; }
+    };
+
+    /// The same problem under general constraints, held inside the
+    /// optimisation (ADR-027). With bounds alone, it is the method above, bit
+    /// for bit; otherwise the dual method of `quadratic_program`, extended to
+    /// linear inequalities. The limit on the trades is one inequality per
+    /// choice of their signs: only the most violated one is ever formed.
+    /// Throws `Undefined` when no portfolio meets every constraint.
+    std::vector<Real> mean_variance(MatrixView covariance, std::span<const Real> linear, const PortfolioConstraints &constraints);
 
     /// Minimises (1/2) w' G w - linear' w subject to A w = b and lower <= w
     /// <= upper, G positive definite, exactly: a weight at an active bound is
@@ -81,6 +118,13 @@ namespace quantBacktest
     /// is a maximum taken over those data: biased upwards, and no forecast
     /// (companion, section 6.1).
     std::vector<Real> maximum_sharpe(MatrixView covariance, std::span<const Real> expected_excess, std::span<const Real> lower, std::span<const Real> upper);
+
+    /// The same portfolio under general constraints (ADR-027). With bounds
+    /// alone, it is the method above, bit for bit; otherwise one convex
+    /// quadratic program in the weights scaled to a fixed expected return
+    /// (Cornuejols and Tutuncu, "Optimization Methods in Finance", 2007,
+    /// section 8.2).
+    std::vector<Real> maximum_sharpe(MatrixView covariance, std::span<const Real> expected_excess, const PortfolioConstraints &constraints);
 
     /// Equal risk contribution: Maillard, Roncalli and Teiletche, "The
     /// Properties of Equally Weighted Risk Contribution Portfolios", Journal

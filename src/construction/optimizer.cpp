@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <string>
@@ -285,7 +286,7 @@ namespace quantBacktest
 
         // One constraint of the dual method, written n'w >= b: an equality
         // (oriented so that it is violated when it enters), a lower bound
-        // w_i >= l_i, or an upper bound -w_i >= -u_i.
+        // w_i >= l_i, an upper bound -w_i >= -u_i, or a general inequality.
         struct Constraint
         {
             enum class Kind
@@ -293,13 +294,34 @@ namespace quantBacktest
                 Equality,
                 Lower,
                 Upper,
+                Inequality,
             };
             Kind kind = Kind::Equality;
             Eigen::Index index = 0;
             Real sign = 1.0;
         };
 
-        // min (1/2) w' G w - c' w  subject to  A w = b,  lower <= w <= upper.
+        // A half-space normal'w >= bound.
+        struct HalfSpace
+        {
+            Vector normal;
+            Real bound = 0.0;
+        };
+
+        // The general inequalities of the dual method. A limit on a sum of
+        // absolute values is the intersection of one half-space per choice of
+        // the signs, too many to list. The method only ever asks for the most
+        // violated one, which `cut` gives at a point (ADR-027).
+        struct Inequalities
+        {
+            std::vector<HalfSpace> rows;
+            std::function<HalfSpace(const Vector &)> cut;
+
+            bool empty() const { return rows.empty() && !cut; }
+        };
+
+        // min (1/2) w' G w - c' w  subject to  A w = b,  lower <= w <= upper,
+        // and the half-spaces of `inequalities`.
         //
         // Dual active-set method of Goldfarb and Idnani (1983), section 3:
         // from the unconstrained minimum, add the most violated constraint;
@@ -308,7 +330,8 @@ namespace quantBacktest
         // turn negative, which is then dropped. J = L^-T Q and the triangle R
         // of J'N = [R; 0] (N the normals of the active constraints) are
         // updated by Givens rotations. G is positive definite.
-        Vector solveDual(const Matrix &g, const Vector &c, const Matrix &a, const Vector &b, const Vector &lower, const Vector &upper)
+        Vector solveDual(const Matrix &g, const Vector &c, const Matrix &a, const Vector &b, const Vector &lower, const Vector &upper,
+                         const Inequalities &inequalities = {})
         {
             const Eigen::Index n = g.rows();
             const Eigen::Index m = a.rows();
@@ -327,6 +350,10 @@ namespace quantBacktest
             Eigen::Index q = 0;
             std::vector<Constraint> active;
             std::vector<Real> u;
+            // The half-spaces: those given, then each cut that entered.
+            std::vector<HalfSpace> halves = inequalities.rows;
+            const auto half = [&](const Constraint &k) -> const HalfSpace &
+            { return halves[static_cast<std::size_t>(k.index)]; };
 
             const auto slack = [&](const Constraint &k) -> Real
             {
@@ -338,6 +365,8 @@ namespace quantBacktest
                         return w(k.index) - lower(k.index);
                     case Constraint::Kind::Upper:
                         return upper(k.index) - w(k.index);
+                    case Constraint::Kind::Inequality:
+                        return half(k).normal.dot(w) - half(k).bound;
                 }
                 return 0.0;
             };
@@ -352,6 +381,8 @@ namespace quantBacktest
                         return j.row(k.index).transpose();
                     case Constraint::Kind::Upper:
                         return -j.row(k.index).transpose();
+                    case Constraint::Kind::Inequality:
+                        return j.transpose() * half(k).normal;
                 }
                 return Vector::Zero(n);
             };
@@ -419,7 +450,7 @@ namespace quantBacktest
 
             // Satisfies the constraint `p`, violated by w; false when it is
             // linearly dependent on the active ones and already satisfied.
-            const auto enter = [&](Constraint p)
+            const auto enter = [&](Constraint p) -> bool
             {
                 Real plus = 0.0;
                 for (int step = 0; step < 4 * static_cast<int>(n + m) + 100; ++step)
@@ -439,6 +470,10 @@ namespace quantBacktest
                     if (p.kind == Constraint::Kind::Equality)
                     {
                         size += std::abs(b(p.index)) + a.row(p.index).cwiseAbs().dot(w.cwiseAbs());
+                    }
+                    else if (p.kind == Constraint::Kind::Inequality)
+                    {
+                        size += std::abs(half(p).bound) + half(p).normal.cwiseAbs().dot(w.cwiseAbs());
                     }
                     else
                     {
@@ -463,7 +498,7 @@ namespace quantBacktest
                     const Real full = dependent ? std::numeric_limits<Real>::infinity() : -violation / curvature;
                     if (dependent && violation >= -1e-11 * size)
                     {
-                        return;
+                        return false;
                     }
                     if (!std::isfinite(partial) && !std::isfinite(full))
                     {
@@ -493,7 +528,7 @@ namespace quantBacktest
                         add(d);
                         active.push_back(p);
                         u.push_back(plus);
-                        return;
+                        return true;
                     }
                     u[static_cast<std::size_t>(leaving)] = 0.0;
                     drop(leaving);
@@ -510,7 +545,26 @@ namespace quantBacktest
                 }
                 enter(p);
             }
-            const int maxIterations = 50 * static_cast<int>(n + m) + 100;
+            const int maxIterations = 50 * static_cast<int>(n + m + static_cast<Eigen::Index>(inequalities.rows.size())) + 100;
+            // Rounding of the slack of a half-space, relative to its terms.
+            // Raised when one that the active constraints already imply still
+            // looks violated.
+            Real rounding = 1e-13;
+            const auto violationOf = [&](const HalfSpace &h, Real &tolerance)
+            {
+                const Real norm = h.normal.norm();
+                if (!(norm > 0.0))
+                {
+                    // 0'w >= bound: nothing a portfolio can change.
+                    if (h.bound > rounding)
+                    {
+                        throw Undefined("infeasible: no portfolio satisfies every constraint at once");
+                    }
+                    return 0.0;
+                }
+                tolerance = rounding * (1.0 + (std::abs(h.bound) + h.normal.cwiseAbs().dot(w.cwiseAbs())) / norm);
+                return (h.normal.dot(w) - h.bound) / norm;
+            };
             for (int iteration = 0;; ++iteration)
             {
                 if (iteration >= maxIterations)
@@ -532,7 +586,7 @@ namespace quantBacktest
                         }
                         const Real s = slack(candidate);
                         if (s < most && !std::any_of(active.begin(), active.end(), [&](const Constraint &k)
-                                                     { return k.kind != Constraint::Kind::Equality && k.index == i; }))
+                                                     { return (k.kind == Constraint::Kind::Lower || k.kind == Constraint::Kind::Upper) && k.index == i; }))
                         {
                             most = s;
                             worst = candidate;
@@ -540,11 +594,38 @@ namespace quantBacktest
                         }
                     }
                 }
+                for (std::size_t i = 0; i < inequalities.rows.size(); ++i)
+                {
+                    Real noise = 0.0;
+                    const Real s = violationOf(halves[i], noise);
+                    if (s < -noise && s < most && !std::any_of(active.begin(), active.end(), [&](const Constraint &k)
+                                                               { return k.kind == Constraint::Kind::Inequality && k.index == static_cast<Eigen::Index>(i); }))
+                    {
+                        most = s;
+                        worst = {Constraint::Kind::Inequality, static_cast<Eigen::Index>(i), 1.0};
+                        found = true;
+                    }
+                }
+                if (inequalities.cut)
+                {
+                    HalfSpace h = inequalities.cut(w);
+                    Real noise = 0.0;
+                    const Real s = violationOf(h, noise);
+                    if (s < -noise && s < most)
+                    {
+                        worst = {Constraint::Kind::Inequality, static_cast<Eigen::Index>(halves.size()), 1.0};
+                        halves.push_back(std::move(h));
+                        found = true;
+                    }
+                }
                 if (!found)
                 {
                     break;
                 }
-                enter(worst);
+                if (!enter(worst) && worst.kind == Constraint::Kind::Inequality)
+                {
+                    rounding *= 10.0;
+                }
             }
             // Exactly on the active bounds.
             for (const Constraint &k : active)
@@ -565,6 +646,129 @@ namespace quantBacktest
                 if ((a * w - b).cwiseAbs().maxCoeff() > 1e-9 * scale)
                 {
                     throw Error("the quadratic program did not converge: an equality is not met");
+                }
+            }
+            const auto requireHalf = [&](const HalfSpace &h)
+            {
+                const Real scale = 1.0 + std::abs(h.bound) + h.normal.cwiseAbs().dot(w.cwiseAbs());
+                if (h.normal.dot(w) - h.bound < -1e-9 * scale)
+                {
+                    throw Error("the quadratic program did not converge: an inequality is not met");
+                }
+            };
+            for (const HalfSpace &h : inequalities.rows)
+            {
+                requireHalf(h);
+            }
+            if (inequalities.cut)
+            {
+                requireHalf(inequalities.cut(w));
+            }
+            return w;
+        }
+
+        // The constraints of a portfolio beyond its bounds, checked.
+        struct Extras
+        {
+            // The budget, then the exposures.
+            Matrix equalities;
+            Vector values;
+            Matrix limits;
+            Vector atMost;
+            // Empty without a limit on the amount traded.
+            Vector from;
+            Real maximum = 0.0;
+        };
+
+        Matrix toRows(MatrixView rows, Index assets, const char *what)
+        {
+            const Index k = rows.empty() ? 0 : rows.rows();
+            if (k > 0 && rows.cols() != assets)
+            {
+                throw Error(std::string("each ") + what + " must have one value per asset");
+            }
+            Matrix out(static_cast<Eigen::Index>(k), static_cast<Eigen::Index>(assets));
+            for (Index r = 0; r < k; ++r)
+            {
+                for (Index i = 0; i < assets; ++i)
+                {
+                    out(static_cast<Eigen::Index>(r), static_cast<Eigen::Index>(i)) = rows(r, i);
+                }
+            }
+            if (!out.allFinite())
+            {
+                throw Error(std::string("an ") + what + " holds a missing or infinite value");
+            }
+            return out;
+        }
+
+        Extras extrasOf(const PortfolioConstraints &constraints, Index assets)
+        {
+            const auto n = static_cast<Eigen::Index>(assets);
+            Extras x;
+            const Matrix exposures = toRows(constraints.exposures, assets, "exposure");
+            const Eigen::Index k = exposures.rows();
+            if (static_cast<Eigen::Index>(constraints.values.size()) != k)
+            {
+                throw Error("each exposure needs the value the portfolio must have");
+            }
+            x.equalities.resize(k + 1, n);
+            x.equalities.row(0).setOnes();
+            x.equalities.bottomRows(k) = exposures;
+            x.values.resize(k + 1);
+            x.values(0) = 1.0;
+            for (Eigen::Index r = 0; r < k; ++r)
+            {
+                x.values(r + 1) = constraints.values[static_cast<std::size_t>(r)];
+            }
+            x.limits = toRows(constraints.limits, assets, "upper limit");
+            if (static_cast<Eigen::Index>(constraints.at_most.size()) != x.limits.rows())
+            {
+                throw Error("each upper limit needs its value");
+            }
+            x.atMost = Eigen::Map<const Vector>(constraints.at_most.data(), x.limits.rows());
+            if (!x.values.allFinite() || !x.atMost.allFinite())
+            {
+                throw Error("a constraint has a missing or infinite value");
+            }
+            if (constraints.trades)
+            {
+                x.from = toVector(constraints.trades->from, assets, "from");
+                x.maximum = constraints.trades->maximum;
+                if (!(x.maximum >= 0.0) || !std::isfinite(x.maximum))
+                {
+                    throw Error("the largest amount traded must be zero or more");
+                }
+            }
+            return x;
+        }
+
+        // The signs of w - from; an asset that does not trade takes +1.
+        Vector signs(const Vector &trades)
+        {
+            return trades.unaryExpr([](Real d)
+                                    { return d < 0.0 ? -1.0 : 1.0; });
+        }
+
+        // A weight a rounding away from its bound, or from what is held, is
+        // put on it: a bound holds exactly, and an asset the limit on the
+        // trades leaves alone does not trade.
+        Vector exact(Vector w, const Vector &lower, const Vector &upper, const Extras &x)
+        {
+            constexpr Real tiny = 1e-12;
+            for (Eigen::Index i = 0; i < w.size(); ++i)
+            {
+                if (x.from.size() > 0 && std::abs(w(i) - x.from(i)) <= tiny)
+                {
+                    w(i) = x.from(i);
+                }
+                if (w(i) <= lower(i) + tiny)
+                {
+                    w(i) = lower(i);
+                }
+                else if (w(i) >= upper(i) - tiny)
+                {
+                    w(i) = upper(i);
                 }
             }
             return w;
@@ -805,6 +1009,41 @@ namespace quantBacktest
         }
     }
 
+    std::vector<Real> mean_variance(MatrixView covariance, std::span<const Real> linear, const PortfolioConstraints &constraints)
+    {
+        if (constraints.only_bounds())
+        {
+            return mean_variance(covariance, linear, constraints.lower, constraints.upper);
+        }
+        const Problem p = problem(covariance, constraints.lower, constraints.upper);
+        const Eigen::Index n = p.sigma.rows();
+        const Vector c = linear.empty() ? Vector(Vector::Zero(n)) : toVector(linear, covariance.rows(), "linear");
+        const Extras x = extrasOf(constraints, covariance.rows());
+        Inequalities inequalities;
+        for (Eigen::Index r = 0; r < x.limits.rows(); ++r)
+        {
+            inequalities.rows.push_back({-x.limits.row(r).transpose(), -x.atMost(r)});
+        }
+        if (x.from.size() > 0)
+        {
+            // sum |w - from| <= maximum: the largest of s'(w - from) over the
+            // signs s is at those of w - from.
+            inequalities.cut = [&](const Vector &w)
+            {
+                const Vector s = signs(w - x.from);
+                return HalfSpace{-s, -x.maximum - s.dot(x.from)};
+            };
+        }
+        try
+        {
+            return toStd(exact(solveDual(p.sigma, c, x.equalities, x.values, p.lower, p.upper, inequalities), p.lower, p.upper, x));
+        }
+        catch (const Undefined &)
+        {
+            throw Undefined("infeasible: no portfolio meets the bounds and the other constraints at once");
+        }
+    }
+
     std::vector<Real> neutralize(std::span<const Real> signal, MatrixView exposures, Real max_weight)
     {
         if (!(max_weight > 0.0))
@@ -944,6 +1183,74 @@ namespace quantBacktest
         Vector result = w;
         gap(0.5 * (low + high), result);
         return toStd(result);
+    }
+
+    std::vector<Real> maximum_sharpe(MatrixView covariance, std::span<const Real> expected_excess, const PortfolioConstraints &constraints)
+    {
+        if (constraints.only_bounds())
+        {
+            return maximum_sharpe(covariance, expected_excess, constraints.lower, constraints.upper);
+        }
+        const Problem p = problem(covariance, constraints.lower, constraints.upper);
+        const Eigen::Index n = p.sigma.rows();
+        const Vector mu = toVector(expected_excess, covariance.rows(), "expected_excess");
+        const Extras x = extrasOf(constraints, covariance.rows());
+        // Constraints that contradict each other are said to, whatever the
+        // expected returns are.
+        (void)mean_variance(covariance, {}, constraints);
+        const Undefined none("no admissible portfolio has a positive expected excess return: the maximum Sharpe ratio is not defined");
+        const Real scale = mu.cwiseAbs().maxCoeff();
+        if (!(scale > 0.0))
+        {
+            throw none;
+        }
+
+        // In y = k w with k > 0 such that mu'y = 1, the Sharpe ratio of w is
+        // 1 / sqrt(y' Sigma y) and each constraint n'w >= b reads
+        // n'y >= b (sum of y): one strictly convex program (Cornuejols and
+        // Tutuncu, "Optimization Methods in Finance", 2007, section 8.2). It
+        // has a feasible point if and only if an admissible portfolio has a
+        // positive expected excess return.
+        const Vector ones = Vector::Ones(n);
+        const auto homogeneous = [&](const Vector &normal, Real bound)
+        { return HalfSpace{normal - bound * ones, 0.0}; };
+        Inequalities inequalities;
+        for (Eigen::Index i = 0; i < n; ++i)
+        {
+            inequalities.rows.push_back(homogeneous(Vector::Unit(n, i), p.lower(i)));
+            inequalities.rows.push_back(homogeneous(-Vector::Unit(n, i), -p.upper(i)));
+        }
+        for (Eigen::Index r = 0; r < x.limits.rows(); ++r)
+        {
+            inequalities.rows.push_back(homogeneous(-x.limits.row(r).transpose(), -x.atMost(r)));
+        }
+        inequalities.rows.push_back({ones, 0.0});
+        if (x.from.size() > 0)
+        {
+            inequalities.cut = [&](const Vector &y)
+            {
+                const Vector s = signs(y - y.sum() * x.from);
+                return homogeneous(-s, -x.maximum - s.dot(x.from));
+            };
+        }
+        const Eigen::Index k = x.equalities.rows() - 1;
+        Matrix a(k + 1, n);
+        a.row(0) = mu.transpose() / scale;
+        for (Eigen::Index r = 0; r < k; ++r)
+        {
+            a.row(r + 1) = x.equalities.row(r + 1) - x.values(r + 1) * ones.transpose();
+        }
+        const Vector free = Vector::Constant(n, std::numeric_limits<Real>::infinity());
+        Vector y;
+        try
+        {
+            y = solveDual(p.sigma, Vector::Zero(n), a, Vector::Unit(k + 1, 0), -free, free, inequalities);
+        }
+        catch (const Undefined &)
+        {
+            throw none;
+        }
+        return toStd(exact(y / y.sum(), p.lower, p.upper, x));
     }
 
     std::vector<Real> risk_parity(MatrixView covariance)
