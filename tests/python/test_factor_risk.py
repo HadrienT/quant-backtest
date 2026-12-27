@@ -181,15 +181,8 @@ def dense_model(tables, model):
     c = bartlett(
         f, decay(lookback, model["correlation_half_life"]), model["correlation_lags"]
     )
-    # The industry of largest value follows from the constraint.
-    drop = 1 + np.argmax(share)
     scale = np.sqrt(np.diag(bartlett(f, v, model["volatility_lags"])) / np.diag(c))
-    c = c * np.outer(scale, scale)
-    expand = np.eye(factors)
-    expand[drop] = 0.0
-    expand[drop, 1 : 1 + count] = -share / share[drop - 1]
-    expand[:, drop] = 0.0
-    c = expand @ c @ expand.T
+    c = shift @ (c * np.outer(scale, scale)) @ shift.T
     c -= sum(k * (b * noise) @ b.T for k, b in zip(v, loadings))
     values, vectors = np.linalg.eigh(c)
     covariance = (vectors * np.maximum(values, 0)) @ vectors.T
@@ -230,14 +223,15 @@ def test_model_is_the_dense_estimator(lags):
 
 def test_noise_is_read_with_the_weights_of_the_factors():
     """The market calms down: a slow specific half-life must not make the model
-    take off more noise than its fast factor covariance holds."""
+    take off more noise than its fast factor covariance holds. Industries hold
+    the most: twenty assets each."""
     ratios = []
     for seed in range(10):
         (returns, *rest), _, _ = market(seed)
         returns[:300] *= 3.0
         model = dict(MODEL, volatility_half_life=40.0, specific_half_life=250.0)
         m = qb.factor_risk_model(returns, *rest, **model)
-        ratios.append(np.diag(m["factor_covariance"])[5:] / 0.003**2)
+        ratios.append(np.diag(m["factor_covariance"])[1:5] / 0.005**2)
     assert 0.6 < np.mean(ratios) < 1.6
 
 
@@ -254,6 +248,46 @@ def test_recent_listings_and_quiet_assets_do_not_stop_the_model():
     # The residual of an asset with hardly any risk of its own is the noise of
     # the others: its variance is sometimes read as zero, and is then replaced.
     assert 0 < np.mean(quiet) < 1
+
+
+def test_an_industry_keeps_its_risk_whatever_its_rank():
+    """Two industries of the same market value but for one part in a million, or
+    for nothing at all: which one is the largest changes no forecast. The first
+    one has a volatility of its own, then a shock."""
+    rng = np.random.default_rng(0)
+    code = np.tile(np.arange(80) % 4, (251, 1))
+    factors = rng.normal(size=(251, 5)) * [0.01, 0.015, 0.003, 0.004, 0.004]
+    factors[-40:, 1] *= 3.0
+    returns = factors[:, :1] + factors[:, 1:][:, code[0]]
+    returns += rng.normal(size=returns.shape) * 0.015
+    w = (code[0] == 0) / 20 - (code[0] == 1) / 20
+    model = dict(MODEL, volatility_half_life=40.0, portfolios=w[None])
+    risks = []
+    for change in (-1e-6, 0.0, 1e-6):
+        equity = np.full((251, 80), 0.5)
+        equity[:, code[0] == 0] = np.tile([1.0, 3.0], 10)
+        equity[:, code[0] == 1] = 2.0 + change
+        m = qb.factor_risk_model(returns, equity, code, None, **model)
+        risks.append(m["portfolios"][0]["volatility"])
+    np.testing.assert_allclose(risks, risks[1], rtol=1e-4)
+    realized = np.sqrt(decay(250, 40.0) @ (returns[1:] @ w) ** 2)
+    assert risks[1] == pytest.approx(realized, rel=0.1)
+
+
+@pytest.mark.parametrize("others", [1, 2])
+def test_departed_assets_do_not_stop_the_model(others):
+    """An industry held one or two assets, which left before the date."""
+    (returns, equity, industries, styles), _, _ = market(1, periods=251)
+    returns, equity = returns.copy(), equity.copy()
+    members = np.flatnonzero(industries[0] == 3)
+    returns[:100, members[others:]] = np.nan
+    returns[100:, members[:others]] = np.nan
+    equity[100:, members[:others]] = np.nan
+    equity[:100, members[:others]] = 1.0
+    m = qb.factor_risk_model(returns, equity, industries, styles, **MODEL)
+    assert np.isnan(m["specific_volatility"][members[:others]]).all()
+    assert (m["specific_volatility"][members[others:]] > 0).all()
+    assert np.isfinite(m["factor_covariance"]).all()
 
 
 def test_structural_volatility_follows_the_exposures():

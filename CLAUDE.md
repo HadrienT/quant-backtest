@@ -195,7 +195,7 @@ Boundary rules:
 | `cmake --preset no-hedging && cmake --build build-no-hedging` | Build without `quantModeling` (principle 6): the short loop for everything except `hedging/` |
 | `scripts/bench.sh` | Builds (preset `bench`, into `build-bench/`) and runs the benchmark; arguments go to google-benchmark, for example `--benchmark_filter=Monthly` |
 | `python scripts/option_hedge_table.py --threads 16` | Prints the table of hedges with options of `docs/companion.md` §11.3 (needs the wheel; about two minutes) |
-| `python scripts/factor_risk_bias_table.py --threads 4` | Prints the tables of ADR-025 (needs the wheel; about two and a half minutes on 4 cores) |
+| `python scripts/factor_risk_bias_table.py --threads 4` | Prints the tables of ADR-025 (needs the wheel; about three and a half minutes on 4 cores) |
 | `scripts/build_wheel.sh` | `quantbacktest` wheel in `dist/` |
 | `pytest` | Python tests, on the wheel installed in the current environment (`pip install dist/*.whl pytest`) |
 | `pre-commit run --all-files` | `clang-format` 18 and `black` |

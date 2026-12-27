@@ -127,6 +127,9 @@ namespace quantBacktest
             /// f = expansion * g, where g leaves out the industry of largest
             /// market value: the constraint on the industry returns.
             Matrix expansion;
+            /// Moves the mean of the industry returns, under the market values
+            /// of this close, to the market. It changes the return of no asset.
+            Matrix centre;
         };
 
         Design design_at(const FactorMarket &market, Index row, Index industries)
@@ -190,8 +193,13 @@ namespace quantBacktest
             if (industries == 0)
             {
                 d.expansion = Matrix::Identity(idx(factors), idx(factors));
+                d.centre = d.expansion;
                 return d;
             }
+            d.centre = Matrix::Identity(idx(factors), idx(factors));
+            const Eigen::RowVectorXd share = industryEquity.transpose() / industryEquity.sum();
+            d.centre.row(0).segment(1, idx(industries)) = share;
+            d.centre.block(1, 1, idx(industries), idx(industries)).rowwise() -= share;
             Eigen::Index largest = 0;
             industryEquity.maxCoeff(&largest);
             d.expansion = Matrix::Zero(idx(factors), idx(factors) - 1);
@@ -473,7 +481,10 @@ namespace quantBacktest
                     const Real others = spill(i) / total(i) - own(i) * out.variance(i);
                     const Real next = std::max((out.observed(i) - others) / kept(i), 0.0);
                     settled = settled && std::abs(next - out.variance(i)) <= 1e-9 * std::max(out.observed(i), others);
-                    out.variance(i) = next;
+                    // Two assets alone in an industry only tell the sum of
+                    // their variances, and the plain step then swings around
+                    // it for ever; half a step stops there.
+                    out.variance(i) = iteration < 50 ? next : 0.5 * (out.variance(i) + next);
                 }
                 if (settled)
                 {
@@ -547,44 +558,6 @@ namespace quantBacktest
                 throw Error("the lookback must hold more periods than there are factors");
             }
 
-            // Each period has its own constraint on the industries, since the
-            // market values move. The factor returns are written under that of
-            // `as_of`: the mean of the industries under today's market values
-            // goes to the market, which changes the return of no asset. The
-            // industry of largest value today is then left out, so that the
-            // constraint holds exactly whatever is done to the covariance.
-            Matrix select = d.expansion.transpose();
-            if (industries > 0)
-            {
-                select.setZero();
-                Eigen::Index largest = 0;
-                Vector share = Vector::Zero(idx(industries));
-                for (Index a = 0; a < d.assets.size(); ++a)
-                {
-                    share(idx(d.industry[a])) += d.weights(idx(a)) * d.weights(idx(a));
-                }
-                share.maxCoeff(&largest);
-                share /= share.sum();
-                Eigen::Index row = 0;
-                for (Eigen::Index k = 0; k < factors; ++k)
-                {
-                    if (k == 1 + largest)
-                    {
-                        continue;
-                    }
-                    select(row, k) = 1.0;
-                    if (k == 0)
-                    {
-                        select.row(row).segment(1, idx(industries)) += share.transpose();
-                    }
-                    else if (k <= idx(industries))
-                    {
-                        select.row(row).segment(1, idx(industries)) -= share.transpose();
-                    }
-                    ++row;
-                }
-            }
-
             Matrix factorReturns(idx(periods), factors);
             std::vector<Index> observations(assets, 0);
             Vector leverage = Vector::Zero(idx(assets));
@@ -612,8 +585,14 @@ namespace quantBacktest
             const Vector noise = same ? specific.variance : specific_variance(sections, assets, config.volatility_half_life, config.volatility_lags).variance;
 
             const CovarianceEstimator estimator(config);
+            // Each period has its own constraint on the industries, since the
+            // market values move: the factor returns are first written under
+            // that of `as_of`. Volatilities and correlations read with
+            // different weights then break it, so the covariance is centred
+            // again. Every industry keeps its own volatility this way; leaving
+            // one out and deducing it from the others would lose its shocks.
             const auto covariance_of = [&](const Matrix &returns) -> Matrix
-            { return d.expansion * estimator(returns * select.transpose()) * d.expansion.transpose(); };
+            { return d.centre * estimator(returns * d.centre.transpose()) * d.centre.transpose(); };
             Matrix covariance = covariance_of(factorReturns);
             if (config.eigenfactor_simulations > 0)
             {
@@ -622,7 +601,7 @@ namespace quantBacktest
             for (Index t = 0; t < periods; ++t)
             {
                 const CrossSection &c = sections[t];
-                const Matrix loading = d.expansion * (select * c.expansion) * c.inverse;
+                const Matrix loading = d.centre * c.expansion * c.inverse;
                 covariance -= estimator.volatilityWeights(idx(t)) * (loading * c.inner_noise(noise) * loading.transpose());
             }
             const Eigen::SelfAdjointEigenSolver<Matrix> solver(0.5 * (covariance + covariance.transpose()));

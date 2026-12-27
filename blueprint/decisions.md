@@ -1110,6 +1110,9 @@ Orr and Wang, *The Barra US Equity Model (USE4), Methodology Notes*, MSCI, Augus
    letting a variance fall below zero. The noise taken off $F$ is read with the half-life and the lags of
    the factor volatilities, since it is the noise $F$ holds. An eigenvalue of $F$ that falls below zero is
    set to zero and counted in the result.
+   Volatilities and correlations read with different half-lives break the constraint on the industries:
+   the mean of the industries then goes to the market, which changes the risk of no asset. Leaving the
+   largest industry out and deducing it from the others was tried, and lost a part of its shocks.
 5. **The eigenfactor adjustment is an option, left out with `eigenfactor_simulations=0`** (USE4,
    appendix B, p. 40-42, without the scaling of eq. B8). The tables say why.
 6. **The judge is the bias statistic** (USE4, appendix A, p. 36), with an interval that holds for fat
@@ -1154,9 +1157,9 @@ Then with 500 assets:
 | 30 assets against the market | 1.000 (0.001) | 1.001 (0.001) | 0.998 (0.001) |
 | one industry | 0.921 (0.004) | 0.999 (0.004) | 0.989 (0.004) |
 | one style | 0.960 (0.004) | 1.004 (0.004) | 0.976 (0.004) |
-| minimum variance | 1.021 (0.004) | 1.040 (0.004) | 1.056 (0.004) |
+| minimum variance | 1.021 (0.004) | 1.039 (0.004) | 1.056 (0.004) |
 | optimized, random alpha | 0.997 (0.001) | 1.007 (0.000) | 1.007 (0.000) |
-| optimized, factor alpha | 0.958 (0.004) | 1.049 (0.004) | 1.011 (0.004) |
+| optimized, factor alpha | 0.958 (0.004) | 1.049 (0.004) | 1.012 (0.004) |
 
 *Bias statistic* on the returns that follow, 200 assets, 1,000 forecasts of one period, 95 % interval.
 In the last column the volatility of the whole market moves (its logarithm has a standard deviation of
@@ -1164,14 +1167,14 @@ In the last column the volatility of the whole market moves (its logarithm has a
 
 | portfolio | market A | market B | volatility that moves |
 |---|---|---|---|
-| market | 1.011 [0.967, 1.056] | 1.008 [0.965, 1.052] | 1.095 [0.995, 1.196] |
+| market | 1.012 [0.967, 1.056] | 1.009 [0.965, 1.052] | 1.095 [0.995, 1.196] |
 | 30 assets, long | 1.015 [0.972, 1.059] | 1.012 [0.969, 1.056] | 1.092 [0.996, 1.187] |
-| 30 assets against the market | 0.967 [0.924, 1.011] | 1.010 [0.966, 1.053] | 1.069 [0.988, 1.150] |
-| one industry | 0.999 [0.958, 1.041] | 1.005 [0.959, 1.052] | 1.078 [0.996, 1.161] |
+| 30 assets against the market | 0.967 [0.923, 1.010] | 1.010 [0.966, 1.053] | 1.069 [0.988, 1.150] |
+| one industry | 0.999 [0.958, 1.041] | 1.005 [0.959, 1.052] | 1.083 [1.000, 1.166] |
 | one style | 1.003 [0.959, 1.048] | 1.003 [0.956, 1.050] | 1.080 [0.997, 1.164] |
-| minimum variance | 1.065 [1.018, 1.111] | 1.067 [1.020, 1.114] | 1.172 [1.060, 1.283] |
+| minimum variance | 1.064 [1.018, 1.111] | 1.067 [1.020, 1.114] | 1.172 [1.060, 1.283] |
 | optimized, random alpha | 1.027 [0.982, 1.071] | 1.023 [0.976, 1.070] | 1.087 [0.990, 1.184] |
-| optimized, factor alpha | 1.053 [1.009, 1.097] | 1.049 [1.002, 1.095] | 1.184 [1.088, 1.280] |
+| optimized, factor alpha | 1.053 [1.009, 1.097] | 1.049 [1.002, 1.096] | 1.184 [1.087, 1.280] |
 
 - For portfolios that are not optimized, the model is within 0.5 % of the true volatility. Without the
   corrections, the volatility of an industry portfolio is over-forecast by about 14 % with 200 assets
@@ -1182,10 +1185,15 @@ In the last column the volatility of the whole market moves (its logarithm has a
   factor alpha with 500 assets (0.958)**: there its double count offsets the error of the optimizer. The
   corrections are kept because that offset is an accident of the number of assets, and because the
   industry and style volatilities they repair are the ones a user reads.
-- The eigenfactor adjustment brings the factor alpha from 1.060 to 1.019 and from 1.049 to 1.011, and
+- The eigenfactor adjustment brings the factor alpha from 1.060 to 1.019 and from 1.049 to 1.012, and
   takes the market portfolio from 1.00 to 1.03: it is for portfolios optimized on factors, not for all.
 - **When volatility moves, risk is under-forecast by 7 to 18 %**: the model follows with the delay of its
   half-life. This is the first thing real data will show.
+- *A shock on one industry*, its volatility multiplied by 4 over the last 60 periods: for the largest
+  industry less the market (200 assets, 100 markets), the forecast is 0.994 (0.001) of the volatility of
+  that portfolio read with the same half-life, against 1.002 (0.002) without a shock. With a half-life of
+  40 for the volatilities it is 0.970 (0.001) against 1.006 (0.003): the correlations, slower, still
+  describe the time before the shock.
 
 **Set aside.**
 - *Time-series betas on published factors* (Fama-French): one regression per asset, whose betas are noisy
@@ -1201,8 +1209,8 @@ In the last column the volatility of the whole market moves (its logarithm has a
 
 **Limits.** Nothing was run on real data. The simulated market follows the structure of the model
 (exposures known without error, no missing factor), so these figures show that the estimation is right,
-not that the structure is. An asset with almost no risk of its own (a tenth of the usual or less) is
-often read as zero and then gets the specific volatility of its peers, which is far too high for it. One
+not that the structure is. An asset with almost no risk of its own (a fifth of the usual or less) is
+sometimes read as zero and then gets the specific volatility of its peers, which is far too high for it. One
 classification into industries must hold over all the rows of a backtest. A backtest keeps every
 regression in memory: 16 bytes per row, asset and factor, so about 0.7 GB for 5,000 days, 500 assets and
 17 factors.

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Print the tables of ADR-025: the factor risk model on simulated markets.
 
-Three tables on markets whose risk is known, and one on the interval:
+Three tables on markets whose risk is known, then two shorter measures:
 1. what a forecast of the model leaves out, against the true covariance, with and
    without the corrections of the model, over independent markets;
 2. the bias statistic on the returns that follow, one market per row;
 3. the same when the volatility of the market moves, which the model does not know;
-4. how often the interval of the bias statistic holds 1 when the forecasts are right.
+4. what is left of a shock on the volatility of one industry;
+5. how often the interval of the bias statistic holds 1 when the forecasts are right.
 
 It needs the quantbacktest wheel (scripts/build_wheel.sh).
 
@@ -182,6 +183,26 @@ def bias(assets, forecasts, seed, regimes, threads):
     return r["bias"] + r["optimized_bias"]
 
 
+def industry_shock(seed, factor, half_life, assets=200, length=60):
+    """Forecast volatility of the largest industry less the market, over the
+    volatility of that portfolio read with the same half-life. The industry
+    return is multiplied by `factor` over the last `length` periods."""
+    market = Market(assets, LOOKBACK + 1, seed)
+    total = np.bincount(market.code, market.equity)
+    members = market.code == total.argmax()
+    # The returns of the industry factor, from the regression of the model.
+    own = market.returns @ market.pure[1 + total.argmax()]
+    market.returns[-length:, members] += (factor - 1) * own[-length:, None]
+    held = members / members.sum() - market.equity / market.equity.sum()
+    model = dict(MODEL, volatility_half_life=half_life, specific_half_life=half_life)
+    m = qb.factor_risk_model(
+        *market.tables(), eigenfactor_simulations=0, portfolios=held[None], **model
+    )
+    w = 0.5 ** (np.arange(LOOKBACK)[::-1] / half_life)
+    past = market.returns[-LOOKBACK:] @ held
+    return m["portfolios"][0]["volatility"] / np.sqrt(w @ past**2 / w.sum())
+
+
 def coverage(periods, samples=5000):
     """Share of the 95 % intervals that hold 1, for exact Gaussian forecasts."""
     z = np.random.default_rng(periods).normal(size=(samples, periods))
@@ -228,6 +249,26 @@ def main():
         ["market A", "market B", "volatility that moves"],
         list(zip(*columns)),
     )
+    print(
+        "\nLargest industry less the market, forecast over its own recent"
+        f" volatility, 200 assets, {args.worlds} markets\n"
+    )
+    for half_life in (MODEL["volatility_half_life"], 40.0):
+        for factor in (1.0, 4.0):
+            with ThreadPoolExecutor(args.threads) as pool:
+                ratio = np.array(
+                    list(
+                        pool.map(
+                            lambda seed: industry_shock(seed, factor, half_life),
+                            range(args.worlds),
+                        )
+                    )
+                )
+            error = ratio.std(ddof=1) / np.sqrt(len(ratio))
+            print(
+                f"volatility half-life {half_life:.0f}, industry volatility x"
+                f" {factor:.0f}: {ratio.mean():.3f} ({error:.3f})"
+            )
     print("\nCoverage of the 95 % interval of the bias statistic, 5000 samples\n")
     for periods in (30, 60, 125, 250, 1000):
         print(f"{periods} forecasts: {coverage(periods):.3f}")
