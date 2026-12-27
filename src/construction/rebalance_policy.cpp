@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 namespace quantBacktest
 {
@@ -524,7 +525,45 @@ namespace quantBacktest
             shareAt(lo, trial);
             std::copy(trial.begin(), trial.end(), weights.begin());
         }
-        throw Error("the risk-contribution cap of " + percent(maximum) + " could not be met");
+        // Close to 1 / n the cuts still converge, but too slowly (issue #120).
+        // They only go down from here, to equal risk contributions when the
+        // cap is 1 / n: the largest such portfolio below the weights reached.
+        // Its shares are 1 / n, at most the cap, whatever its scale.
+        std::vector<Index> held;
+        for (Index i = 0; i < m; ++i)
+        {
+            if (weights[i] > 0.0)
+            {
+                held.push_back(i);
+            }
+        }
+        const Index n = held.size();
+        std::vector<Real> block(n * n);
+        for (Index a = 0; a < n; ++a)
+        {
+            for (Index b = 0; b < n; ++b)
+            {
+                block[a * n + b] = covariance[held[a] * m + held[b]];
+            }
+        }
+        std::vector<Real> equal;
+        try
+        {
+            equal = risk_parity({block.data(), n, n});
+        }
+        catch (const Error &)
+        {
+            throw Error("the risk-contribution cap of " + percent(maximum) + " could not be met");
+        }
+        Real scale = std::numeric_limits<Real>::infinity();
+        for (Index a = 0; a < n; ++a)
+        {
+            scale = std::min(scale, weights[held[a]] / equal[a]);
+        }
+        for (Index a = 0; a < n; ++a)
+        {
+            weights[held[a]] = scale * equal[a];
+        }
     }
 
     Real realized_volatility(std::span<const Real> returns, bool demean, Real periods_per_year)

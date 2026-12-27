@@ -306,8 +306,9 @@ namespace quantBacktest
     /// `receives` flag is set (all of them when it is empty); long weights
     /// only. The causes are appended to `reasons` (asset indices taken from
     /// `assets`). Throws `TooFewPositions` with fewer than 1 / maximum
-    /// positive weights (the shares sum to one, whatever goes to cash), and
-    /// an `Error` when it does not converge.
+    /// positive weights (the shares sum to one, whatever goes to cash). When
+    /// the cuts are too slow, as with a cap of 1 / n, it ends on equal risk
+    /// contributions, and throws an `Error` if there are none.
     void cap_risk_contributions(std::span<Real> weights, std::span<const Real> covariance, Real maximum, CapAction action, Real upper,
                                 std::span<const std::uint8_t> receives, std::span<const Index> assets, std::vector<RebalanceReason> *reasons);
 

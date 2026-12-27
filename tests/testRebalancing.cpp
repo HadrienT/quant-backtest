@@ -543,6 +543,53 @@ namespace quantBacktest
         EXPECT_LT(total(cash.history().front().weights), 1.0);
     }
 
+    // Issue #120: with a cap of one over the number of assets, the only
+    // portfolio is the one of equal risk contributions, and cutting the worst
+    // share again and again gets there slowly.
+    TEST(RebalanceRiskContribution, ACapOfOneOverTheNumberOfAssetsIsMet)
+    {
+        constexpr Index n = 20;
+        for (std::uint64_t seed = 1; seed <= 3; ++seed)
+        {
+            // One factor with exposures of both signs, and own variances.
+            const testing::SyntheticMarket draws = testing::makeMarket(3, n, seed);
+            std::vector<Real> covariance(n * n);
+            const auto unit = [&](Index row, Index i)
+            { return std::fmod(std::abs(draws.close[draws.at(row, i)]) * 97.0, 1.0); };
+            for (Index a = 0; a < n; ++a)
+            {
+                for (Index b = 0; b < n; ++b)
+                {
+                    covariance[a * n + b] = 1e-4 * (2.0 * unit(1, a) - 0.5) * (2.0 * unit(1, b) - 0.5);
+                }
+                const Real own = 0.005 + 0.025 * unit(2, a);
+                covariance[a * n + a] += own * own;
+            }
+            std::vector<Index> assets(n);
+            std::iota(assets.begin(), assets.end(), Index{0});
+            for (const CapAction action : {CapAction::ToCash, CapAction::Redistribute})
+            {
+                std::vector<Real> w(n, 1.0 / n);
+                ASSERT_NO_THROW(cap_risk_contributions(w, covariance, 1.0 / n, action, 1.0, {}, assets, nullptr)) << seed;
+                const std::vector<Real> shares = risk_contributions({covariance.data(), n, n}, w);
+                EXPECT_LE(*std::max_element(shares.begin(), shares.end()), 1.0 / n + 1e-8);
+                EXPECT_GT(*std::min_element(w.begin(), w.end()), 0.0);
+                EXPECT_LE(total(w), 1.0 + 1e-12);
+                // The largest one: to cash, no weight goes up, and one of them
+                // is not far from where it started.
+                const std::vector<Real> equal = risk_parity({covariance.data(), n, n});
+                for (Index i = 0; i < n; ++i)
+                {
+                    EXPECT_NEAR(w[i] / total(w), equal[i], 1e-6);
+                }
+                if (action == CapAction::ToCash)
+                {
+                    EXPECT_NEAR(*std::max_element(w.begin(), w.end()), 1.0 / n, 1e-3 / n);
+                }
+            }
+        }
+    }
+
     // ---- An asset that leaves the universe between two estimations ----
 
     namespace
