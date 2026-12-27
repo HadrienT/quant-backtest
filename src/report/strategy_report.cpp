@@ -726,7 +726,10 @@ namespace quantBacktest
             const auto average = [](const std::vector<Real> &x)
             { return std::accumulate(x.begin(), x.end(), 0.0) / static_cast<Real>(x.size()); };
             const std::string sample = counted(held.size(), "date") + " held and covered by the model, of the " + counted(risk.dates.size(), "date") + " it was run on";
-            s.figures.push_back({"risk_bias_statistic", risk.bias});
+            Estimate bias = risk.bias;
+            bias.convention += "; it leaves out " + counted(risk.omitted, "date") + " with a holding that the model does not cover and " +
+                               counted(risk.unrealized, "date") + " with a holding that has no next return";
+            s.figures.push_back({"risk_bias_statistic", std::move(bias)});
             s.figures.push_back({"average_ex_ante_volatility", exact(average(volatility), c.confidence,
                                                                      "mean of the volatility forecast at each close for the next period, annualised by the root of the periods per year, zero on a date without a position; " + risk.convention,
                                                                      "annualised volatility")});
@@ -2002,10 +2005,10 @@ namespace quantBacktest
             const FactorRiskPath &risk = *in.factor_risk;
             const Index rows = risk.dates.size();
             const Index factors = risk.factor_names.size();
-            if (rows == 0 || factors < 1 + risk.industries || risk.volatility.size() != rows || risk.specific_contribution.size() != rows || risk.gross.size() != rows ||
+            if (rows == 0 || factors < 1 + risk.industries || risk.volatility.size() != rows || risk.specific_contribution.size() != rows || (!in.exposure.empty() && risk.weights.size() != rows * in.exposure.cols()) ||
                 risk.exposures.size() != rows * factors || risk.factor_contributions.size() != rows * factors)
             {
-                throw Error("strategy report: the ex-ante risk must have one row per date and one name per factor");
+                throw Error("strategy report: the ex-ante risk must have one row per date, one name per factor and the weights of every asset of the run");
             }
             for (Index t = 0; t < rows; ++t)
             {
@@ -2025,16 +2028,11 @@ namespace quantBacktest
             for (Index t = 0; t < rows; ++t)
             {
                 const Index day = static_cast<Index>(std::lower_bound(in.dates.begin(), in.dates.end(), risk.dates[t]) - in.dates.begin());
-                if (!in.exposure.empty())
+                for (Index a = 0; a < in.exposure.cols(); ++a)
                 {
-                    Real gross = 0.0;
-                    for (const Real x : in.exposure.row(day))
+                    if (!(std::abs(in.exposure(day, a) / in.value[day] - risk.weights[t * in.exposure.cols() + a]) <= 1e-9))
                     {
-                        gross += std::abs(x / in.value[day]);
-                    }
-                    if (!(std::abs(gross - risk.gross[t]) <= 1e-9 * std::max(gross, Real{1.0})))
-                    {
-                        throw Error("strategy report: the ex-ante risk was computed on another book, its gross exposure differs on " + format_date(risk.dates[t]));
+                        throw Error("strategy report: the ex-ante risk was computed on another book, its weights differ on " + format_date(risk.dates[t]));
                     }
                 }
                 if (is_missing(risk.volatility[t]))

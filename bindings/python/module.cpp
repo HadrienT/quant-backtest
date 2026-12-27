@@ -1970,17 +1970,17 @@ namespace
                 throw qb::Error("'dates' must be increasing");
             }
         }
-        std::vector<double> gross(runDates.size(), 0.0);
         std::vector<double> weights(rows * assets, 0.0);
         for (std::size_t t = 0; t < runDates.size(); ++t)
         {
+            bool finite = value.data()[t] > 0.0;
             for (std::size_t i = 0; i < assets; ++i)
             {
                 const double w = exposure.data()[t * assets + i] / value.data()[t];
                 weights[(offset + t) * assets + i] = w;
-                gross[t] += std::abs(w);
+                finite = finite && std::isfinite(w);
             }
-            if (!(value.data()[t] > 0.0) || !std::isfinite(gross[t]))
+            if (!finite)
             {
                 throw qb::Error("the value of the run must be positive and its exposures finite, on " + qb::format_date(runDates[t]));
             }
@@ -2038,8 +2038,8 @@ namespace
         out["omitted"] = r.omitted[0];
         out["unrealized"] = r.unrealized[0];
         out["idle"] = r.idle[0];
-        const auto bookGross = gross.begin() + static_cast<std::ptrdiff_t>(config.first - offset);
-        out["gross"] = toArray(std::vector<double>(bookGross, bookGross + static_cast<std::ptrdiff_t>(r.as_of.size())));
+        const auto held = weights.begin() + static_cast<std::ptrdiff_t>(config.first * assets);
+        out["weights"] = toArray(std::vector<double>(held, held + static_cast<std::ptrdiff_t>(r.as_of.size() * assets)), r.as_of.size(), assets);
         out["convention"] = "factor risk model of ADR-025, on the exposures at the close over the value of the book, held still over the next period; cash and costs carry no risk";
         return out;
     }
@@ -3171,14 +3171,16 @@ namespace
         {
             const py::dict d = keysOf(factorRisk, "factor_risk",
                                       {"dates", "factor_names", "industries", "bias", "volatility", "realized", "exposures", "factor_contributions",
-                                       "specific_contribution", "gross", "omitted", "unrealized", "idle", "convention"},
+                                       "specific_contribution", "weights", "omitted", "unrealized", "idle", "convention"},
                                       {"dates", "factor_names", "industries", "bias", "volatility", "exposures", "factor_contributions",
-                                       "specific_contribution", "gross", "convention"});
+                                       "specific_contribution", "weights", "omitted", "unrealized", "convention"});
             riskPath.emplace();
             riskPath->dates = toDates(d["dates"], "dates of factor_risk");
             riskPath->factor_names = py::cast<std::vector<std::string>>(d["factor_names"]);
             riskPath->industries = py::cast<std::size_t>(d["industries"]);
-            riskPath->gross = runSeries(d, "gross");
+            riskPath->weights = runSeries(d, "weights");
+            riskPath->omitted = py::cast<std::size_t>(d["omitted"]);
+            riskPath->unrealized = py::cast<std::size_t>(d["unrealized"]);
             riskPath->bias = toEstimate(py::cast<py::dict>(d["bias"]));
             riskPath->volatility = runSeries(d, "volatility");
             riskPath->exposures = runSeries(d, "exposures");
@@ -4346,7 +4348,7 @@ PYBIND11_MODULE(quantbacktest, m)
         "Returns a dict: dates, factor_names, industries (count), bias (statistic of the\n"
         "forecasts), volatility and realized (per period; NaN where a holding is not covered,\n"
         "realized also where one has no return; 0 where nothing is held), exposures and factor_contributions (dates x factors),\n"
-        "specific_contribution, gross (sum of the absolute weights), omitted, unrealized and\n"
+        "specific_contribution, weights (dates x assets), omitted, unrealized and\n"
         "idle (dates not covered, without a return, without a position),\n"
         "convention.");
 

@@ -764,8 +764,10 @@ namespace quantBacktest
         w[11] = 1.0;
         const FactorRiskBacktest r = factor_risk_backtest(world.market(), {w, 1, false}, {}, backtest);
         // Not covered at row 150, no return at row 156.
-        EXPECT_EQ(r.omitted[0], 2u);
+        EXPECT_EQ(r.omitted[0], 1u);
+        EXPECT_EQ(r.unrealized[0], 1u);
         EXPECT_TRUE(std::isnan(r.volatility[5]));
+        EXPECT_GT(r.volatility[10], 0.0);
         EXPECT_TRUE(std::isnan(r.realized[10]));
     }
 

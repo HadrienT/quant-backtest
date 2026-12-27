@@ -90,7 +90,9 @@ def test_report_lays_the_risk_out(book):
     out = report(run, factor_risk=risk, points_per_year=252)
     section = out["exposure"]
     figures = section["figures"]
-    assert figures["risk_bias_statistic"] == risk["bias"]
+    bias = figures["risk_bias_statistic"]
+    assert "it leaves out 0 dates" in bias["convention"]
+    assert dict(bias, convention=risk["bias"]["convention"]) == risk["bias"]
     held = risk["volatility"] > 0
     shares = [
         figures[f"risk_share_{k}"]["value"]
@@ -130,6 +132,7 @@ def test_dates_without_a_model_are_left_out(book):
     assert np.isnan(risk["volatility"]).sum() == 10
     assert np.isnan(risk["volatility"][150:160]).all()
     figures = report(flat, factor_risk=risk)["exposure"]["figures"]
+    assert "leaves out 10 dates" in figures["risk_bias_statistic"]["convention"]
     assert "239 dates held and covered" in figures["risk_share_market"]["convention"]
 
 
@@ -148,7 +151,8 @@ def test_a_missing_next_return_does_not_change_the_forecast(book):
     assert (risk["omitted"], risk["unrealized"], risk["idle"]) == (0, 1, 0)
     np.testing.assert_array_equal(np.flatnonzero(np.isnan(risk["realized"])), [150])
     np.testing.assert_array_equal(risk["volatility"][:151], whole["volatility"][:151])
-    np.testing.assert_allclose(risk["gross"], 0.6)
+    weights = flat["exposure"][10:259] / 1e5
+    np.testing.assert_allclose(risk["weights"], weights)
     monthly = report(flat, factor_risk=risk, periods_per_year=12)["exposure"]
     assert monthly["figures"]["average_ex_ante_volatility"]["value"] == pytest.approx(
         risk["volatility"].mean() * np.sqrt(12)
@@ -185,8 +189,9 @@ def test_the_report_refuses_an_altered_risk(book):
     ):
         with pytest.raises(qb.Error, match="do not sum"):
             report(run, factor_risk=altered(key, put(at, x)))
-    with pytest.raises(qb.Error, match="another book"):
-        report(run, factor_risk=altered("gross", put(100, 0.5)))
+    for other in ("equal_weight", "buy_and_hold"):
+        with pytest.raises(qb.Error, match="another book"):
+            report(run[other], factor_risk=risk)
     with pytest.raises(qb.Error, match="dates in order"):
         report(run, factor_risk=dict(risk, dates=risk["dates"][::-1]))
     with pytest.raises(qb.Error, match="not a number"):

@@ -1149,7 +1149,7 @@ Orr and Wang, *The Barra US Equity Model (USE4), Methodology Notes*, MSCI, Augus
    for the capacity curve (B16). The shares are contributions to the volatility, so they sum to one and a
    hedge is negative. A date whose book holds an asset without a model is left out and counted. A
    holding without a next return, such as a delisting whose return is not given, keeps its forecast but
-   leaves the bias statistic, which is then too kind: the count is returned.
+   leaves the bias statistic, which is then too kind: the report says how many.
 
 **What it gives**, on simulated markets of 11 industries and 5 styles, Gaussian, whose risk is known.
 Written by `python scripts/factor_risk_bias_table.py --threads 4` (seeds in the script): lookback of 500
