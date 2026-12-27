@@ -75,6 +75,8 @@ add_library(quantBacktest
   src/construction/grid.cpp
   src/risk_models/var_backtest.cpp
   src/risk_models/pla_test.cpp
+  src/risk_models/bias_statistic.cpp
+  src/risk_models/factor_risk.cpp
   src/validation/validation.cpp
   src/validation/multiple_testing.cpp
   src/validation/effective_trials.cpp

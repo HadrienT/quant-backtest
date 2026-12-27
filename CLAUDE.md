@@ -39,7 +39,9 @@ Modules present: `core/`, `data/`, `quality/`, `costs/`, `engine/`, `metrics/`, 
 - `walk_forward()`, `combinatorial_purged_cv()`, `deflated_sharpe()`, `backtest_overfitting()`, on a
   table of returns with one column per configuration tried;
 - `hedging_backtest()`, `fit_minimum_variance_delta()`;
-- `var_backtest()`, `pla_test()`, `desk_backtest()`.
+- `var_backtest()`, `pla_test()`, `desk_backtest()`;
+- `factor_risk_model()`, `factor_risk_backtest()`, `bias_statistic()`, a factor risk model of equities
+  and its test (B20).
 
 Their shape is in §5 of [`docs/contract.md`](docs/contract.md). A strategy is C++ or a script that the
 C++ engine checks and runs: the wheel does not accept weights computed on the Python side, which
@@ -91,6 +93,9 @@ which the strategy only caches, so a decision replayed on one day is the one of 
 `stat_arb_residual` (Avellaneda and Lee 2010, `construction/residuals.hpp`) runs with one hedge per
 sector, a sector ETF of the universe named by a table of `groups`; the version on principal
 components is not written.
+**B20 is in progress** (ADR-025, proposed; issue #113): `risk_models/factor_risk.hpp` estimates a
+fundamental factor risk model of equities, and `risk_models/bias_statistic.hpp` judges it. It is tested
+on simulated markets only; real data and the volatility regime adjustment are not done.
 **B16 is delivered** ([`blueprint/wp/B16-costs-capacity.md`](blueprint/wp/B16-costs-capacity.md)): the
 capacity curve, the break-even capital with its interval by test inversion and the cost sensitivity
 curve, and `strategy_report(capacity=..., cost_sensitivity=...)` lays them out in its
@@ -192,6 +197,7 @@ Boundary rules:
 | `cmake --preset no-hedging && cmake --build build-no-hedging` | Build without `quantModeling` (principle 6): the short loop for everything except `hedging/` |
 | `scripts/bench.sh` | Builds (preset `bench`, into `build-bench/`) and runs the benchmark; arguments go to google-benchmark, for example `--benchmark_filter=Monthly` |
 | `python scripts/option_hedge_table.py --threads 16` | Prints the table of hedges with options of `docs/companion.md` §11.3 (needs the wheel; about two minutes) |
+| `python scripts/factor_risk_bias_table.py --threads 4` | Prints the tables of ADR-025 (needs the wheel; about three and a half minutes on 4 cores) |
 | `scripts/build_wheel.sh` | `quantbacktest` wheel in `dist/` |
 | `pytest` | Python tests, on the wheel installed in the current environment (`pip install dist/*.whl pytest`) |
 | `pre-commit run --all-files` | `clang-format` 18 and `black` |
