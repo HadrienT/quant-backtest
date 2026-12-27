@@ -96,9 +96,14 @@ namespace quantBacktest::script
                                   "portfolio pairs_distance(formation=12m, trading=6, pairs=20, open_at=2, normalized=trading,\n"
                                   "    end=next_rebalancing, first=fixed_share, outside=close, shared=reset)\non_undefined hold\n";
         ASSERT_TRUE(compile(pairs, shorts).program);
+        const std::string residuals = "strategy \"Residuals\"\nuniverse all\nschedule rebalance none, lag 1d\n"
+                                      "portfolio stat_arb_residual(sectors=sector, hedges=etf, window=60d, reversion=30d, open_long=1.25, close_long=0.5, "
+                                      "open_short=1.25, close_short=0.75, mean=centered, hedge=opening, size=2%)\n";
+        ASSERT_TRUE(compile(residuals, shorts).program);
         for (int k = 0; k < 4000; ++k)
         {
             check(fuzzer.mutated(pairs), shorts);
+            check(fuzzer.mutated(residuals), shorts);
         }
     }
 

@@ -69,6 +69,7 @@ add_library(quantBacktest
   src/construction/allocation_strategy.cpp
   src/construction/rebalance_policy.cpp
   src/construction/pairs.cpp
+  src/construction/residuals.cpp
   src/construction/futures_roots.cpp
   src/construction/capacity.cpp
   src/construction/grid.cpp

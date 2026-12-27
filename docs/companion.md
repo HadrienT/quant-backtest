@@ -895,7 +895,7 @@ est connue, ce qui en fait un test de la chaîne elle-même.
 > faudrait une seconde option.
 
 > **Jumps, a recalibrated local volatility, and the error by bucket (issue #15,
-> ADR-027).** Simulated paths, where the truth is known: this says nothing of a
+> ADR-028).** Simulated paths, where the truth is known: this says nothing of a
 > market. The option is the three-month at-the-money call of the note above,
 > hedged daily, over 2 000 paths that all the hedges of one world share. Merton
 > is a Black-Scholes world at 15 % with one jump a year on average, of mean

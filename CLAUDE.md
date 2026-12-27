@@ -87,10 +87,12 @@ the next one, which `RootMarket` now passes through `MarketView::curve`); the po
 volatility, on equities or futures products); the overlays `volatility_managed`, `risk_managed`
 (scaled on the realized volatility of an unscaled shadow portfolio) and `overlapping` (Jegadeesh and
 Titman holding periods). The replication against `UMD` belongs to `quant-modeling`.
-**B19 is in progress** (ADR-022, proposed; issue #61): `pairs_distance` (Gatev, Goetzmann and
+**B19 is delivered** (ADR-022 and ADR-026; issue #61): `pairs_distance` (Gatev, Goetzmann and
 Rouwenhorst 2006) runs: the side of a pair is a fold over the past data (`construction/pairs.hpp`),
 which the strategy only caches, so a decision replayed on one day is the one of the backtest.
-`stat_arb_residual` (Avellaneda and Lee 2010) is not written.
+`stat_arb_residual` (Avellaneda and Lee 2010, `construction/residuals.hpp`) runs with one hedge per
+sector, a sector ETF of the universe named by a table of `groups`; the version on principal
+components is not written.
 **B20 is in progress** (ADR-025, proposed; issue #113): `risk_models/factor_risk.hpp` estimates a
 fundamental factor risk model of equities, and `risk_models/bias_statistic.hpp` judges it. It is tested
 on simulated markets only; real data are not done.
@@ -109,7 +111,7 @@ underlying and, since issue #15, one or two options that neutralise the gamma, t
 (ADR-023, proposed: they trade at the world's price, never expire before the hedged option and are
 never rolled). The world may jump (Merton, Bates), the hedger may recalibrate a local volatility on
 each date (`shortest_quoted_maturity` is required with jumps), and `hedging_buckets()` gives the error
-of one interval by moneyness and time left (ADR-027, proposed); the version on historical surfaces
+of one interval by moneyness and time left (ADR-028, proposed); the version on historical surfaces
 awaits data (issue #15). **B18 is in progress** (ADR-017,
 [`blueprint/wp/B18-option-strategies.md`](blueprint/wp/B18-option-strategies.md) §5): lot 1 gives
 `option_strategy()` in `hedging/`, an option book on one root of European, cash-settled index
