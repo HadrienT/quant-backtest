@@ -240,6 +240,11 @@ namespace quantBacktest
         PairClosed,
         PairEnded,
         PairBroken,
+        /// A position of `stat_arb_residual` (ADR-026) whose residual no
+        /// longer reverts fast enough, or has no model any more. The other
+        /// changes of its positions take the causes of the pairs, a stock and
+        /// its hedge being one.
+        ModelRejected,
         /// The target of an asset whose last order was not filled in full,
         /// sent again.
         Resent,
@@ -248,7 +253,9 @@ namespace quantBacktest
     /// Why a rebalancing happened: the rule, the asset (`npos` for the
     /// portfolio or the calendar), what was observed and the limit it crossed.
     /// For a pair, `asset` and `other` are its two assets, and the observation
-    /// is the difference of their normalised prices, in standard deviations.
+    /// is the difference of their normalised prices, in standard deviations. For
+    /// a residual, they are the stock and its hedge, and the observation is the
+    /// s-score, or the days of reversion for `ModelRejected`.
     struct RebalanceReason
     {
         RebalanceCause cause = RebalanceCause::Calendar;
