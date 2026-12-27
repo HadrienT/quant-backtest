@@ -64,6 +64,15 @@ namespace quantBacktest
         /// Simulations of the eigenfactor adjustment; 0 leaves it out.
         Index eigenfactor_simulations = 0;
         std::uint64_t seed = 0;
+        /// Volatility regime adjustment: periods over which the forecasts of
+        /// the model are compared with what followed, 0 to leave it out, and
+        /// the half-life of their weights. It needs that many periods of data
+        /// before the lookback.
+        Index regime_lookback = 0;
+        Real regime_half_life = 0.0;
+
+        /// Row of the first possible forecast.
+        Index first_forecast() const noexcept { return lookback + regime_lookback; }
     };
 
     /// The factors are, in order: the market, the industries, the styles.
@@ -89,6 +98,11 @@ namespace quantBacktest
         /// Eigenvalues of the factor covariance set to zero because the
         /// estimation noise removed was larger than they were.
         Index clipped_eigenvalues = 0;
+        /// Volatility multipliers of the regime adjustment, 1 without it: the
+        /// covariance of the factors holds the square of the first, the
+        /// specific volatilities the second.
+        Real factor_multiplier = 1.0;
+        Real specific_multiplier = 1.0;
 
         MatrixView exposures_view() const noexcept { return {exposures.data(), assets, factors}; }
         MatrixView covariance_view() const noexcept { return {factor_covariance.data(), factors, factors}; }
@@ -138,6 +152,18 @@ namespace quantBacktest
     /// regression of the log volatility of the others on their exposures,
     /// scaled so that the mean over those others is exact (USE4, eq. 5.3 and
     /// 5.4, p. 29).
+    ///
+    /// *Volatility regime adjustment.* Exponential weights follow a change of
+    /// volatility late. On each of the last `regime_lookback` periods, the
+    /// squared returns of the factors are divided by their variance forecast
+    /// the day before, and averaged across the factors (USE4, eq. 4.3, p. 25);
+    /// the root of the weighted mean of these ratios multiplies every factor
+    /// volatility (eq. 4.4 and 4.5), so that the correlations do not change.
+    /// The specific volatilities have their own multiplier, from the residuals
+    /// averaged by market value (eq. 5.10 to 5.12, p. 32). Estimated returns
+    /// are compared with forecasts of estimated returns, both with their noise,
+    /// and without Newey-West lags, since one period is judged at a time. An
+    /// asset that weighed half of its regression or more is left out.
     ///
     /// The industries are those of the rows read. Throws when one of them has
     /// no asset in a cross-section, when factors are collinear, and when an
@@ -211,8 +237,8 @@ namespace quantBacktest
         std::vector<Real> optimized;
     };
 
-    /// One classification must hold over all the rows read, from `lookback`
-    /// before the first forecast: an industry that appears on the way is an
+    /// One classification must hold over all the rows read, from
+    /// `first_forecast()` before the first forecast: an industry that appears on the way is an
     /// error. The regressions of the whole history are kept in memory, 16 bytes
     /// per row, asset and factor.
     ///

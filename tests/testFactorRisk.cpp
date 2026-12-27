@@ -594,6 +594,8 @@ namespace quantBacktest
         World world(c);
         FactorRiskConfig config = usual();
         config.lookback = 100;
+        config.regime_lookback = 30;
+        config.regime_half_life = 10.0;
         config.eigenfactor_simulations = 5;
         const FactorRiskModel before = factor_risk_model(world.market(), 130, config);
         const Index cut = 131 * c.assets;
@@ -612,6 +614,7 @@ namespace quantBacktest
         EXPECT_EQ(before.factor_covariance, after.factor_covariance);
         EXPECT_EQ(before.specific_volatility, after.specific_volatility);
         EXPECT_EQ(before.exposures, after.exposures);
+        EXPECT_NE(before.factor_multiplier, 1.0);
     }
 
     TEST(FactorRisk, BacktestIsTheModelOfEachDateWhateverTheThreads)
@@ -619,7 +622,7 @@ namespace quantBacktest
         WorldConfig c;
         c.assets = 60;
         c.industries = 3;
-        c.periods = 131;
+        c.periods = 151;
         const World world(c);
         Index count = 0;
         const std::vector<Real> w = given_portfolios(world, count);
@@ -627,14 +630,16 @@ namespace quantBacktest
         FactorRiskBacktestConfig config;
         config.model = usual();
         config.model.lookback = 100;
+        config.model.regime_lookback = 20;
+        config.model.regime_half_life = 10.0;
         config.model.eigenfactor_simulations = 5;
-        config.first = 100;
+        config.first = 120;
         const FactorRiskBacktest one = factor_risk_backtest(world.market(), {w, count, false}, {alpha, 1, false}, config);
         config.threads = 4;
         const FactorRiskBacktest four = factor_risk_backtest(world.market(), {w, count, false}, {alpha, 1, false}, config);
         EXPECT_EQ(one.volatility, four.volatility);
         EXPECT_EQ(one.realized, four.realized);
-        const FactorRiskModel m = factor_risk_model(world.market(), 110, config.model);
+        const FactorRiskModel m = factor_risk_model(world.market(), 130, config.model);
         for (Index p = 0; p < count; ++p)
         {
             EXPECT_EQ(portfolio_risk(m, std::span<const Real>(w).subspan(p * c.assets, c.assets)).volatility, one.volatility[10 * one.portfolios + p]);

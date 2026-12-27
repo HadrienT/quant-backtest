@@ -93,7 +93,7 @@ which the strategy only caches, so a decision replayed on one day is the one of 
 `stat_arb_residual` (Avellaneda and Lee 2010) is not written.
 **B20 is in progress** (ADR-025, proposed; issue #113): `risk_models/factor_risk.hpp` estimates a
 fundamental factor risk model of equities, and `risk_models/bias_statistic.hpp` judges it. It is tested
-on simulated markets only; real data and the volatility regime adjustment are not done.
+on simulated markets only; real data are not done.
 **B16 is delivered** ([`blueprint/wp/B16-costs-capacity.md`](blueprint/wp/B16-costs-capacity.md)): the
 capacity curve, the break-even capital with its interval by test inversion and the cost sensitivity
 curve, and `strategy_report(capacity=..., cost_sensitivity=...)` lays them out in its
@@ -195,7 +195,7 @@ Boundary rules:
 | `cmake --preset no-hedging && cmake --build build-no-hedging` | Build without `quantModeling` (principle 6): the short loop for everything except `hedging/` |
 | `scripts/bench.sh` | Builds (preset `bench`, into `build-bench/`) and runs the benchmark; arguments go to google-benchmark, for example `--benchmark_filter=Monthly` |
 | `python scripts/option_hedge_table.py --threads 16` | Prints the table of hedges with options of `docs/companion.md` §11.3 (needs the wheel; about two minutes) |
-| `python scripts/factor_risk_bias_table.py --threads 4` | Prints the tables of ADR-025 (needs the wheel; about three and a half minutes on 4 cores) |
+| `python scripts/factor_risk_bias_table.py --threads 4` | Prints the tables of ADR-025 (needs the wheel; about six minutes on 4 cores) |
 | `scripts/build_wheel.sh` | `quantbacktest` wheel in `dist/` |
 | `pytest` | Python tests, on the wheel installed in the current environment (`pip install dist/*.whl pytest`) |
 | `pre-commit run --all-files` | `clang-format` 18 and `black` |

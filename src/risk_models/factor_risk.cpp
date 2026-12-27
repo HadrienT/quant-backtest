@@ -115,6 +115,10 @@ namespace quantBacktest
             {
                 throw Error("the minimum number of observations must be between 1 and the lookback");
             }
+            if (config.regime_lookback > 0 ? !(config.regime_half_life > 0.0) || !std::isfinite(config.regime_half_life) : config.regime_half_life != 0.0)
+            {
+                throw Error("the volatility regime adjustment needs a lookback and a positive half-life, or zero for both");
+            }
         }
 
         /// The exposures known at one close.
@@ -229,6 +233,7 @@ namespace quantBacktest
             Vector weights;
             Matrix inverse;
             Matrix expansion;
+            Matrix centre;
             Vector factors;
             Vector residuals;
             Vector leverage;
@@ -278,6 +283,7 @@ namespace quantBacktest
             }
             const Eigen::Index n = idx(kept.size());
             c.expansion = d.expansion;
+            c.centre = d.centre;
             if (n <= c.expansion.cols())
             {
                 throw Error("there are not more assets than factors" + at);
@@ -545,9 +551,104 @@ namespace quantBacktest
             }
         }
 
-        /// `sections` are the cross-sections of the lookback, oldest first.
-        FactorRiskModel estimate(const FactorMarket &market, Index industries, std::span<const CrossSection> sections, Index as_of,
-                                 const FactorRiskConfig &config)
+        /// Squared returns of one period over their variance forecast the period
+        /// before: the mean over the factors, and over the assets by market
+        /// value.
+        struct RegimeRatio
+        {
+            Real factor = 0.0;
+            Real specific = 0.0;
+        };
+
+        /// `sections` ends with the period judged; the forecast reads the
+        /// `lookback` periods before it.
+        RegimeRatio regime_ratio(std::span<const CrossSection> sections, Index assets, const FactorRiskConfig &config)
+        {
+            const CrossSection &now = sections.back();
+            const std::span<const CrossSection> past = sections.first(sections.size() - 1);
+            const Vector factorWeights = decay_weights(past.size(), config.volatility_half_life);
+            const Vector specificWeights = decay_weights(past.size(), config.specific_half_life);
+            Vector factors = Vector::Zero(now.factors.size());
+            Vector residuals = Vector::Zero(idx(assets));
+            Vector total = Vector::Zero(idx(assets));
+            Vector leverage = Vector::Zero(idx(assets));
+            std::vector<Index> observations(assets, 0);
+            for (Index t = 0; t < past.size(); ++t)
+            {
+                // Under the industry constraint of the period judged, as the
+                // covariance of a model is under that of its date.
+                factors += factorWeights(idx(t)) * (now.centre * past[t].factors).cwiseAbs2();
+                for (Index a = 0; a < past[t].assets.size(); ++a)
+                {
+                    const Index i = past[t].assets[a];
+                    const Real u = past[t].residuals(idx(a));
+                    residuals(idx(i)) += specificWeights(idx(t)) * u * u;
+                    total(idx(i)) += specificWeights(idx(t));
+                    leverage(idx(i)) += past[t].leverage(idx(a));
+                    ++observations[i];
+                }
+            }
+            RegimeRatio out;
+            Index counted = 0;
+            for (Eigen::Index k = 0; k < factors.size(); ++k)
+            {
+                if (factors(k) > 0.0)
+                {
+                    out.factor += now.factors(k) * now.factors(k) / factors(k);
+                    ++counted;
+                }
+            }
+            Real equity = 0.0;
+            for (Index a = 0; a < now.assets.size(); ++a)
+            {
+                const Index i = now.assets[a];
+                // An asset that made its industry has no residual to compare
+                // with: the model refuses it at the same leverage.
+                if (observations[i] >= config.minimum_observations && residuals(idx(i)) > 0.0 &&
+                    leverage(idx(i)) < 0.5 * static_cast<Real>(observations[i]))
+                {
+                    const Real u = now.residuals(idx(a));
+                    // The regression weights are the roots of the market values.
+                    const Real value = now.weights(idx(a)) * now.weights(idx(a));
+                    out.specific += value * u * u * total(idx(i)) / residuals(idx(i));
+                    equity += value;
+                }
+            }
+            if (counted == 0 || !(equity > 0.0))
+            {
+                throw Error("no factor or no asset has a past variance to compare with what followed: the volatility regime cannot be read");
+            }
+            out.factor /= static_cast<Real>(counted);
+            out.specific /= equity;
+            return out;
+        }
+
+        /// The volatility multipliers of the last of `ratios`.
+        void adjust_to_regime(std::span<const RegimeRatio> ratios, Real halfLife, FactorRiskModel &model)
+        {
+            const Vector weights = decay_weights(ratios.size(), halfLife);
+            RegimeRatio mean;
+            for (Index t = 0; t < ratios.size(); ++t)
+            {
+                mean.factor += weights(idx(t)) * ratios[t].factor;
+                mean.specific += weights(idx(t)) * ratios[t].specific;
+            }
+            model.factor_multiplier = std::sqrt(mean.factor);
+            model.specific_multiplier = std::sqrt(mean.specific);
+            for (Real &x : model.factor_covariance)
+            {
+                x *= mean.factor;
+            }
+            for (Real &x : model.specific_volatility)
+            {
+                x *= model.specific_multiplier;
+            }
+        }
+
+        /// `sections` are the cross-sections of the lookback, oldest first, and
+        /// `ratios` those of the regime lookback.
+        FactorRiskModel estimate(const FactorMarket &market, Index industries, std::span<const CrossSection> sections,
+                                 std::span<const RegimeRatio> ratios, Index as_of, const FactorRiskConfig &config)
         {
             const Index assets = market.returns.cols();
             const Index periods = sections.size();
@@ -646,16 +747,21 @@ namespace quantBacktest
                 }
             }
             fill_structural(d, industries, model);
+            if (!ratios.empty())
+            {
+                adjust_to_regime(ratios, config.regime_half_life, model);
+            }
             return model;
         }
 
-        void check_history(Index as_of, Index lookback)
+        void check_history(Index as_of, const FactorRiskConfig &config)
         {
             // The oldest cross-section needs the exposures of the row before.
-            if (as_of < lookback)
+            if (as_of < config.lookback || as_of - config.lookback < config.regime_lookback)
             {
-                throw Error("the lookback of " + std::to_string(lookback) + " periods starts before the data: the first possible forecast is at row " +
-                            std::to_string(lookback));
+                throw Error("the lookback of " + std::to_string(config.lookback) + " periods" +
+                            (config.regime_lookback > 0 ? ", after the " + std::to_string(config.regime_lookback) + " of the volatility regime," : "") +
+                            " starts before the data: the first possible forecast is at row " + std::to_string(config.first_forecast()));
             }
         }
 
@@ -686,7 +792,7 @@ namespace quantBacktest
         }
         validate(data);
         validate(config);
-        check_history(as_of, config.lookback);
+        check_history(as_of, config);
         // What comes after the date is cut before anything is read: an
         // industry that appears later would otherwise change the factors.
         FactorMarket market = data;
@@ -695,14 +801,21 @@ namespace quantBacktest
         market.market_equity = data.market_equity.first_rows(as_of + 1);
         market.industries = data.industries.empty() ? data.industries : data.industries.first(cells);
         market.styles = data.styles.first(cells * data.style_count);
-        const Index industries = industry_count(market, as_of - config.lookback, as_of);
+        const Index read = config.first_forecast();
+        const Index industries = industry_count(market, as_of - read, as_of);
         std::vector<CrossSection> sections;
-        sections.reserve(config.lookback);
-        for (Index row = as_of + 1 - config.lookback; row <= as_of; ++row)
+        sections.reserve(read);
+        for (Index row = as_of + 1 - read; row <= as_of; ++row)
         {
             sections.push_back(cross_section(market, row, industries));
         }
-        return estimate(market, industries, sections, as_of, config);
+        const std::span<const CrossSection> all(sections);
+        std::vector<RegimeRatio> ratios(config.regime_lookback);
+        for (Index t = 0; t < ratios.size(); ++t)
+        {
+            ratios[t] = regime_ratio(all.subspan(t, config.lookback + 1), market.returns.cols(), config);
+        }
+        return estimate(market, industries, all.last(config.lookback), ratios, as_of, config);
     }
 
     PortfolioRisk portfolio_risk(const FactorRiskModel &model, std::span<const Real> weights)
@@ -850,7 +963,7 @@ namespace quantBacktest
         {
             throw Error("the horizon must be at least one period");
         }
-        check_history(config.first, config.model.lookback);
+        check_history(config.first, config.model);
 
         FactorRiskBacktest out;
         for (Index row = config.first; row + config.horizon < rows; row += config.horizon)
@@ -867,20 +980,28 @@ namespace quantBacktest
         out.realized.assign(forecasts * out.portfolios, kNaN);
         out.optimized.assign(forecasts * alphas.count * assets, 0.0);
 
-        const Index industries = industry_count(market, config.first - config.model.lookback, out.as_of.back());
+        const Index industries = industry_count(market, config.first - config.model.first_forecast(), out.as_of.back());
         const Index threads = std::max<Index>(config.threads, 1);
-        const Index oldest = config.first + 1 - config.model.lookback;
+        const Index oldest = config.first + 1 - config.model.first_forecast();
         std::vector<CrossSection> sections(out.as_of.back() + 1 - oldest);
         RunControl quiet;
         quiet.cancel = control.cancel;
         parallel_for(sections.size(), threads, quiet, [&](Index s)
                      { sections[s] = cross_section(market, oldest + s, industries); });
+        // The ratio of a period does not depend on the date of the model.
+        const std::span<const CrossSection> all(sections);
+        std::vector<RegimeRatio> ratios(config.model.regime_lookback > 0 ? sections.size() - config.model.lookback : 0);
+        parallel_for(ratios.size(), threads, quiet, [&](Index t)
+                     { ratios[t] = regime_ratio(all.subspan(t, config.model.lookback + 1), assets, config.model); });
 
         parallel_for(forecasts, threads, control, [&](Index f)
                      {
             const Index row = out.as_of[f];
-            const std::span<const CrossSection> window(sections.data() + (row + 1 - config.model.lookback - oldest), config.model.lookback);
-            const FactorRiskModel model = estimate(market, industries, window, row, config.model);
+            const Index end = row + 1 - oldest;
+            const std::span<const CrossSection> window = all.subspan(end - config.model.lookback, config.model.lookback);
+            const std::span<const RegimeRatio> regime =
+                ratios.empty() ? std::span<const RegimeRatio>() : std::span<const RegimeRatio>(ratios).subspan(end - config.model.first_forecast(), config.model.regime_lookback);
+            const FactorRiskModel model = estimate(market, industries, window, regime, row, config.model);
             for (Index p = 0; p < out.portfolios; ++p)
             {
                 std::span<const Real> weights;
