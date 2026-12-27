@@ -1418,7 +1418,7 @@ namespace quantBacktest
         AllocationStrategy strict(config);
         EXPECT_THROW(run_backtest(data, strict, backtest(&cost)), Error);
 
-        config.idle_without_assets = true;
+        config.idle_without_portfolio = true;
         const auto check = [&](const BacktestResult &run, Index delay)
         {
             for (Index t = 0; t < m.days; ++t)
@@ -1464,7 +1464,7 @@ namespace quantBacktest
         config.lookback = 20;
         config.rebalancing = every_n_days(10);
         config.rebalancing.realized_scaling = RealizedScaling{0.03, 63, 1, false, 1.0};
-        config.idle_without_assets = true;
+        config.idle_without_portfolio = true;
         BacktestConfig run = backtest();
         run.data_already_checked = true;
         const auto shares = [&]
@@ -1501,7 +1501,7 @@ namespace quantBacktest
         AllocationConfig config = allocation(AllocationMethod::EqualWeight);
         config.lookback = 20;
         config.rebalancing = every_n_days(10);
-        config.idle_without_assets = true;
+        config.idle_without_portfolio = true;
         BacktestConfig run = backtest();
         run.data_already_checked = true;
         AllocationStrategy strategy(config);
@@ -1510,6 +1510,71 @@ namespace quantBacktest
         // The window of day 100 still holds days without a quote.
         EXPECT_EQ(result.shares[m.at(102, 0)], 0.0);
         EXPECT_NE(result.shares[m.at(125, 0)], 0.0);
+    }
+
+    // Issue #111: with fewer assets than the risk-contribution cap allows, the
+    // comparison holds nothing, on a rebalancing day as on a trigger, and
+    // starts again when there are enough. A strategy still stops.
+    TEST(ComparedRuns, EqualWeightHoldsNothingWithTooFewAssetsForTheRiskCap)
+    {
+        const testing::SyntheticMarket m = testing::makeMarket(300, 6, 42);
+        std::vector<std::uint8_t> members(m.days * m.assets, 1);
+        const auto enough = [](Index t)
+        { return t >= 80 && t < 155; };
+        for (Index t = 0; t < m.days; ++t)
+        {
+            for (Index i = 3; i < m.assets; ++i)
+            {
+                members[m.at(t, i)] = enough(t) ? 1 : 0;
+            }
+        }
+        MarketData data = m.data();
+        data.universe = members;
+        AllocationConfig config = allocation(AllocationMethod::EqualWeight);
+        config.lookback = 20;
+        config.rebalancing = every_n_days(50);
+        config.rebalancing.volatility = VolatilityModel{VolatilityEstimator::Window, 20, 0.0};
+        config.rebalancing.risk_contribution_cap = RiskContributionCap{0.30, 0.0, CapAction::Redistribute};
+        for (const bool drift : {false, true})
+        {
+            config.idle_without_portfolio = false;
+            config.rebalancing.drift.reset();
+            if (drift)
+            {
+                config.rebalancing.drift = DriftBand{};
+                config.rebalancing.drift->absolute = 1e-6;
+                config.rebalancing.drift->action = DriftAction::ToTarget;
+            }
+            AllocationStrategy strict(config);
+            EXPECT_THROW(run_backtest(data, strict, backtest()), Error);
+            config.idle_without_portfolio = true;
+            AllocationStrategy strategy(config);
+            const BacktestResult run = run_backtest(data, strategy, backtest());
+            for (Index t = 0; t < m.days; ++t)
+            {
+                // Built on day 100. Without the drift, sold on day 200; with
+                // it, on the first trigger after day 155.
+                const bool holds = t > 100 && t <= (drift ? 155 : 200);
+                if (drift && t > 155 && t < 162)
+                {
+                    continue;
+                }
+                EXPECT_EQ(run.shares[m.at(t, 0)] != 0.0, holds) << t;
+            }
+        }
+    }
+
+    // As many assets as the cap needs, and no more: the only portfolio that
+    // respects it is the one of equal risk contributions.
+    TEST(ComparedRuns, TheRiskCapAtItsLimitDoesNotStopTheRun)
+    {
+        const testing::SyntheticMarket m = testing::makeMarket(300, 4, 43);
+        AllocationConfig config = allocation(AllocationMethod::RiskParity);
+        config.lookback = 60;
+        config.rebalancing = every_n_days(20);
+        config.rebalancing.volatility = VolatilityModel{VolatilityEstimator::Window, 60, 0.0};
+        config.rebalancing.risk_contribution_cap = RiskContributionCap{0.25, 0.1, CapAction::Redistribute};
+        EXPECT_NO_THROW(run_with_comparisons(m.data(), config, backtest()));
     }
 
     // Finding 13: the comparison points come with the strategy, on the same

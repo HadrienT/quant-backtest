@@ -17,6 +17,8 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace quantBacktest
@@ -539,6 +541,178 @@ namespace quantBacktest
         AllocationStrategy cash(equalWeight(policy));
         ASSERT_NO_THROW(run_backtest(six.data(), cash, backtest()));
         EXPECT_LT(total(cash.history().front().weights), 1.0);
+    }
+
+    // ---- An asset that leaves the universe between two estimations ----
+
+    namespace
+    {
+
+        // Every asset is a member, except the first one from day `out` to day
+        // `back` (excluded).
+        std::vector<std::uint8_t> firstAssetLeaves(const testing::SyntheticMarket &m, Index out, Index back)
+        {
+            std::vector<std::uint8_t> members(m.days * m.assets, 1);
+            for (Index t = out; t < back; ++t)
+            {
+                members[m.at(t, 0)] = 0;
+            }
+            return members;
+        }
+
+    } // namespace
+
+    // Issue #110. Whatever the trigger, a decision never asks for a part of
+    // an asset outside the universe: it sells it, or leaves it as it is, and
+    // the asset comes back at the next estimation only.
+    TEST(RebalanceUniverse, ATriggerSellsWhatLeftTheUniverseOrLeavesIt)
+    {
+        testing::SyntheticMarket m = testing::makeMarket(400, 6, 63);
+        volatilityJump(m, 0, 130, 4.0);
+        const std::vector<std::uint8_t> members = firstAssetLeaves(m, 110, 200);
+        MarketData data = m.data();
+        data.universe = members;
+
+        std::vector<std::pair<std::string, RebalancePolicy>> cases;
+        const RebalancePolicy calendar = every_n_days(100); // days 100, 200, 300
+        const Real none = std::numeric_limits<Real>::quiet_NaN();
+        for (const DriftAction action : {DriftAction::ToTarget, DriftAction::ToBandEdge})
+        {
+            RebalancePolicy p = calendar;
+            p.drift = DriftBand{0.005, none, action};
+            cases.emplace_back(action == DriftAction::ToTarget ? "drift to target" : "drift to edge", p);
+        }
+        for (const CapAction action : {CapAction::ToCash, CapAction::Redistribute})
+        {
+            const std::string where = action == CapAction::ToCash ? " to cash" : " redistributed";
+            RebalancePolicy p = calendar;
+            p.volatility = VolatilityModel{VolatilityEstimator::Ewma, 40, 0.94};
+            p.volatility_cap = VolatilityCap{0.30, 0.05, action};
+            cases.emplace_back("volatility cap" + where, p);
+            p.volatility_cap.reset();
+            p.risk_contribution_cap = RiskContributionCap{0.30, 0.05, action};
+            cases.emplace_back("risk contribution" + where, p);
+            p.drift = DriftBand{0.005, none, DriftAction::ToTarget};
+            cases.emplace_back("risk contribution and drift" + where, p);
+        }
+        RebalancePolicy target = calendar;
+        target.volatility = window(40);
+        target.volatility_target = VolatilityTarget{0.10, 0.05, 1.0};
+        cases.emplace_back("volatility target", target);
+
+        for (const auto &[name, policy] : cases)
+        {
+            SCOPED_TRACE(name);
+            Spy spy(equalWeight(policy));
+            BacktestConfig run = backtest();
+            run.data_already_checked = true;
+            ASSERT_NO_THROW(run_backtest(data, spy, run));
+            Index sales = 0;
+            for (const AllocationRecord &r : spy.inner.history())
+            {
+                const Index t = dayOf(m, r.date);
+                if (t < 110 || t >= 200)
+                {
+                    continue;
+                }
+                EXPECT_TRUE(std::isnan(r.weights[0]) || r.weights[0] == 0.0) << t;
+                sales += r.weights[0] == 0.0 && spy.held[t][0] != 0.0;
+            }
+            EXPECT_EQ(sales, 1u);
+            EXPECT_NE(spy.held[109][0], 0.0);
+            EXPECT_EQ(spy.held[199][0], 0.0);
+            // Back in the universe on the calendar of day 200.
+            EXPECT_NE(spy.held[202][0], 0.0);
+        }
+    }
+
+    // An asset that no rule moves stays as it is: a run that was possible
+    // before issue #110 has not changed.
+    TEST(RebalanceUniverse, AnAssetOutsideThatNoRuleMovesIsNotTraded)
+    {
+        testing::SyntheticMarket m = testing::makeMarket(200, 6, 64);
+        volatilityJump(m, 1, 120, 5.0);
+        const std::vector<std::uint8_t> members = firstAssetLeaves(m, 110, 200);
+        MarketData data = m.data();
+        data.universe = members;
+        RebalancePolicy policy = every_n_days(100);
+        policy.volatility = VolatilityModel{VolatilityEstimator::Ewma, 40, 0.94};
+        policy.volatility_cap = VolatilityCap{0.60, 0.1, CapAction::Redistribute};
+        Spy spy(equalWeight(policy));
+        BacktestConfig run = backtest();
+        run.data_already_checked = true;
+        run_backtest(data, spy, run);
+        Index partial = 0;
+        for (const AllocationRecord &r : spy.inner.history())
+        {
+            if (dayOf(m, r.date) > 110)
+            {
+                ++partial;
+                EXPECT_TRUE(std::isnan(r.weights[0]));
+                // The weight taken from the second goes to the other four.
+                EXPECT_GT(r.weights[2], spy.held[dayOf(m, r.date)][2]);
+            }
+        }
+        EXPECT_GT(partial, 0u);
+        EXPECT_NE(spy.held.back()[0], 0.0);
+    }
+
+    // A change below the minimum trade is no trade, outside the universe as
+    // inside: the asset is not sold for it.
+    TEST(RebalanceUniverse, AChangeBelowTheMinimumTradeDoesNotSell)
+    {
+        testing::SyntheticMarket m = testing::makeMarket(200, 6, 66);
+        volatilityJump(m, 1, 105, 6.0);
+        const std::vector<std::uint8_t> members = firstAssetLeaves(m, 110, 200);
+        MarketData data = m.data();
+        data.universe = members;
+        BacktestConfig run = backtest();
+        run.data_already_checked = true;
+        for (const DriftAction action : {DriftAction::ToTarget, DriftAction::ToBandEdge})
+        {
+            RebalancePolicy policy = every_n_days(100);
+            policy.drift = DriftBand{0.03, std::numeric_limits<Real>::quiet_NaN(), action};
+            policy.min_trade = 0.025;
+            Spy spy(equalWeight(policy));
+            run_backtest(data, spy, run);
+            Index later = 0;
+            for (const AllocationRecord &r : spy.inner.history())
+            {
+                const Index t = dayOf(m, r.date);
+                if (t >= 110 && !hasCause(r, RebalanceCause::Drift, 0))
+                {
+                    ++later;
+                    EXPECT_TRUE(std::isnan(r.weights[0]) || std::abs(spy.held[t][0] - 1.0 / 6.0) >= 0.025) << t;
+                }
+            }
+            EXPECT_GT(later, 0u);
+            EXPECT_NE(spy.held[112][0], 0.0);
+        }
+    }
+
+    // Sold by a trigger, the asset is not bought back by the next one, even
+    // when it is a member again: its weight waits in cash for an estimation.
+    TEST(RebalanceUniverse, WhatWasSoldWaitsForTheNextEstimation)
+    {
+        const testing::SyntheticMarket m = testing::makeMarket(260, 6, 65);
+        const std::vector<std::uint8_t> members = firstAssetLeaves(m, 110, 130);
+        MarketData data = m.data();
+        data.universe = members;
+        for (const DriftAction action : {DriftAction::ToTarget, DriftAction::ToBandEdge})
+        {
+            RebalancePolicy policy = every_n_days(100);
+            policy.drift = DriftBand{0.003, std::numeric_limits<Real>::quiet_NaN(), action};
+            Spy spy(equalWeight(policy));
+            run_backtest(data, spy, backtest());
+            Index later = 0;
+            for (Index t = 130; t < 200; ++t)
+            {
+                later += spy.decided[t] ? 1 : 0;
+                EXPECT_EQ(spy.held[t][0], 0.0) << t;
+            }
+            EXPECT_GT(later, 0u);
+            EXPECT_NE(spy.held[202][0], 0.0);
+        }
     }
 
     // ---- Volatility target ----
