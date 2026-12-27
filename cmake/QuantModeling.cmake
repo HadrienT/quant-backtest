@@ -4,7 +4,7 @@
 # GIT_TAG is a commit SHA, never a branch: the same commit of this repository
 # always builds against the same pricing. Bumping it is a pull request of its
 # own, which reruns the hedging tests (docs/contract.md, section 2).
-set(QB_QUANTMODELING_SHA "c0d3a9c302a352c32a357440594103e0d150012b")
+set(QB_QUANTMODELING_SHA "5143f5008217be8c31af0c7449c347d4760e53dd")
 
 include(FetchContent)
 
