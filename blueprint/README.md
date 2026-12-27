@@ -161,7 +161,7 @@ graph LR
 | B16 | Costs and capacity | #38 | [`wp/B16-costs-capacity.md`](wp/B16-costs-capacity.md) | Capacity curve (net Sharpe against capital, square-root impact), break-even capital, trading rules that cut costs (buy/hold spread), borrow cost from data |
 | B17 | Data biases | #9 | delivered (ADR-021) | Delisting returns once the data exists, fundamentals read at their filing date, liquidity filters as script operators |
 | B18 | Listed option strategies on historical chains | #15 | [`wp/B18-option-strategies.md`](wp/B18-option-strategies.md) | Option book accounting, put-write and buy-write against the Cboe benchmarks, delta-hedged options, costs as a share of the quoted spread |
-| B19 | Pairs and residual statistical arbitrage | #61 | [ADR-022](decisions.md), **proposed** | The state of a position opened at one threshold and closed at another; `pairs_distance` (Gatev, Goetzmann & Rouwenhorst 2006), then `stat_arb_residual` (Avellaneda & Lee 2010) |
+| B19 | Pairs and residual statistical arbitrage | #61 | delivered ([ADR-022](decisions.md); [ADR-026](decisions.md), **proposed**) | The state of a position opened at one threshold and closed at another; `pairs_distance` (Gatev, Goetzmann & Rouwenhorst 2006), then `stat_arb_residual` (Avellaneda & Lee 2010) |
 
 **B13**. Accepted when: a quantile long-short portfolio on a synthetic signal has weights that sum
 to zero and gross exposure equal to the declared one; a beta-neutral portfolio has an ex-ante beta
@@ -232,8 +232,8 @@ graph TD
 How to read it:
 
 - **B9 to B16 are delivered ([`wp/B16-costs-capacity.md`](wp/B16-costs-capacity.md); the borrow fees on real data wait for HadrienT/data-ingest#91).** Pairs and residual statistical arbitrage, taken out of
-  B12, are B19 (issue #61): ADR-022, on state in the language, is proposed and waits for the maintainer;
-  `pairs_distance` is written from it, `stat_arb_residual` is not.
+  B12, are B19 (issue #61): ADR-022, on state in the language, is accepted, and ADR-026, on the residuals, is
+  proposed and waits for the maintainer. Both strategies are written.
 - **B11 is the keystone** of the natural-language path. The assistant, the read-back, the
   promotion and the live decision all go through the script.
 - **B12 needs data that partly exists**: prices, `sec_fundamentals` with its `filed` date, and the

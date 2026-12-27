@@ -237,6 +237,16 @@ quantity   = NUMBER , [ "%" | "bp" | "d" | "m" | "y" ] ;
              "                         end=next_rebalancing, first=fixed_share, outside=close, shared=reset)\n",
              "45160dac535766452e61e076c07efc83ea704d143ffd4e0a7b01f4349ed60707",
              true},
+            {"Residual statistical arbitrage as Avellaneda and Lee test it on sector ETFs: each day, regress the last sixty daily returns of "
+             "each stock on those of the ETF of its sector, keep the residuals that revert in less than thirty days, buy a stock whose centered "
+             "s-score is under -1.25 until it is above -0.5, short one above 1.25 until it is under 0.75, each at 2% against its ETF.",
+             "strategy \"Residuals on sector ETFs, Avellaneda and Lee\"\n"
+             "universe all\n"
+             "schedule rebalance none, execute next_close\n"
+             "portfolio stat_arb_residual(sectors=sector, hedges=sector_etf, window=60d, reversion=30d, open_long=1.25, close_long=0.5,\n"
+             "                            open_short=1.25, close_short=0.75, mean=centered, hedge=opening, size=2%)\n",
+             "bfa4195bb40bc5f29694562ef1c2b9adc3eb3818df13c68073b52f61c0ff86cf",
+             true},
         };
         return entries;
     }
