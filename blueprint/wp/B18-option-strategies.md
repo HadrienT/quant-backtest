@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | In progress: design accepted on 2026-12-21 (section 5); lots 1 and 2 delivered (`option_strategy()` from a specification or a script); lots 3 and 4 wait for data (§5.8) |
+| **Status** | In progress: design accepted on 2026-12-21 (section 5); lots 1 and 2 delivered (`option_strategy()` from a specification or a script); lot 3 is written and tested on synthetic data (section 6), its run on the real chains and the threshold remain; lot 4 is to do (§5.8) |
 | **Depends on** | B6 (delivered), B10 (expiries, multipliers); option chains in Postgres (`data-ingest`); references of AgenticEnv#118 |
 | **Decision** | [ADR-017](../decisions.md#adr-017--listed-option-strategies-live-in-hedging) |
 | **Continues** | #15 ("Hedging backtest: what B6 leaves out", historical surfaces) |
@@ -161,11 +161,12 @@ costs fill(half_spread=50%)
   **calendar** days (the `d` unit of the language counts trading days, so the design's `30d` was
   replaced). **Strike**: `strike=atm`, `atm_below`, `atm_above`, `moneyness` with `value=95%`, or
   `delta` with `value=-0.25` and `within=0.05`; a value given to a rule that takes none is an error.
-- `size` is `collateral(x%)` (short puts only), `notional(x%)` or `contracts(n)`.
+- `size` is `collateral(x%)` or `collateral_with_premium(x%)` (short puts only), `covered(x%)` (short
+  calls only), `notional(x%)` or `contracts(n)`.
 - `hedge delta(daily | weekly)` parses and is refused until lot 4.
 - `costs` is exactly one `fill(half_spread=x%)`, which has **no default** (§5.10, decision 2); the
   costs of a script over assets are refused there, and `fill` is refused in a script over assets.
-- A short call is refused until the buy-write of lot 3.
+- A short call is written against the underlying it is on: `size covered(x%)`, no other size (lot 3).
 - The canonical form of a script over options has its own keys (`contract`, `costs`, `hedge`,
   `language`, `schedule`, `side`, `size`, `title`, `underlying`): the canonical forms and fingerprints
   of the scripts over assets are unchanged, so the language version stays 2.
@@ -210,3 +211,57 @@ vol is enough while the book holds a few liquid contracts) are out as well.
    in the knowledge base.
 3. Lots 1 to 4 cover European cash-settled index options only; ETFs come in lot 5.
 4. A model mark may be at most 5 trading days old by default; the limit is declared and printed.
+
+## 6. Lot 3: put-write and buy-write against PUT and BXM
+
+### 6.1 The rules of the indices, read in the methodologies
+
+Read on 2026-12-28 in Cboe's *S&P 500 PutWrite Indices Methodology* (version 3.1, September 21, 2026)
+and *BuyWrite Indices Methodology*, on `cdn.cboe.com`. Their notice forbids storing them in a
+retrieval system, so they are cited, not kept (AgenticEnv#118).
+
+| | PUT | BXM | Our scripts |
+|---|---|---|---|
+| Roll day | third Friday, or the business day before a holiday | same | same |
+| Old option | settled at the special opening quotation | same | same |
+| Strike | highest listed at most the last index value before 11:00 | lowest listed at least that value | same rule, **on the close** |
+| Sale | volume-weighted price, 11:30 to 12:00 | same, 11:30 to 13:30 since 2010-11-19 | **at the close**, at the mid less a declared share of the half-spread |
+| Size | N = M / (K / (1 + R) − P): the premium and the interest complete the collateral | one call per unit of the index; premium and dividends reinvested | `collateral_with_premium(100%)`, `covered(100%)` |
+| Mark | average of the last bid and ask before 16:00 | same | mid; 17:15 quotes from ThetaData |
+| Cash | one- and three-month bills, at the bank discount rate | none | the 13-week bill only |
+| Dividends | none | reinvested every day in the covered portfolio | paid in cash, reinvested at the next roll |
+
+`collateral(100%)` of lot 1 was described as the PutWrite rule; it is not: it leaves the premium out
+of the collateral and so writes about 2 % fewer puts at the usual levels of volatility and rates. It is
+kept as it was, and `collateral_with_premium` is the index's rule (equations 6 and 8).
+
+### 6.2 What was added
+
+- **Engine**: `SizeRule::CollateralWithPremium` and `SizeRule::Covered`. A covered call holds
+  multiplier units of the underlying per contract, bought and sold at its close at no cost (the
+  indices pay none), with a journal line `underlying_traded` for each trade. Its dividends are an
+  input (`dividend`, required, zeros included): a buy-write without them would be a price return.
+- **Script**: the two sizes; a short call takes `covered` and nothing else.
+- **`scripts/cboe_benchmark.py`**: reads five CSV files, runs both scripts at 0, 50 and 100 % of the
+  half-spread and prints the tracking error and the mean difference per year with their bootstrap
+  intervals, by day and by roll period, the difference on roll days and on the others, and by year.
+  `tests/python/test_cboe_benchmark.py` runs it on a simulated market against the two indices rebuilt
+  from Cboe's formulas with everything at the close.
+
+### 6.3 What will make the difference on real data
+
+- **The roll day**: the option is sold hours after the index sells its own, sometimes at another
+  strike. That gap is reported on its own line; end-of-day chains cannot remove it.
+- **Months without a run**: OptionsDX does not tell the AM monthly from the PM weekly for ten expiries of
+  2010-2023 (data-ingest, `chain_history_optionsdx.py`). Their roll periods are left out and the run
+  is cut there, never filled.
+- **Quotes that break parity** beyond their spreads are withdrawn before the run, by the script and not
+  by the engine, and counted: the position is then marked by the model, within its age limit.
+- **ThetaData's quotes are of 17:15**, the index's marks of 16:00: noise that reverses the next day, in
+  the daily tracking error and not in the one by roll period.
+
+### 6.4 What remains
+
+The run on the real chains, once `options.chain_history_iv_expiries` is recomputed; then the measured
+tracking error here, and the threshold of the acceptance criterion (section 4), a decision of the
+maintainer.

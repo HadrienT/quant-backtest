@@ -125,7 +125,9 @@ awaits data (issue #15). **B18 is in progress** (ADR-017,
 options over a historical chain (marks at the mid or at the model, fills at a declared fraction of
 the half-spread, collateral, cash settlement, parity checks); lot 2 gives the script lines
 (`underlying`, `options`, `size`, `hedge`, `costs fill`), which `run_strategy` refuses and
-`option_strategy(script=...)` runs.
+`option_strategy(script=...)` runs; lot 3 (§6) adds the covered call (`size covered`) and the size rule of the
+Cboe PUT index, and `scripts/cboe_benchmark.py`, which measures both against PUT and BXM: its run on
+real chains is not done.
 
 The accounting engine can sell short (`allow_short`, with a provided borrow rate), round to whole
 lots (`whole_shares`) and charge a square-root market impact. **B17 is delivered** (ADR-021): with
@@ -209,6 +211,7 @@ Boundary rules:
 | `python scripts/option_hedge_table.py --threads 16` | Prints the table of hedges with options of `docs/companion.md` §11.3 (needs the wheel; about two minutes) |
 | `python scripts/factor_risk_bias_table.py --threads 4` | Prints the tables of ADR-025 (needs the wheel; about six minutes on 4 cores) |
 | `python scripts/hedging_worlds_table.py lives --threads 16` | Prints the tables of `docs/companion.md` §11.5 on jumps and local volatility; `buckets` instead of `lives` for the error by moneyness and time left (needs the wheel; about 15 minutes each on 4 threads, `--worlds` picks one) |
+| `python scripts/cboe_benchmark.py DIR` | Tracking error of the put-write and buy-write scripts against the Cboe PUT and BXM indices, from CSV exports of `data-ingest` (needs the wheel; the files are described in its docstring) |
 | `scripts/build_wheel.sh` | `quantbacktest` wheel in `dist/` |
 | `pytest` | Python tests, on the wheel installed in the current environment (`pip install dist/*.whl pytest`) |
 | `pre-commit run --all-files` | `clang-format` 18 and `black` |

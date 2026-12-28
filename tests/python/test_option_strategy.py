@@ -175,6 +175,57 @@ def test_a_script_runs_as_its_spec_does():
     assert by_script["journal"]["event"] == by_spec["journal"]["event"]
 
 
+BUY_WRITE_SCRIPT = """strategy "Buy-write"
+underlying SPX
+schedule roll at_expiry
+options short call(expiry=first_after, days=0, strike=atm_above)
+size covered(100%)
+costs fill(half_spread=0%)
+"""
+
+
+def test_a_covered_call_adds_up_with_its_underlying_and_dividends():
+    underlying, chain, terms, settlements = _market()
+    with pytest.raises(qb.Error, match="give its dividends"):
+        qb.option_strategy(
+            underlying, chain, terms, settlements, script=BUY_WRITE_SCRIPT
+        )
+    underlying["dividend"] = np.full(len(underlying["dates"]), 0.01)
+    result = qb.option_strategy(
+        underlying, chain, terms, settlements, script=BUY_WRITE_SCRIPT
+    )
+    parts = dict(result["pnl_parts"])
+    costs = parts.pop("costs")
+    assert parts["dividends"] > 0.0 and parts["underlying_moves"] != 0.0
+    assert result["equity"][-1] - 1e6 == pytest.approx(
+        sum(parts.values()) - costs, abs=1e-6
+    )
+    np.testing.assert_allclose(
+        result["equity"],
+        result["cash"] + result["options_value"] + result["underlying_value"],
+        atol=1e-6,
+    )
+    journal = result["journal"]
+    bought = [t == "underlying" for t in journal["type"]]
+    assert np.isnat(journal["expiry"]).tolist() == bought
+    assert [e == "underlying_traded" for e in journal["event"]] == bought
+    assert journal["quantity"][bought].sum() == result["underlying_quantity"][-1] > 0.0
+    by_spec = qb.option_strategy(
+        underlying,
+        chain,
+        terms,
+        settlements,
+        spec={
+            **PUT_WRITE,
+            "type": "call",
+            "strike": {"rule": "atm_above"},
+            "size": {"rule": "covered", "value": 1.0},
+            "half_spread_fraction": 0.0,
+        },
+    )
+    np.testing.assert_array_equal(by_spec["equity"], result["equity"])
+
+
 def test_the_script_tools_read_a_script_over_options():
     checked = qb.validate_strategy(PUT_WRITE_SCRIPT)
     assert checked["ok"], checked

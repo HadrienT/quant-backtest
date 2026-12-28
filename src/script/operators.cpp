@@ -752,7 +752,15 @@ namespace quantBacktest::script
                 optionContract("call", "a listed call of the underlying").delivered("B18"),
                 optionContract("straddle", "a put and a call of the same expiry and strike").later("B18, lot 4", "#15"),
                 O("collateral", Context::Size, "options", Type::Number, "short puts whose strike x multiplier x contracts is a share of equity, held in cash")
-                    .with(params({std::move(P("share", Type::Fraction, "the share of equity held as collateral, 100% for the Cboe PutWrite rule").above(0.0).atMost(1.0))}))
+                    .with(params({std::move(P("share", Type::Fraction, "the share of equity held as collateral").above(0.0).atMost(1.0))}))
+                    .delivered("B18"),
+                O("collateral_with_premium", Context::Size, "options", Type::Number, "short puts whose discounted strike x multiplier x contracts is covered by a share of equity and the premium received")
+                    .with(params({std::move(P("share", Type::Fraction, "the share of equity behind the puts, 100% for the Cboe PutWrite rule").above(0.0).atMost(1.0))}))
+                    .reference("Cboe S&P 500 PutWrite Indices Methodology, section 3.2")
+                    .delivered("B18"),
+                O("covered", Context::Size, "options", Type::Number, "short calls, each covered by the units of the underlying it is written on")
+                    .with(params({std::move(P("share", Type::Fraction, "the share of equity in the covered position, 100% for the Cboe BuyWrite rule").above(0.0).atMost(1.0))}))
+                    .reference("Cboe BuyWrite Indices Methodology, section 3.1")
                     .delivered("B18"),
                 O("notional", Context::Size, "options", Type::Number, "contracts whose underlying close x multiplier x contracts is a share of equity")
                     .with(params({std::move(P("share", Type::Fraction, "the share of equity").above(0.0))}))

@@ -29,6 +29,7 @@ namespace
         std::vector<Date> dates;
         std::vector<Real> close;
         std::vector<Real> cash_rate;
+        std::vector<Real> dividend;
 
         std::vector<Date> qdate, qexpiry;
         std::vector<std::uint8_t> qcall;
@@ -40,7 +41,7 @@ namespace
         std::vector<Date> sexpiry;
         std::vector<Real> svalue;
 
-        OptionUnderlying underlying() const { return {dates, close, cash_rate}; }
+        OptionUnderlying underlying() const { return {dates, close, cash_rate, dividend}; }
         OptionChain chain() const { return {qdate, qexpiry, qcall, qstrike, qbid, qask}; }
         ExpiryTerms terms() const { return {tdate, texpiry, tforward, tdiscount}; }
         FinalSettlements settlements() const { return {sexpiry, svalue}; }
@@ -73,6 +74,7 @@ namespace
             m.dates.push_back(day);
             m.close.push_back(spot);
             m.cash_rate.push_back(kRate / 365.0);
+            m.dividend.push_back(t % 7 == 3 ? 0.05 : 0.0);
             for (Date e : expiries)
             {
                 if (e <= day)
@@ -123,6 +125,16 @@ namespace
         s.size_rule = SizeRule::Collateral;
         s.size_value = 1.0;
         s.half_spread_fraction = 0.5;
+        return s;
+    }
+
+    OptionStrategySpec buyWrite()
+    {
+        OptionStrategySpec s = putWrite();
+        s.name = "buy-write";
+        s.is_call = true;
+        s.strike_rule = StrikeRule::AtmAbove;
+        s.size_rule = SizeRule::Covered;
         return s;
     }
 
@@ -361,6 +373,7 @@ TEST(OptionStrategy, AQuoteOffTheCalendarIsAnError)
     m.dates.erase(m.dates.begin() + 10);
     m.close.erase(m.close.begin() + 10);
     m.cash_rate.erase(m.cash_rate.begin() + 10);
+    m.dividend.erase(m.dividend.begin() + 10);
     EXPECT_THROW(runOn(m, putWrite()), Error);
 }
 
@@ -379,6 +392,135 @@ TEST(OptionStrategy, ALongCallPaysItsPremiumAndKeepsItsValue)
     EXPECT_NEAR(first.price, first.mid + 0.5 * halfSpread(first.mid), 1e-12);
     EXPECT_LT(r.premiums, 0.0);
     EXPECT_NEAR(r.equity.back() - spec.initial_equity, r.premiums + r.settlements + r.interest + r.open_value - r.costs, 1e-6);
+}
+
+TEST(OptionStrategy, ACoveredCallAddsUpAndHoldsTheUnderlyingItIsWrittenOn)
+{
+    const SyntheticChain m = makeChain();
+    const OptionStrategySpec spec = buyWrite();
+    const OptionStrategyResult r = runOn(m, spec);
+    const Real parts = r.premiums + r.settlements + r.interest + r.open_value + r.underlying_moves + r.dividends - r.costs;
+    EXPECT_NEAR(r.equity.back() - spec.initial_equity, parts, 1e-6);
+    EXPECT_GT(r.dividends, 0.0);
+    Real contracts = 0.0;
+    Real units = 0.0;
+    std::size_t line = 0;
+    for (std::size_t t = 0; t < r.dates.size(); ++t)
+    {
+        for (; line < r.journal.size() && r.journal[line].date == r.dates[t]; ++line)
+        {
+            const OptionJournalEntry &e = r.journal[line];
+            if (e.event == OptionEvent::UnderlyingTraded)
+            {
+                units += e.quantity;
+                EXPECT_DOUBLE_EQ(e.price, m.close[t]);
+            }
+            else
+                contracts = e.event == OptionEvent::Settled ? 0.0 : contracts + e.quantity;
+        }
+        // Every call has its units of the underlying, and nothing is borrowed.
+        EXPECT_DOUBLE_EQ(units, -contracts * spec.multiplier);
+        EXPECT_DOUBLE_EQ(r.underlying_quantity[t], units);
+        EXPECT_NEAR(r.equity[t], r.cash[t] + r.options_value[t] + r.underlying_value[t], 1e-6);
+        EXPECT_GE(r.cash[t], -1e-6);
+        EXPECT_EQ(r.collateral[t], 0.0);
+    }
+    const auto first = entries(r, OptionEvent::Opened).front();
+    EXPECT_EQ(first.strike, std::ceil(m.close[0]));
+    EXPECT_EQ(first.quantity, -std::floor(spec.initial_equity / ((m.close[0] - first.price) * spec.multiplier)));
+}
+
+// Between two renewals and without dividends, one unit of the covered portfolio
+// is S - C (Cboe BuyWrite Indices Methodology, section 3.1.1).
+TEST(OptionStrategy, ACoveredCallReturnsWhatTheCboeFormulaSays)
+{
+    SyntheticChain m = makeChain(30);
+    m.dividend.assign(m.dates.size(), 0.0);
+    m.cash_rate.clear();
+    OptionStrategySpec spec = buyWrite();
+    spec.half_spread_fraction = 0.0;
+    spec.initial_equity = 1e12; // whole contracts no longer show
+    const OptionStrategyResult r = runOn(m, spec);
+    const Real units = r.underlying_quantity[0];
+    for (std::size_t t = 1; t < r.dates.size(); ++t)
+    {
+        const Real now = m.close[t] + r.options_value[t] / units;
+        const Real before = m.close[t - 1] + r.options_value[t - 1] / units;
+        EXPECT_NEAR(r.equity[t] / r.equity[t - 1], now / before, 1e-7);
+    }
+}
+
+// European put-call parity: S - C(K) = D K - P(K) without dividends. A covered
+// call and a put on the same strike whose premium is reinvested are then the
+// same portfolio, up to whole contracts.
+TEST(OptionStrategy, ACoveredCallIsAPutWriteOnTheSameStrike)
+{
+    SyntheticChain m = makeChain(30);
+    m.dividend.assign(m.dates.size(), 0.0);
+    // The rate the discounts of the chain compound at.
+    m.cash_rate.assign(m.dates.size(), std::exp(kRate / 365.0) - 1.0);
+    OptionStrategySpec call = buyWrite();
+    call.half_spread_fraction = 0.0;
+    call.initial_equity = 1e12;
+    OptionStrategySpec put = call;
+    put.is_call = false;
+    put.size_rule = SizeRule::CollateralWithPremium;
+    const OptionStrategyResult a = runOn(m, call);
+    const OptionStrategyResult b = runOn(m, put);
+    EXPECT_EQ(entries(a, OptionEvent::Opened).front().strike, entries(b, OptionEvent::Opened).front().strike);
+    for (std::size_t t = 0; t < a.dates.size(); ++t)
+        EXPECT_NEAR(a.equity[t] / b.equity[t], 1.0, 1e-7);
+}
+
+TEST(OptionStrategy, ThePremiumAndTheInterestCompleteTheCollateral)
+{
+    const SyntheticChain m = makeChain(40);
+    OptionStrategySpec spec = putWrite();
+    spec.size_rule = SizeRule::CollateralWithPremium;
+    const OptionStrategyResult r = runOn(m, spec);
+    const auto first = entries(r, OptionEvent::Opened).front();
+    const Real discount = std::exp(-kRate * 30.0 / 365.0);
+    EXPECT_EQ(first.quantity, -std::floor(spec.initial_equity / ((first.strike * discount - first.price) * spec.multiplier)));
+    // More puts than on the equity alone; the cash of the day is worth the strike at the expiry.
+    EXPECT_LT(first.quantity, entries(runOn(m, putWrite()), OptionEvent::Opened).front().quantity);
+    EXPECT_GE(r.cash[0], discount * r.collateral[0]);
+    EXPECT_LT(r.cash[0], discount * (r.collateral[0] + first.strike * spec.multiplier));
+}
+
+TEST(OptionStrategy, ACoveredCallNeedsTheDividendsAndACloseEveryDay)
+{
+    SyntheticChain m = makeChain(40);
+    SyntheticChain noDividend = m;
+    noDividend.dividend.clear();
+    EXPECT_THROW(runOn(noDividend, buyWrite()), Error);
+    EXPECT_NO_THROW(runOn(noDividend, putWrite()));
+    SyntheticChain negative = m;
+    negative.dividend[5] = -0.1;
+    EXPECT_THROW(runOn(negative, buyWrite()), Error);
+    m.close[5] = std::nan("");
+    EXPECT_THROW(runOn(m, buyWrite()), Error);
+
+    OptionStrategySpec coveredPut = buyWrite();
+    coveredPut.is_call = false;
+    EXPECT_THROW(runOn(makeChain(40), coveredPut), Error);
+    OptionStrategySpec leveraged = buyWrite();
+    leveraged.size_value = 1.5;
+    EXPECT_THROW(runOn(makeChain(40), leveraged), Error);
+}
+
+TEST(OptionStrategy, ARollBeforeExpiryKeepsTheCallsCovered)
+{
+    const SyntheticChain m = makeChain(40);
+    OptionStrategySpec spec = buyWrite();
+    spec.roll_rule = RollRule::EveryTradingDays;
+    spec.roll_every = 10;
+    spec.expiry_rule = ExpiryRule::Nearest;
+    spec.expiry_days = 30.0;
+    const OptionStrategyResult r = runOn(m, spec);
+    EXPECT_EQ(entries(r, OptionEvent::Closed).size(), 3u);
+    EXPECT_NEAR(r.equity.back() - spec.initial_equity,
+                r.premiums + r.settlements + r.interest + r.open_value + r.underlying_moves + r.dividends - r.costs, 1e-6);
+    EXPECT_DOUBLE_EQ(r.underlying_quantity.back(), -entries(r, OptionEvent::Opened).back().quantity * spec.multiplier);
 }
 
 TEST(OptionStrategy, AScriptSaysTheSameSpecificationAsTheCode)

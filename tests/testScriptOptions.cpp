@@ -152,7 +152,7 @@ namespace quantBacktest::script
     TEST(ScriptOptions, WhatThisVersionDoesNotRunIsRefusedByName)
     {
         expectError(with("options short put", "options sell put"), "options takes long or short");
-        expectError(with("options short put(", "options short call("), "a short call is refused");
+        expectError(with("options short put(", "options short call("), "collateral sizes short puts only; use covered(...)");
         expectError(with("options short put(", "options long straddle("), "straddle is not available yet: it comes with B18, lot 4");
         expectError(with("size collateral(100%)\n", "size collateral(100%)\nhedge delta(daily)\n"), "delta is not available yet");
         expectError(with("options short put(", "options long put("), "collateral sizes short puts only");
@@ -160,6 +160,39 @@ namespace quantBacktest::script
         std::string longCall = with("options short put(", "options long call(");
         longCall.replace(longCall.find("collateral(100%)"), 16, "notional(100%)");
         EXPECT_EQ(errorsOf(longCall), "") << "a long call sized by notional is valid";
+    }
+
+    TEST(ScriptOptions, AShortCallIsCoveredByTheUnderlying)
+    {
+        const std::string buyWrite = "strategy \"Buy-write\"\n"
+                                     "underlying SPX\n"
+                                     "schedule roll at_expiry\n"
+                                     "options short call(expiry=first_after, days=0, strike=atm_above)\n"
+                                     "size covered(100%)\n"
+                                     "costs fill(half_spread=0%)\n";
+        const Validation v = validate(buyWrite);
+        ASSERT_TRUE(v.ok) << errorsOf(buyWrite);
+        EXPECT_NE(v.read_back.find("covered by the units of the underlying"), std::string::npos) << v.read_back;
+
+        std::string bare = buyWrite;
+        bare.replace(bare.find("covered(100%)"), 13, "notional(100%)");
+        expectError(bare, "a short call is covered by the underlying: size covered(100%)");
+        expectError(with("collateral(100%)", "covered(100%)"), "covered sizes short calls only");
+        std::string leveraged = buyWrite;
+        leveraged.replace(leveraged.find("covered(100%)"), 13, "covered(150%)");
+        expectError(leveraged, "share");
+    }
+
+    TEST(ScriptOptions, ThePremiumMayBackThePuts)
+    {
+        const std::string text = with("collateral(100%)", "collateral_with_premium(100%)");
+        const Validation v = validate(text);
+        ASSERT_TRUE(v.ok) << errorsOf(text);
+        EXPECT_NE(v.read_back.find("the premium received"), std::string::npos) << v.read_back;
+        EXPECT_NE(v.fingerprint, validate(kPutWrite).fingerprint);
+        std::string call = text;
+        call.replace(call.find("options short put("), 18, "options long call(");
+        expectError(call, "collateral_with_premium sizes short puts only");
     }
 
     TEST(ScriptOptions, TheEngineOfAssetsRefusesAScriptOverOptions)
