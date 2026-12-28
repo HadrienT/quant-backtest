@@ -7,6 +7,8 @@
 //    ordinary and in steep Heston worlds, with and without jumps, and in Merton's, for any
 //    variance of a path (none, on both sides of an edge of a band, above the
 //    last band), near and far from the money, down to a day from the maturity;
+//  - also where |phi| comes back up, with frequent jumps of nearly one size: a
+//    series stopped in the dip was wrong by 1e-2;
 //  - the derivative in the variance is that of the prices;
 //  - a price is the same bits whether its maturity is kept or not.
 
@@ -47,11 +49,14 @@ namespace quantBacktest
             const HestonParameters steep{.v0 = 0.02, .kappa = 0.6, .theta = 0.05, .xi = 1.2, .rho = -0.85};
             SimulatedWorld bates = heston(ordinary);
             bates.jumps = {.intensity = 0.8, .mean = -0.08, .deviation = 0.12};
+            // Frequent jumps of one size: |phi| dips and comes back up.
+            SimulatedWorld sameJumps = heston({.v0 = 0.01, .kappa = 1.5, .theta = 0.01, .xi = 0.5, .rho = -0.5});
+            sameJumps.jumps = {.intensity = 12.0, .mean = -0.1, .deviation = 0.005};
             SimulatedWorld merton = heston({});
             merton.kind = WorldKind::BlackScholes;
             merton.volatility = 0.18;
             merton.jumps = bates.jumps;
-            return {{"ordinary", heston(ordinary)}, {"steep", heston(steep)}, {"bates", bates}, {"merton", merton}};
+            return {{"ordinary", heston(ordinary)}, {"steep", heston(steep)}, {"bates", bates}, {"same jumps", sameJumps}, {"merton", merton}};
         }
 
         std::vector<Real> variances(const SimulatedWorld &world)
@@ -66,13 +71,15 @@ namespace quantBacktest
 
         const std::vector<Real> kMaturities = {1.0 / 252.0, 0.05, 0.5, 2.0};
 
-        // The same series on a range twice as wide, with as many terms as it takes.
+        // The same series on a range twice as wide, with five times as many terms
+        // as quantModeling's at most.
         std::vector<Real> converged(const SimulatedWorld &world, Real variance, const std::vector<Real> &strikes, Real ttm, bool call)
         {
             quantModeling::HestonCOSSettings settings;
             settings.truncation_L = 28.0;
-            settings.tail_tolerance = 1e-14;
-            settings.max_terms = 65536;
+            // No early stop: it can come too soon with jumps of one size.
+            settings.n_terms = 40000;
+            settings.max_terms = 40000;
             return quantModeling::cos_prices([&](Real u)
                                              { return world_smile::characteristic(world, variance, u, ttm); },
                                              100.0 * std::exp((world.rate - world.dividend_yield) * ttm), strikes, std::exp(-world.rate * ttm), call, settings);

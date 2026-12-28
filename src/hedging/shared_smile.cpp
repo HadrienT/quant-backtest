@@ -22,10 +22,10 @@ namespace quantBacktest
 
         // Band j goes from theta kRatio^(j - 1 - kBelow) to kRatio times that. The
         // lowest one of a date (lowestBand) starts at no variance. The last one
-        // ends at 657 theta; above it, a variance is its own band.
+        // ends at 56,815 theta; above it, a variance is its own band.
         constexpr Real kRatio = 1.5;
         constexpr Index kBelow = 24;
-        constexpr Index kBands = kBelow + 17;
+        constexpr Index kBands = kBelow + 28;
         // The range stops shrinking with the variance when the variance to come
         // makes most of it. The bands whose range is at most this many times that
         // of no variance are one.
@@ -41,6 +41,16 @@ namespace quantBacktest
         // Terms between two exact values of the rotation, which is otherwise a
         // recurrence, and between two looks at the size of the terms.
         constexpr Index kRestart = 64;
+
+        // Upper bound of the factor of the jumps in |phi(w)|, that falls with w. The
+        // factor itself comes back up when the jumps have nearly one size: near
+        // w = pi / |mean| it dips, and a series stopped there misses all that
+        // follows.
+        Real jumpEnvelope(const SimulatedWorld &world, Real w, Real ttm)
+        {
+            const JumpParameters &j = world.jumps;
+            return std::exp(j.intensity * ttm * std::expm1(-0.5 * j.deviation * j.deviation * w * w));
+        }
 
         // D(u) of the class comment, read on quantModeling's characteristic
         // function. With theta = 0 it is exp(D(u) v) alone. D solves
@@ -81,11 +91,14 @@ namespace quantBacktest
         // Per term: E(w) e^{iw (x - a)}, x - a being the same for every strike,
         // then D(w).
         std::vector<Real> levelReal, levelImag, slopeReal, slopeImag;
+        // Every kRestart terms: a bound of |E(w)| that falls with w.
+        std::vector<Real> bound;
     };
 
     SharedSmile::SharedSmile(const SimulatedWorld &world, std::vector<Real> maturities)
-        : world_(world), maturities_(std::move(maturities))
+        : world_(world), diffusion_(world), maturities_(std::move(maturities))
     {
+        diffusion_.jumps = {};
         std::sort(maturities_.begin(), maturities_.end());
         maturities_.erase(std::unique(maturities_.begin(), maturities_.end()), maturities_.end());
         slots_ = std::vector<Slot>(maturities_.size() * kBands);
@@ -144,15 +157,18 @@ namespace quantBacktest
         // Re D <= 0: the characteristic function decays the slowest at the
         // lowest variance.
         const qm::HestonCOSSettings settings;
+        // The range is wider than that of one variance: with more terms in
+        // proportion, the series reaches the frequencies that quantModeling does.
+        const Index maximum = static_cast<Index>(std::ceil(static_cast<Real>(settings.max_terms) * grid.half_width / first.half_width));
         grid.n_terms = settings.n_terms;
-        while (grid.n_terms < settings.max_terms)
+        while (grid.n_terms < maximum)
         {
             const Real w = grid.omega(grid.n_terms);
-            if (std::abs(world_smile::characteristic(world_, low, w, ttm)) / (w * w) <= kTailTolerance)
+            if (std::abs(world_smile::characteristic(diffusion_, low, w, ttm)) * jumpEnvelope(world_, w, ttm) / (w * w) <= kTailTolerance)
             {
                 break;
             }
-            grid.n_terms = std::min(static_cast<Index>(kMoreTerms * static_cast<Real>(grid.n_terms)), settings.max_terms);
+            grid.n_terms = std::min(static_cast<Index>(kMoreTerms * static_cast<Real>(grid.n_terms)), maximum);
         }
 
         for (std::vector<Real> *values : {&out->levelReal, &out->levelImag, &out->slopeReal, &out->slopeImag})
@@ -164,6 +180,10 @@ namespace quantBacktest
             const Real w = grid.omega(n);
             const Complex level = world_smile::characteristic(world_, 0.0, w, ttm) * std::polar(1.0, w * (grid.half_width - grid.c1));
             const Complex slope = varianceExponent(world_, w, ttm);
+            if (n % kRestart == 0)
+            {
+                out->bound.push_back(std::abs(world_smile::characteristic(diffusion_, 0.0, w, ttm)) * jumpEnvelope(world_, w, ttm));
+            }
             out->levelReal[n] = level.real();
             out->levelImag[n] = level.imag();
             out->slopeReal[n] = slope.real();
@@ -220,7 +240,7 @@ namespace quantBacktest
                 // The number of terms is that of the lowest variance of the band:
                 // above it, the same rule stops earlier.
                 const Real w = band->grid.omega(n);
-                if (size * std::hypot(band->levelReal[n], band->levelImag[n]) <= kTailTolerance * w * w)
+                if (size * band->bound[n / kRestart] <= kTailTolerance * w * w)
                 {
                     terms = n;
                     break;

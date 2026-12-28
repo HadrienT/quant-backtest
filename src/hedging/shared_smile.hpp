@@ -60,6 +60,7 @@ namespace quantBacktest
         Index lowestBand(Real ttm) const;
 
         const SimulatedWorld &world_;
+        SimulatedWorld diffusion_;     // the world without its jumps
         std::vector<Real> maturities_; // increasing
         std::vector<Index> lowest_;    // of each maturity
         mutable std::vector<Slot> slots_;

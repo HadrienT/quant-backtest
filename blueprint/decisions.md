@@ -1596,14 +1596,21 @@ $E$ and $D$ once per date.
   its range and its largest number of terms.
 - **The variance is cut into bands**, since the range of the series depends on it. A band takes a range
   that holds those of its two ends.
-- **A price depends on its arguments only.** What does not fit in the memory allowed (128 MB) is
+- **A price depends on its arguments only.** What does not fit in the memory allowed (128 MB per option) is
   computed again, to the same bits, so a run still does not depend on the number of threads.
 - **The derivative in the variance is that of the series**, term by term, instead of a difference of
   1 % of the variance. The delta of the true model moves by a few millionths; nothing else does by
-  more than 1e-9.
+  more than 1e-8 for a spot of 100 in the worlds tested.
+- **The series stops on a bound that falls with the frequency.** The characteristic function of
+  frequent jumps of nearly one size dips and comes back up; stopped in the dip, the price was wrong by
+  up to 1e-2. `quantModeling` stops on the function itself.
 
-**What it does not change.** With jumps, the average over the jump that the true delta needs is still
-priced path by path.
+**Limits.**
+- With jumps, the average over the jump that the true delta needs is still priced path by path.
+- The range of a band is wider than that of one variance, so its cap of terms is the 8,192 of
+  `quantModeling` in proportion. In extreme worlds both series stop at their cap, with errors of the
+  same size.
+- The memory allowed is per option: the run by buckets has one set of coefficients for each.
 
 **Set aside.**
 - *A looser tolerance of the series*: where the characteristic function decays slowly, the number of

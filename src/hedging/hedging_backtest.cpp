@@ -1032,7 +1032,8 @@ namespace quantBacktest
     HedgingResult run_hedging_backtest(const HedgingConfig &config, const RunControl &control)
     {
         validate(config);
-        const SharedSmile smiles = smilesOf(config);
+        const SharedSmile smiles = guarded([&]
+                                           { return smilesOf(config); });
         std::vector<PathResult> paths(config.paths);
         guarded([&]
                 {
@@ -1221,7 +1222,8 @@ namespace quantBacktest
         for (const HedgingConfig &run : runs)
         {
             // SharedSmile does not move: built in place.
-            smiles.emplace_back(new SharedSmile(smilesOf(run)));
+            smiles.emplace_back(new SharedSmile(guarded([&]
+                                                        { return smilesOf(run); })));
         }
 
         std::vector<std::vector<Interval>> lives(runs.size() * base.paths);
@@ -1399,7 +1401,8 @@ namespace quantBacktest
         std::vector<Sums> sums(observed.paths);
         const SimulatedWorld &world = observed.world;
         const HedgedOption &option = observed.option;
-        const SharedSmile smiles = smilesOf(observed);
+        const SharedSmile smiles = guarded([&]
+                                           { return smilesOf(observed); });
         guarded([&]
                 {
                     parallel_for(observed.paths, observed.threads, control, [&](Index path)
