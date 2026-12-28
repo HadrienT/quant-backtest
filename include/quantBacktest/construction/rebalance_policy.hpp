@@ -245,6 +245,9 @@ namespace quantBacktest
         /// changes of its positions take the causes of the pairs, a stock and
         /// its hedge being one.
         ModelRejected,
+        /// The hedge of the residuals set again, when it is every day: the
+        /// weight held and the weight asked for.
+        HedgeAdjusted,
         /// The target of an asset whose last order was not filled in full,
         /// sent again.
         Resent,
@@ -313,8 +316,10 @@ namespace quantBacktest
     /// `receives` flag is set (all of them when it is empty); long weights
     /// only. The causes are appended to `reasons` (asset indices taken from
     /// `assets`). Throws `TooFewPositions` with fewer than 1 / maximum
-    /// positive weights (the shares sum to one, whatever goes to cash), and
-    /// an `Error` when it does not converge.
+    /// positive weights (the shares sum to one, whatever goes to cash). With a
+    /// cap of 1 / n, to 0.1 %, it gives equal risk contributions at once, as
+    /// large as the action allows. Throws an `Error` when it does not
+    /// converge.
     void cap_risk_contributions(std::span<Real> weights, std::span<const Real> covariance, Real maximum, CapAction action, Real upper,
                                 std::span<const std::uint8_t> receives, std::span<const Index> assets, std::vector<RebalanceReason> *reasons);
 

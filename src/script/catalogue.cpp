@@ -247,6 +247,16 @@ quantity   = NUMBER , [ "%" | "bp" | "d" | "m" | "y" ] ;
              "                            open_short=1.25, close_short=0.75, mean=centered, hedge=opening, size=2%)\n",
              "bfa4195bb40bc5f29694562ef1c2b9adc3eb3818df13c68073b52f61c0ff86cf",
              true},
+            {"Residual statistical arbitrage as Avellaneda and Lee test it on principal components: each day, take the fifteen first "
+             "eigenportfolios of the correlation matrix of one year, regress the last sixty daily returns of each stock on theirs, trade the residuals "
+             "that revert in less than thirty days at their thresholds, each at 2%, and keep the beta of the whole to the market ETF at zero every day.",
+             "strategy \"Residuals on principal components, Avellaneda and Lee\"\n"
+             "universe all\n"
+             "schedule rebalance none, execute next_close\n"
+             "portfolio stat_arb_pca(hedges=market_etf, correlation=252d, components=15, window=60d, reversion=30d, open_long=1.25,\n"
+             "                       close_long=0.5, open_short=1.25, close_short=0.75, mean=centered, hedge=daily, size=2%)\n",
+             "4f377c3000c40ab9a0d5386dd0e598ef79b28fdc38a28bb0dbad423407b3c4e6",
+             true},
         };
         return entries;
     }

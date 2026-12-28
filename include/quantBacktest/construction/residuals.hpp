@@ -16,14 +16,16 @@
 // Residual statistical arbitrage: Avellaneda and Lee (2010), "Statistical
 // arbitrage in the US equities market", Quantitative Finance 10(7), 761-782.
 // The sections, equations and pages below are those of the authors' copy of
-// June 16, 2009. The version written here is the one of the sector ETFs
-// (sections 2.3 and 4): each stock has one factor, the ETF of its sector, which is
-// also its hedge. The rules, and where they depart from the paper, are in
-// ADR-026 (blueprint/decisions.md).
+// June 16, 2009. Two versions are written. With sector ETFs (sections 2.3 and
+// 4), each stock has one factor, the ETF of its sector, which is also its hedge.
+// With principal components (section 2.1), its factors are the eigenportfolios
+// of the correlation matrix, and one hedge, an ETF of the market, serves every
+// stock. The rules, and where they depart from the paper, are in ADR-026 and
+// ADR-029 (blueprint/decisions.md).
 //
 // The side of a stock is a fold over the past data (ADR-022, point 1): a
 // function of the rows from the first one to the day, never of the book or of
-// the fills.
+// the fills. Only the size of a hedge set every day reads the book.
 
 namespace quantBacktest
 {
@@ -60,6 +62,20 @@ namespace quantBacktest
         /// here is never traded for its own residual.
         std::vector<std::int64_t> hedges;
         bool hedges_by_date = false;
+        /// The hedge follows, every day, the value held in each stock and the
+        /// beta of the day (p. 43). Else both are those of the
+        /// opening.
+        bool daily_hedge = false;
+        /// 0: the factor of a stock is the hedge of its sector. Else the
+        /// factors are that many eigenportfolios (15 in the paper, p. 27), `sectors` is empty, and the one asset with a sector in
+        /// `hedges` hedges every stock.
+        Index components = 0;
+        /// With components: the daily returns of the correlation matrix, 252
+        /// in the paper (section 2.1, p. 7).
+        Index estimation = 0;
+
+        /// How many returns in a row a stock needs before it has a model.
+        Index history() const noexcept { return components > 0 ? estimation : window; }
     };
 
     /// Throws an `Error` that says what is wrong.
@@ -77,6 +93,14 @@ namespace quantBacktest
     inline constexpr const char *kResidualGapRule =
         "a missing close is never filled in: that day nothing changes, and from the next quote on the stock has no model until its window is full again, "
         "which closes its position (the paper does not say)";
+    /// The same two with principal components.
+    inline constexpr const char *kComponentsBrokenRule =
+        "a position closed by an event (its stock or the hedge delisted or out of the universe, a short leg that can no longer be borrowed) may open again "
+        "from the next day on (the paper does not say)";
+    inline constexpr const char *kComponentsGapRule =
+        "a missing close is never filled in: that day nothing changes, and from the next quote on the stock has no model until the window of the correlation "
+        "matrix is full again, which closes its position (the paper does not say); a missing close of the hedge does so to every stock, for the window of "
+        "the regression";
     inline constexpr const char *kResidualResentRule =
         "an order that is not filled in full is sent again at the next close with a quote, but not one cut because the asset cannot be borrowed (the "
         "position closes) nor one rounded to whole shares";
@@ -86,7 +110,7 @@ namespace quantBacktest
     struct ResidualModel
     {
         /// Of the regression of the returns of the stock on those of the
-        /// hedge, with a constant.
+        /// hedge, with a constant, over the window.
         Real beta = 0.0;
         /// The equilibrium mean m = a / (1 - b) of the cumulated residual,
         /// which is itself zero on the last day.
@@ -103,13 +127,43 @@ namespace quantBacktest
     /// 5 returns, without a missing one.
     std::optional<ResidualModel> fit_residual(std::span<const Real> stock, std::span<const Real> hedge);
 
+    /// The principal components of the correlation matrix of some assets
+    /// (section 2.1, p. 6-10).
+    struct Eigenportfolios
+    {
+        /// The largest eigenvalues, in decreasing order. They sum to at most
+        /// the number of assets.
+        std::vector<Real> eigenvalues;
+        /// One row per eigenvalue, one column per asset: the eigenvector over
+        /// the volatility of the asset, Q = v / sigma (p. 10). The return of
+        /// the portfolio is the sum of Q times the return of each asset. The
+        /// sign of a row means nothing.
+        std::vector<Real> weights;
+    };
+
+    /// `returns`: those of each asset over the same days, all of one length
+    /// and none missing. An asset that does not move has a weight of zero.
+    /// Nothing when the matrix has fewer than `components` positive
+    /// eigenvalues.
+    std::optional<Eigenportfolios> eigenportfolios(std::span<const std::span<const Real>> returns, Index components);
+
+    /// The same model for each stock, the residual being that of the
+    /// regression of its returns, with a constant, on those of the
+    /// eigenportfolios. `returns` is that of `eigenportfolios`; the regression
+    /// reads its last `hedge.size()` days, which are those of `hedge`, and the
+    /// beta is that of the stock on the hedge alone. A stock that does not
+    /// move has no model.
+    std::vector<std::optional<ResidualModel>> fit_component_residuals(std::span<const std::span<const Real>> returns, std::span<const Real> hedge,
+                                                                      Index components);
+
     /// What the s-score says (equation 16). `long_allowed` and `short_allowed`:
     /// the short leg of that side can be borrowed today.
     LatchSignal residual_signal(Real score, const ResidualConfig &config, bool long_allowed, bool short_allowed) noexcept;
 
     /// The hedge of each asset on the last day of `market`; `npos` for an
     /// asset that is a hedge itself, has no sector, or whose sector has no
-    /// hedge. Throws when two assets stand for one sector.
+    /// hedge. With components, every asset but the hedge has the same one.
+    /// Throws when two assets stand for one sector, or are the one hedge.
     std::vector<Index> residual_hedges(const MarketView &market, const ResidualConfig &config);
 
     /// A stock after the close of the last day read.
@@ -117,8 +171,9 @@ namespace quantBacktest
     {
         /// +1: long the stock, short `beta` of the hedge. -1: the other way.
         int side = 0;
-        /// Those of the position when there is one, both fixed when it opened;
-        /// else those of today.
+        /// Those of the position when there is one, fixed when it opened
+        /// (with a daily hedge, the beta is the last one estimated); else
+        /// those of today.
         Index hedge = npos;
         Real beta = std::numeric_limits<Real>::quiet_NaN();
         /// Whether the stock has a model today, reverting fast enough, and
@@ -159,20 +214,27 @@ namespace quantBacktest
         /// How many stocks have a model that is kept, today.
         Index modelled() const noexcept { return modelled_; }
 
-        /// The weight of every asset, at the initial size of the open
-        /// positions: +-size for a stock, minus the sum of side x beta x size
-        /// for a hedge.
-        std::vector<Real> weights() const;
+        /// The weight of every asset: +-size for the stock of an open
+        /// position, and minus the sum of beta times the weight of the stock
+        /// for a hedge. That weight is the initial size; with a daily hedge,
+        /// it is the one in `held`, the weights of the book, unless the book
+        /// does not hold that side of the stock: its order is then waiting,
+        /// or sent again.
+        std::vector<Real> weights(std::span<const Real> held) const;
 
       private:
         void readReturns(const MarketView &market);
         void fitModels(const MarketView &market, const std::vector<Index> &hedges);
+        std::vector<std::optional<ResidualModel>> modelsOnHedges(const MarketView &market, const std::vector<Index> &hedges) const;
+        std::vector<std::optional<ResidualModel>> modelsOnComponents(const MarketView &market, const std::vector<Index> &hedges) const;
+        /// The last `days` returns of an asset, up to day `t`.
+        std::span<const Real> lastReturns(Index t, Index asset, Index days) const;
 
         ResidualConfig config_;
         Index days_ = 0;
         Index modelled_ = 0;
         std::vector<ResidualState> stocks_;
-        /// The returns of the last `window` days, one row per asset, each
+        /// The returns of the last `history()` days, one row per asset, each
         /// return being written twice so that a window is contiguous.
         std::vector<Real> returns_;
         /// The beta of today of each stock with a model, kept or not.

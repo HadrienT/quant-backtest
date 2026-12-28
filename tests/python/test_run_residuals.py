@@ -122,6 +122,42 @@ def test_the_decision_is_the_backtest(run):
         assert (live["reversion"][~held] < 20.0).all()
 
 
+COMPONENTS = SCRIPT.replace(
+    "stat_arb_residual(sectors=sector, hedges=etf,",
+    "stat_arb_pca(hedges=market, correlation=60d, components=3,",
+)
+
+
+@pytest.mark.parametrize("script", [SCRIPT, COMPONENTS], ids=["sectors", "components"])
+def test_a_daily_hedge_follows_the_stocks(script):
+    """The hedge decided after each close is minus the beta of the day times the
+    value held in the stocks, the size asked for when it is not held yet."""
+    dates, close, kwargs = market()
+    kwargs["groups"]["market"] = np.where(np.arange(12) == 0, 0, -1)
+    script = script.replace("hedge=opening", "hedge=daily")
+    result = qb.run_strategy(script, dates, close, **kwargs)
+    record = result["allocations"]
+    adjusted = [
+        r for rs in record["reasons"] for r in rs if r["cause"] == "hedge_adjusted"
+    ]
+    assert len(adjusted) > 40
+    assert {r["asset"] for r in adjusted} == ({0} if "pca" in script else {0, 1})
+    held = result["strategy"]["shares"] * close / result["strategy"]["value"][:, None]
+    row = {day: k for k, day in enumerate(record["dates"])}
+    for t in range(70, len(dates), 11):
+        live = qb.decide_strategy(script, dates, close, as_of=dates[t], **kwargs)
+        live = live["residuals"]
+        is_open = live["side"] != 0
+        if not is_open.any():
+            continue
+        weights = record["weights"][row[dates[t]]]
+        stock = held[t, live["asset"]]
+        leg = np.where(stock * live["side"] > 0, stock, 0.05 * live["side"])
+        for hedge in np.unique(live["other"][is_open]):
+            of = is_open & (live["other"] == hedge)
+            assert weights[hedge] == pytest.approx(-(leg * live["beta"])[of].sum())
+
+
 def test_a_script_needs_its_two_tables(run):
     dates, close, kwargs, _ = run
     groups = {"sector": kwargs["groups"]["sector"]}

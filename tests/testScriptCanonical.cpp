@@ -300,6 +300,48 @@ namespace quantBacktest::script
         }
     }
 
+    // ADR-029: with principal components, and with a hedge set every day.
+    TEST(ScriptCanonical, TheReadBackOfTheComponentsSaysEveryRule)
+    {
+        CheckOptions shorts;
+        shorts.allow_short = true;
+        const std::string script = "strategy \"t\"\nuniverse all\nschedule rebalance none\n"
+                                   "portfolio stat_arb_pca(hedges=spy, correlation=252d, components=15, window=60d, reversion=30d, open_long=1.25, "
+                                   "close_long=0.5, open_short=1.25, close_short=0.75, mean=centered, hedge=daily, size=2%)\n";
+        const Validation v = validate(script, shorts);
+        ASSERT_TRUE(v.ok) << format(v.errors.front());
+        for (const std::string &piece : std::vector<std::string>{
+                 "Avellaneda and Lee 2010",
+                 "the correlation matrix of the daily total returns over the last 252 trading days",
+                 "gives its 15 first eigenportfolios",
+                 "over the last 60 trading days are regressed, with a constant, on those of these portfolios",
+                 "The hedge of every stock is the one asset in a group, each group of \"spy\" counting as the market",
+                 "kept if it reverts in fewer than 30 trading days",
+                 "the beta being that of the day on the hedge alone, over the days of the regression",
+                 "after every close, the hedge is set to minus the sum of that beta times the value held in each stock of its open positions",
+                 "nor is the gross exposure",
+                 kComponentsBrokenRule,
+                 kComponentsGapRule,
+                 kResidualResentRule,
+                 "the portfolio is read after every close",
+                 "The first decision needs 252 trading days of data before it."})
+        {
+            EXPECT_NE(v.read_back.find(piece), std::string::npos) << "'" << piece << "' is missing from\n"
+                                                                  << v.read_back;
+        }
+        EXPECT_EQ(v.read_back.find("where the paper hedges every day"), std::string::npos);
+        for (const auto &[from, to] : std::vector<std::pair<std::string, std::string>>{
+                 {"hedges=spy", "hedges=etf"}, {"correlation=252d", "correlation=253d"}, {"components=15", "components=14"}, {"window=60d", "window=61d"}, {"hedge=daily", "hedge=opening"}})
+        {
+            std::string text = script;
+            text.replace(text.find(from), from.size(), to);
+            const Validation changed = validate(text, shorts);
+            ASSERT_TRUE(changed.ok) << text;
+            EXPECT_NE(changed.fingerprint, v.fingerprint) << to;
+            EXPECT_NE(changed.read_back, v.read_back) << to;
+        }
+    }
+
     TEST(ScriptCanonical, WritesTheCanonicalForm)
     {
         const Validation v = validate("strategy \"t\"\nuniverse all\nschedule rebalance monthly\nsignal a = 2 * price()\nportfolio equal_weight(where=a > 10)\n");

@@ -41,7 +41,8 @@ Modules present: `core/`, `data/`, `quality/`, `costs/`, `engine/`, `metrics/`, 
 - `hedging_backtest()`, `hedging_buckets()`, `fit_minimum_variance_delta()`;
 - `var_backtest()`, `pla_test()`, `desk_backtest()`;
 - `factor_risk_model()`, `factor_risk_backtest()`, `bias_statistic()`, a factor risk model of equities
-  and its test (B20).
+  and its test, and `strategy_factor_risk()`, the ex-ante risk of the book of a run, which
+  `strategy_report(factor_risk=...)` lays out (B20).
 
 Their shape is in §5 of [`docs/contract.md`](docs/contract.md). A strategy is C++ or a script that the
 C++ engine checks and runs: the wheel does not accept weights computed on the Python side, which
@@ -87,12 +88,13 @@ the next one, which `RootMarket` now passes through `MarketView::curve`); the po
 volatility, on equities or futures products); the overlays `volatility_managed`, `risk_managed`
 (scaled on the realized volatility of an unscaled shadow portfolio) and `overlapping` (Jegadeesh and
 Titman holding periods). The replication against `UMD` belongs to `quant-modeling`.
-**B19 is delivered** (ADR-022 and ADR-026; issue #61): `pairs_distance` (Gatev, Goetzmann and
+**B19 is delivered** (ADR-022, ADR-026 and ADR-029; issues #61 and #119): `pairs_distance` (Gatev, Goetzmann and
 Rouwenhorst 2006) runs: the side of a pair is a fold over the past data (`construction/pairs.hpp`),
 which the strategy only caches, so a decision replayed on one day is the one of the backtest.
 `stat_arb_residual` (Avellaneda and Lee 2010, `construction/residuals.hpp`) runs with one hedge per
-sector, a sector ETF of the universe named by a table of `groups`; the version on principal
-components is not written.
+sector, a sector ETF of the universe named by a table of `groups`; `stat_arb_pca` takes the residual on
+the first eigenportfolios of the correlation matrix, with one market ETF as the hedge of every stock.
+The hedge is set at the openings or every day (`hedge=opening | daily`).
 **B20 is in progress** (ADR-025, proposed; issue #113): `risk_models/factor_risk.hpp` estimates a
 fundamental factor risk model of equities, and `risk_models/bias_statistic.hpp` judges it. It is tested
 on simulated markets only; real data are not done.

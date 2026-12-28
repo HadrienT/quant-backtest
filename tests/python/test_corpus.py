@@ -49,6 +49,7 @@ def stocks():
             groups={
                 "sector": np.arange(STOCKS) % 4,
                 # The first four stocks stand for the four sectors.
+                "market_etf": np.where(np.arange(STOCKS) == 0, 0, -1),
                 "sector_etf": np.where(np.arange(STOCKS) < 4, np.arange(STOCKS), -1),
             },
             fundamentals={
@@ -138,7 +139,8 @@ def test_every_script_of_the_corpus_runs(entry):
     equal = result["equal_weight"]
     assert (equal["shares"] >= 0.0).all() and (equal["shares"] != 0.0).any()
     assert (result["buy_and_hold"] is None) == any(
-        method in entry["script"] for method in ("pairs_distance", "stat_arb_residual")
+        method in entry["script"]
+        for method in ("pairs_distance", "stat_arb_residual", "stat_arb_pca")
     )
 
 
