@@ -1576,3 +1576,39 @@ that `hedges` does not mark is a stock like any other.
    `tests/python/test_corpus.py`).
 
 **References.** Avellaneda and Lee (2010), as in ADR-026.
+
+---
+
+## ADR-030 — The paths of a hedging run share the coefficients of the world's prices
+
+**Status.** Proposed (issue #127). No change of `docs/contract.md`.
+
+**Context.** Under Heston, the option was priced for each path on each date by a separate call to the
+COS method of `quantModeling`. Since its commit `5143f50` that method takes as many terms as the
+characteristic function asks for, thousands in a world far from the Feller condition: right prices,
+but a run up to 17 times slower.
+
+**Decision.** The characteristic function of the world is $E(u) e^{D(u) v}$, $v$ being the variance of
+the path. All paths stand at the same distance from the maturity on a date, so `SharedSmile` computes
+$E$ and $D$ once per date.
+- **The model stays in `quantModeling`.** $E$ and $D$ are read on its characteristic function, at a zero
+  variance and at a zero long-run variance. Only the sum of the cosine series is written here, with
+  its range and its largest number of terms.
+- **The variance is cut into bands**, since the range of the series depends on it. A band takes a range
+  that holds those of its two ends.
+- **A price depends on its arguments only.** What does not fit in the memory allowed (128 MB) is
+  computed again, to the same bits, so a run still does not depend on the number of threads.
+- **The derivative in the variance is that of the series**, term by term, instead of a difference of
+  1 % of the variance. The delta of the true model moves by a few millionths; nothing else does by
+  more than 1e-9.
+
+**What it does not change.** With jumps, the average over the jump that the true delta needs is still
+priced path by path.
+
+**Set aside.**
+- *A looser tolerance of the series*: where the characteristic function decays slowly, the number of
+  terms grows only with the logarithm of the tolerance.
+- *A table of prices in spot and variance, interpolated*: one more error to bound, for a hedge whose
+  second derivatives are read on these prices.
+- *The sum in `quantModeling`*: a better home if a second consumer appears. It would have needed two
+  pull requests and a pin.

@@ -13,6 +13,7 @@
 #include <complex>
 #include <numbers>
 #include <utility>
+#include <vector>
 
 namespace quantBacktest::world_smile
 {
@@ -49,35 +50,6 @@ namespace quantBacktest::world_smile
         // The PDE of the option.
         constexpr Index kSpaceIntervals = 200;
         constexpr Index kTimeSteps = 50;
-
-        // E[exp(iu ln(S_T / F_T))] in the world.
-        Complex characteristic(const SimulatedWorld &world, Real variance, Real u, Real ttm)
-        {
-            const Complex i(0.0, 1.0);
-            Complex phi;
-            if (world.kind == WorldKind::Heston)
-            {
-                const HestonParameters &h = world.heston;
-                qm::HestonParams p;
-                p.v0 = variance;
-                p.kappa = h.kappa;
-                p.theta = h.theta;
-                p.xi = h.xi;
-                p.rho = h.rho;
-                phi = qm::heston_log_return_characteristic_function(u, ttm, p);
-            }
-            else
-            {
-                phi = std::exp(-0.5 * variance * ttm * (u * u + i * u));
-            }
-            const JumpParameters &j = world.jumps;
-            if (j.intensity > 0.0)
-            {
-                // Merton (1976): Poisson jumps and their compensator.
-                phi *= std::exp(j.intensity * ttm * (std::exp(i * u * j.mean - 0.5 * j.deviation * j.deviation * u * u) - 1.0 - i * u * mean_jump(j)));
-            }
-            return phi;
-        }
 
         // Variance of ln(S_T) in the world, but for the noise of the variance
         // itself: it only sizes grids.
@@ -354,6 +326,34 @@ namespace quantBacktest::world_smile
         };
 
     } // namespace
+
+    Complex characteristic(const SimulatedWorld &world, Real variance, Real u, Real ttm)
+    {
+        const Complex i(0.0, 1.0);
+        Complex phi;
+        if (world.kind == WorldKind::Heston)
+        {
+            const HestonParameters &h = world.heston;
+            qm::HestonParams p;
+            p.v0 = variance;
+            p.kappa = h.kappa;
+            p.theta = h.theta;
+            p.xi = h.xi;
+            p.rho = h.rho;
+            phi = qm::heston_log_return_characteristic_function(u, ttm, p);
+        }
+        else
+        {
+            phi = std::exp(-0.5 * variance * ttm * (u * u + i * u));
+        }
+        const JumpParameters &j = world.jumps;
+        if (j.intensity > 0.0)
+        {
+            // Merton (1976): Poisson jumps and their compensator.
+            phi *= std::exp(j.intensity * ttm * (std::exp(i * u * j.mean - 0.5 * j.deviation * j.deviation * u * u) - 1.0 - i * u * mean_jump(j)));
+        }
+        return phi;
+    }
 
     Real mean_jump(const JumpParameters &jumps)
     {

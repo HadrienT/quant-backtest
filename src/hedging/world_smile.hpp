@@ -7,6 +7,7 @@
 
 #include "quantBacktest/hedging/hedging_backtest.hpp"
 
+#include <complex>
 #include <vector>
 
 namespace quantBacktest::world_smile
@@ -18,10 +19,14 @@ namespace quantBacktest::world_smile
     /// E[(Y - 1)^2].
     Real mean_square_jump(const JumpParameters &jumps);
 
-    /// Prices of European options of one maturity in a world with jumps, by the
-    /// COS method on the characteristic function of the world: Heston's or the
-    /// Gaussian one, times that of the compound Poisson jumps. `variance`: the
+    /// E[exp(iu ln(S_T / F_T))] in the world: Heston's characteristic function or
+    /// the Gaussian one, times that of the compound Poisson jumps. `variance`: the
     /// instantaneous variance of the diffusion on the date.
+    std::complex<Real> characteristic(const SimulatedWorld &world, Real variance, Real u, Real ttm);
+
+    /// Prices of European options of one maturity in the world, by the COS
+    /// method of quantModeling on its characteristic function. The runs read
+    /// SharedSmile, the same prices for less: this one is what it is tested against.
     std::vector<Real> prices(const SimulatedWorld &world, Real variance, Real spot, const std::vector<Real> &strikes, Real ttm, bool is_call);
 
     /// What one jump does to an option on average, over the law of the jump.
