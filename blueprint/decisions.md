@@ -519,7 +519,8 @@ allocation method, made of:
     has risen by more than the band since the position was last sized;
   - *risk-contribution cap*: no asset carries more than a share of the portfolio variance (Maillard,
     Roncalli and Teïletche 2010). Long portfolios only; with n positions one carries at least 1/n,
-    so a cap below that stops the run;
+    so a cap below that stops the run, and a cap of 1/n (to 0.1 %) gives equal risk contributions,
+    fully invested when the action is to redistribute (issue #120);
   - *volatility target*: the portfolio is scaled to an ex-ante volatility, within a gross limit
     (Harvey et al. 2018; Moreira and Muir 2017). Above 100 % gross the run must allow borrowing.
 - **ex-ante risk** from a declared estimator: a window (sample or Ledoit-Wolf, as the allocation) or
@@ -1094,7 +1095,9 @@ about one below that of the call: the quadratic was read at the wrong point, wit
 
 ## ADR-025 — An equity factor risk model: exposures are given, estimation noise is taken off, and the bias statistic judges it
 
-**Status.** Proposed on 2026-12-27; the maintainer has not accepted it yet. `docs/contract.md` changes, by additions only.
+**Status.** Proposed on 2026-12-27; the maintainer waits for the trial on real data before accepting
+it. `docs/contract.md` changes: new functions, whose arguments have no default, so an argument added later
+(the volatility regime) breaks their callers. There is none yet.
 
 **Context.** Without a risk model, the profit of a strategy cannot be told apart from a bet on the
 market, a sector or a style before it is realised: `factor_regression` only says it afterwards. The
@@ -1123,6 +1126,11 @@ Orr and Wang, *The Barra US Equity Model (USE4), Methodology Notes*, MSCI, Augus
    largest industry out and deducing it from the others was tried, and lost a part of its shocks.
 5. **The eigenfactor adjustment is an option, left out with `eigenfactor_simulations=0`** (USE4,
    appendix B, p. 40-42, without the scaling of eq. B8). The tables say why.
+   **So is the volatility regime adjustment** (USE4, sections 4.3 and 5.3, p. 25 and 32), left out with
+   `regime_lookback=0`: one multiplier for the factor volatilities and one for the specific ones, read
+   from how large the last returns were against their forecasts, one period at a time and so without the
+   Newey-West lags. An asset that weighed half of its regression or more is left out of the specific one.
+   It is measured below.
 6. **The judge is the bias statistic** (USE4, appendix A, p. 36), with an interval that holds for fat
    tails and serial dependence, on portfolios given by the caller **and** on portfolios optimized with
    the model itself, where its errors show first.
@@ -1135,6 +1143,14 @@ Orr and Wang, *The Barra US Equity Model (USE4), Methodology Notes*, MSCI, Augus
 9. **Fewer than 30 forecasts give no bias statistic.** Its interval is asymptotic. With exact Gaussian
    forecasts, the 95 % interval holds 1 in 89.2 % of samples of 30 forecasts, 91.9 % at 60, 93.3 % at
    125, 94.4 % at 250 and 94.0 % at 1,000 (5,000 samples each, same script).
+10. **The report shows the risk of the book, and does not compute it.** `strategy_factor_risk` runs the
+   model on the holdings of a run, date after date, and `strategy_report(factor_risk=...)` lays its result
+   out: the volatility before the fact, the shares of the market, the industries, the styles and the
+   specific risk, and the bias statistic of these very forecasts. The report takes no market table, as
+   for the capacity curve (B16). The shares are contributions to the volatility, so they sum to one and a
+   hedge is negative. A date whose book holds an asset without a model is left out and counted. A
+   holding without a next return, such as a delisting whose return is not given, keeps its forecast but
+   leaves the bias statistic, which is then too kind: the report says how many.
 
 **What it gives**, on simulated markets of 11 industries and 5 styles, Gaussian, whose risk is known.
 Written by `python scripts/factor_risk_bias_table.py --threads 4` (seeds in the script): lookback of 500
@@ -1195,8 +1211,46 @@ In the last column the volatility of the whole market moves (its logarithm has a
   industry and style volatilities they repair are the ones a user reads.
 - The eigenfactor adjustment brings the factor alpha from 1.060 to 1.019 and from 1.049 to 1.012, and
   takes the market portfolio from 1.00 to 1.03: it is for portfolios optimized on factors, not for all.
-- **When volatility moves, risk is under-forecast by 7 to 18 %**: the model follows with the delay of its
-  half-life. This is the first thing real data will show.
+- **When the volatility moves**, that market shows a risk under-forecast by 7 to 18 %, with intervals of 8
+  to 11 % on each side: the model follows with the delay of its half-life.
+- *Volatility that moves, over ten markets.* The column above is a single market. The next table compares
+  the forecast with the volatility the market really has the day after (100 dates per market, one every
+  10 periods, 200 assets). First the bias, with its standard error over the markets; then the typical
+  error of a forecast, the root mean square of the logarithm of true over forecast volatility. The regime
+  is read over 252 periods; USE4S uses a half-life of 42 days (table 4.1, p. 19).
+
+| portfolio | model | regime, half-life 42 | regime, half-life 21 |
+|---|---|---|---|
+| market | 0.992 (0.012); 34% | 1.007 (0.008); 26% | 1.005 (0.006); 21% |
+| 30 assets, long | 0.990 (0.012); 34% | 1.006 (0.008); 26% | 1.004 (0.006); 21% |
+| 30 assets against the market | 0.986 (0.012); 35% | 1.002 (0.009); 26% | 0.999 (0.007); 21% |
+| one industry | 0.983 (0.013); 35% | 1.001 (0.014); 27% | 0.998 (0.012); 22% |
+| one style | 0.998 (0.011); 34% | 1.014 (0.010); 26% | 1.011 (0.008); 21% |
+| minimum variance | 1.061 (0.012); 33% | 1.074 (0.010); 26% | 1.072 (0.009); 21% |
+| optimized, random alpha | 1.004 (0.012); 34% | 1.018 (0.008); 26% | 1.015 (0.006); 21% |
+| optimized, factor alpha | 1.073 (0.016); 33% | 1.087 (0.016); 26% | 1.084 (0.015); 21% |
+
+  When the volatility does not move:
+
+| portfolio | model | regime, half-life 42 | regime, half-life 21 |
+|---|---|---|---|
+| market | 1.004 (0.005); 4% | 1.003 (0.005); 4% | 1.004 (0.004); 4% |
+| 30 assets, long | 1.003 (0.005); 3% | 1.002 (0.005); 4% | 1.003 (0.005); 4% |
+| 30 assets against the market | 0.997 (0.002); 1% | 0.994 (0.002); 2% | 0.994 (0.002); 2% |
+| one industry | 1.007 (0.009); 5% | 1.005 (0.009); 5% | 1.005 (0.009); 5% |
+| one style | 1.008 (0.006); 4% | 1.007 (0.006); 5% | 1.007 (0.006); 5% |
+| minimum variance | 1.042 (0.006); 5% | 1.041 (0.006); 6% | 1.042 (0.006); 6% |
+| optimized, random alpha | 1.009 (0.001); 1% | 1.006 (0.001); 1% | 1.006 (0.001); 1% |
+| optimized, factor alpha | 1.056 (0.006); 7% | 1.055 (0.006); 7% | 1.055 (0.007); 7% |
+
+- **The regime adjustment makes each forecast more exact, with no measurable change of the bias**: the typical error
+  falls from 33-35 % to 26-27 % with a half-life of 42, and to 21-22 % with 21. When the volatility does not
+  move it costs one point at most. Averaged over the ten markets, the model without it is not biased for
+  the portfolios that are not optimized: its errors go both ways, too low when the volatility rises, too
+  high when it falls. **This is the best case for it**: one level moves every volatility of the simulated
+  market, which is what one multiplier per block can follow and what a single day of 200 returns shows,
+  so the shorter half-life wins. It says nothing of a volatility that moves in one industry or style.
+  Real data must choose the half-life.
 - *A shock on one industry*, its volatility multiplied by 4 over the last 60 periods: for the largest
   industry less the market (200 assets, 100 markets), the forecast is 0.994 (0.001) of the volatility of
   that portfolio read with the same half-life, against 1.002 (0.002) without a shock. With a half-life of
@@ -1211,8 +1265,6 @@ In the last column the volatility of the whole market moves (its logarithm has a
 - *Bayesian shrinkage of the specific volatilities* (USE4, eq. 5.6 to 5.9, p. 30-31): it rests on
   volatilities that revert to the mean of their size group. The simulated market has no such reversion,
   so it cannot judge it.
-- *Volatility regime adjustment* (USE4, section 4.3, p. 24-27): not written yet. It comes before any use on
-  real data (issue #113).
 - *Computing size, momentum or value here from prices*: the signals of `script/` exist, but a style is a
   choice of the model's user. The caller passes them until a lot connects the two.
 
@@ -1227,6 +1279,112 @@ regression in memory: 16 bytes per row, asset and factor, so about 0.7 GB for 5,
 **References.** Hartley, H. O., Rao, J. N. K. and Kiefer, G. (1969), "Variance Estimation with One Unit per
 Stratum", *Journal of the American Statistical Association* 64 (cited for the method, not read here; the
 equation is derived in `risk_models/factor_risk.hpp`).
+
+---
+
+## ADR-026 — Residual arbitrage: one tradable hedge per sector, a beta fixed at the opening
+
+**Status.** Accepted, all seven choices as taken here, by the maintainer on 2026-12-27 (issue #61). `docs/contract.md` changes, by additions only.
+
+**Context.** ADR-022 decided how a position that opens at one threshold and closes at another is held:
+a fold over the past data. It left to this lot the factor model of `stat_arb_residual`, its hedging leg
+and its parameters. Avellaneda and Lee (2010) test two families of factors: the ETF of the sector of
+each stock (sections 2.3 and 5) and the principal components of the correlation matrix (section 2.1 and 5).
+
+**What the maintainer decides.**
+
+| | Question | Taken here | Otherwise | Why |
+|---|---|---|---|---|
+| 1 | The factors | The ETF of the sector (**chosen by the maintainer**) | 15 principal components; the factor risk model of ADR-025 | The hedge is one order per position. A component is a portfolio of every stock; the model of ADR-025 gives returns nobody can trade directly, and set time-series betas aside |
+| 2 | How the script names the hedges | Two tables of `groups` in the same codes: `sectors` for the stocks, `hedges` for the ETFs | A mapping from stock to ETF; a list of names in the script | A script does not know the columns of the data. Both tables may change over time |
+| 3 | The hedge between opening and closing | `hedge=opening`: the beta of the opening day, and the ETF goes back to the initial sizes of its open positions when one of them opens or closes | The paper hedges the book every day | A daily hedge orders every ETF every day. The cost of this choice is a residual exposure to the sector, which grows as the legs drift |
+| 4 | A model that no longer reverts fast enough | The position closes | Only refuse new positions, the other rule the paper gives (p. 21) | Its s-score has no meaning left to close it on |
+| 5 | A missing close | Nothing that day, then no model until the window is full again, which closes the position | Regress on the days that remain | No source gives a rule for a window with holes |
+| 6 | After an event (delisting, universe, recall, change of sector) | May open again from the next day | Out for a while, as a pair is until its set ends | A stock has no set. Already in ADR-022, point 9 |
+| 7 | The number of positions | Not bounded; `size` is that of one position | A cap on the gross exposure | A cap needs a rule for which position to refuse, which the paper does not give. Without `allow_borrowing`, the engine scales purchases down to the cash |
+
+**Decision.**
+
+1. **The model of a stock, every day** (appendix, p. 44-45), on the total returns of the last `window` days,
+   $R^S_n = \beta_0 + \beta R^I_n + \epsilon_n$, then $X_k = \sum_{j \le k} \epsilon_j$ and
+   $X_{n+1} = a + b X_n + \zeta_{n+1}$. It gives
+   $m = a / (1 - b)$, $\sigma_{eq} = \sqrt{\mathrm{Var}(\zeta) / (1 - b^2)}$ and $1/\kappa = -1 / \ln b$ in trading days.
+   $\mathrm{Var}(\zeta)$ is the sample variance ($n - 1$) over the `window` − 1 steps. There is no model when
+   $b \notin (0, 1)$, when the ETF does not move, or when the residual is zero up to rounding. The model is
+   kept when $1/\kappa$ < `reversion`: 30 days in the paper, written $\kappa > 252/30$.
+2. **The s-score** is $s = -m / \sigma_{eq}$, since the last $X$ is zero by construction. With `mean=centered`,
+   $m$ is taken around its mean over the stocks whose model is kept that day (appendix, p. 46). The paper does
+   not say over which stocks: a rejected model can have a mean as large as one likes, $b$ being close to 1.
+3. **The sides** follow equation 16, with the step of ADR-022: a long opens at $s$ < −`open_long` and closes
+   at $s$ > −`close_long`; a short opens at $s$ > `open_short` and closes at $s$ < `close_short`. A side opens only
+   if its short leg can be borrowed: the stock, or the ETF of a long whose beta is positive.
+4. **The legs.** `size` of the value in the stock, −`size` × beta in the ETF. The stock is not traded until
+   the position closes. The ETF nets all its positions.
+5. **What can be traded.** A stock and its hedge are both in the universe and quoted on every day of the
+   window. The hedge must be in the universe because the engine refuses a positive target outside it,
+   and a sector short on balance is hedged by buying its ETF. An asset with a sector in `hedges` is
+   never traded for its own residual. Two hedges for one sector on one day are an error.
+6. **No calendar.** The script writes `rebalance none`. The equal-weight comparison, which has none to
+   follow, holds the same stocks from the first day of the month after the first full window, rebalanced
+   monthly.
+7. **The results** have a table `residuals`, one row per position. The causes are those of the pairs,
+   a stock and its hedge being one, and `model_rejected`.
+
+**What the s-score measures** (derived here, checked by
+`ResidualModelFit.RecoversAPlantedProcess`). The constant $\beta_0$ of the first regression takes off the
+residual a straight line from its first to its last value: that is why the last $X$ is zero. The mean of
+what is left is, for a residual $x$ whose own mean over the window is $\bar x$,
+$m \approx \bar x - (x_0 + x_n)/2$. So $-m$ is the distance to the mean of **the average of the two ends of the
+window**, not of its last day: a stock that was far from its mean 60 days ago and is back there today still
+has an s-score of about half of that distance. On 20,000 simulated residuals whose beta is known, windows
+of 60 days (`python scripts/residual_score_study.py`), correlations:
+
+| $1/\kappa$ | s-score and first day | s-score and last day | s-score and next 5 days | last day and next 5 days |
+|---|---|---|---|---|
+| 5 days | 0.57 | 0.59 | −0.33 | −0.56 |
+| 10 days | 0.47 | 0.49 | −0.22 | −0.44 |
+| 20 days | 0.33 | 0.34 | −0.12 | −0.33 |
+
+The s-score foresees the next move about half as well as the last residual itself would, or less. This is
+the construction of the paper, kept as it is. A variant without the constant would be another signal, to
+be tried and counted as one.
+
+**Set aside.**
+- *The factor risk model of ADR-025.* Its factors are characteristics known on the day and its factor returns
+  come from regressions across stocks. The residual of Avellaneda and Lee is a regression in time on
+  something that can be sold. Its styles would need a portfolio per factor to be hedged.
+- *The modified s-score with the drift* (section 4.2, eq. 17): the authors find that it changes little and
+  show no backtest with it.
+- *Trading time*, the returns scaled by the volume (section 6): another signal, with its own parameters.
+- *A hedge by an equal-weight portfolio of the sector*, for data without ETFs: every opening would trade
+  every stock of the sector.
+
+**Limits.** Nothing was run on real data. In the tests the residuals are mean-reverting by construction, so a
+profit there says that the accounting is right, not that the strategy earns anything. The paper was
+read through a tool that extracts its text (the site of the authors is not open to this session): the
+equations above were derived again from the definition of the process, but the page numbers and the
+wording of the paper are to be checked against the document. The state is recomputed from the first day of the data
+by `decide_at`, as for the pairs.
+
+**Acceptance**, on synthetic data, in `tests/testResiduals.cpp` unless another file is named.
+1. The model equals a direct computation, and recovers planted parameters on a long window.
+2. The step of equation 16 at each threshold and on both sides of it.
+3. The sides of planted residuals are those of equation 16 applied by hand to s-scores computed by the
+   test, with both values of `mean`; a model rejected closes and prevents an opening.
+4. What the strategy keeps is the fold, on every third day of a run with every event; nothing after the day is
+   read, by cutting the data and by scrambling them.
+5. Two runs whose data start on different days agree on a stock from the first day its s-score is outside
+   $[-1.25, -0.50]$ and $[0.75, 1.25]$ (ADR-022, point 9).
+6. `decide_at` is the backtest on every day, bit for bit, with `lag=0d` and `lag=1d`, in a run that holds
+   every cause.
+7. Each event closes the position that day; a loan refused on the long leg does not; a missing close
+   keeps it that day, then keeps the stock out for a window.
+8. Each target is the sum of the open legs; the profit of one position is that of its two legs.
+9. Each missing parameter and each refusal is a located error (`tests/testScriptChecker.cpp`); the read-back
+   says every rule; the script is the engine, bit for bit.
+
+**References.** Avellaneda, M. and Lee, J.-H. (2010), "Statistical arbitrage in the US equities market",
+*Quantitative Finance* 10(7), 761-782, in the authors' copy of June 16, 2009.
 
 ---
 
@@ -1300,3 +1458,70 @@ Idnani, A. (1983), *Mathematical Programming* 27. Grinold, R. (1994), "Alpha is 
 Score", *Journal of Portfolio Management* 20(4). Black, F. and Litterman, R. (1992), "Global Portfolio
 Optimization", *Financial Analysts Journal* 48(5). He, G. and Litterman, R. (1999), "The Intuition Behind
 Black-Litterman Model Portfolios", Goldman Sachs.
+
+---
+
+## ADR-029 — Residual arbitrage on principal components, and a hedge set every day
+
+**Status.** Accepted, all six choices as taken here, by the maintainer on 2026-12-27 (issue #119). `docs/contract.md` changes, by additions only: a new portfolio
+of the script language, a second value of a parameter, a new cause. A script written before keeps its fingerprint
+and its results.
+
+**Context.** ADR-026 runs the residuals on sector ETFs, with a hedge fixed at the opening. Avellaneda and Lee (2010)
+also take the residual on principal components, and they set the hedge every day. With actual ETFs, they "hedge
+the portfolio daily, on each sector", so that it is neutral to each (p. 43). With components, they do **not** sell
+the eigenportfolios: they hedge "the overall portfolio beta using SPY" (p. 43). ADR-026 set the components aside for
+want of a cheap hedge: this is the one of the paper.
+
+**What the maintainer decides.**
+
+| | Question | Taken here | Otherwise | Why |
+|---|---|---|---|---|
+| 1 | The hedge of the components | One asset of the universe, marked by the table `hedges` | One order per stock and per eigenportfolio | It is what the paper trades. The strategy stays exposed to the components other than the market |
+| 2 | Which beta to the market | That of each stock on the hedge alone, over `window`, summed over the positions | A beta over another window, or of the whole portfolio | The paper does not say. This one adds no parameter, and is known on the day |
+| 3 | The size of a daily hedge | Minus the beta of the day times **the value held** in each stock | The initial size of the position | A stock is not traded between its opening and its closing: its leg drifts, and only the value held makes the book neutral |
+| 4 | A stock whose order is still waiting | Hedged at the size asked for | Not hedged before it is held | Both legs of an opening then go out on the same day, as in ADR-026 |
+| 5 | The hedge of an opening day (`hedge=opening`) | Kept, for both strategies | Only the daily hedge, as in the paper | Existing scripts do not change, and the two can be compared on one run |
+| 6 | The number of components | A number, `components` (15 in the paper) | As many as explain a share of the variance (55 % in the paper) | The paper finds the fixed number slightly better |
+
+**Decision.**
+
+1. **The components** (section 2.1, p. 6-10). After every close, the daily total returns of the last `correlation` days
+   (252) of every stock in the universe and quoted on each of them are standardised, and their correlation matrix
+   $\rho$ gives its `components` largest eigenvalues $\lambda_j$ and eigenvectors $v^{(j)}$. The return of the
+   eigenportfolio $j$ is $F_j = \sum_i (v^{(j)}_i / \sigma_i) R_i$. When there are fewer days than stocks, the eigenvectors are
+   computed on the matrix of the days, which has the same positive eigenvalues.
+2. **The residual.** The returns of each stock over the last `window` days (60) are regressed, with a constant, on the
+   $F_j$ of **that day's** eigenvectors. The rest is ADR-026 unchanged: the process, the filter on the speed, the s-score, the
+   thresholds and the events.
+3. **No model** for anyone on a day when the matrix has fewer than `components` positive eigenvalues, or when the hedge does
+   not move. The script refuses a `window` under `components` + 4 days and a `correlation` under `window`.
+4. **The daily hedge** is sent after each close at which its asset is quoted and has an open position to hedge. The reason
+   is `hedge_adjusted` (`observed`: the weight held, `limit`: the weight asked for), unless the hedge is already sent for
+   an opening or a closing.
+5. **What stays a fold.** The sides and the betas still read the data alone (ADR-022, point 1). The size of a daily hedge
+   reads the book. `decide_at` gives the same bits as the run, since it runs the same days.
+
+**What it costs.**
+- *A missing close* takes a stock out for `correlation` days, a year, instead of `window`. It follows from the rule that
+  nothing is filled in.
+- *Time.* The matrix is solved again every day. On 510 simulated assets and 3,500 days, with costs, `run_strategy` took 86 s
+  on this work's machine, against 1.4 s with sectors (one measurement, no script kept). Half of it is the second run
+  without costs.
+
+**Limits.** Nothing was run on real data. The paper was read through a text extraction: the quotes and the page numbers
+are to be checked against the PDF. With components, the other ETFs of the data must be outside the universe: an asset
+that `hedges` does not mark is a stock like any other.
+
+**Acceptance**, on synthetic data, in `tests/testResiduals.cpp` unless another file is named.
+1. The eigenportfolios satisfy $\rho v = \lambda v$, have unit length and uncorrelated returns of variance $\lambda$, with more
+   days than assets and with fewer.
+2. The model on components equals a direct computation by normal equations.
+3. For the four strategies (sectors or components, hedge at the opening or every day): the cache is the fold, nothing after
+   the day is read, and `decide_at` is the backtest on every day, bit for bit, in a run that holds every cause.
+4. With a daily hedge and no delay, the book is neutral to every hedge after every close; with one at the opening it is not.
+5. The hedge of a stock that is not bought yet is that of the size asked for.
+6. The scripts are checked, read back and run as the engine does (`tests/testScript*.cpp`, `tests/python/test_run_residuals.py`,
+   `tests/python/test_corpus.py`).
+
+**References.** Avellaneda and Lee (2010), as in ADR-026.

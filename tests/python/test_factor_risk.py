@@ -14,6 +14,8 @@ MODEL = dict(
     minimum_observations=60,
     eigenfactor_simulations=0,
     seed=1,
+    regime_lookback=0,
+    regime_half_life=0.0,
 )
 
 
@@ -127,6 +129,27 @@ def decay(periods, half_life):
     return w / w.sum()
 
 
+def design(tables, row):
+    """Exposures at a row, shares of the industries, and a basis of the factor
+    returns whose industries sum to zero: any basis gives the same regression."""
+    _, equity, industries, styles = tables
+    e, raw, code = equity[row], styles[row], industries[row]
+    style = (raw - e @ raw / e.sum()) / raw.std(axis=0)
+    count = industries.max() + 1
+    x = np.column_stack([np.ones(len(e)), np.eye(count)[code], style])
+    share = np.bincount(code, e) / e.sum()
+    constraint = np.r_[0.0, share, np.zeros(styles.shape[2])]
+    return x, share, np.linalg.svd(constraint[None])[2][1:].T
+
+
+def centre(share, factors):
+    """Moves the mean of the industries to the market."""
+    shift = np.eye(factors)
+    shift[0, 1 : 1 + len(share)] = share
+    shift[1 : 1 + len(share), 1 : 1 + len(share)] -= share
+    return shift
+
+
 def dense_model(tables, model):
     """The estimator of ADR-025 written with assets x assets matrices and a
     linear solve, for data whose specific variances all come out positive."""
@@ -135,25 +158,12 @@ def dense_model(tables, model):
     lookback = model["lookback"]
     count = industries.max() + 1
 
-    def design(row):
-        e, raw = equity[row], styles[row]
-        style = (raw - e @ raw / e.sum()) / raw.std(axis=0)
-        x = np.column_stack([np.ones(assets), np.eye(count)[industries[row]], style])
-        share = np.bincount(industries[row], e) / e.sum()
-        # f = basis g: any basis of the factor returns whose industries sum to
-        # zero gives the same regression.
-        constraint = np.r_[0.0, share, np.zeros(styles.shape[2])]
-        basis = np.linalg.svd(constraint[None])[2][1:].T
-        return x, share, basis
-
     factors = 1 + count + styles.shape[2]
-    today, share, _ = design(periods - 1)
-    shift = np.eye(factors)
-    shift[0, 1 : 1 + count] = share
-    shift[1 : 1 + count, 1 : 1 + count] -= share
+    today, share, _ = design(tables, periods - 1)
+    shift = centre(share, factors)
     f, u, seen, loadings, squares = [], [], [], [], []
     for row in range(periods - lookback, periods):
-        x, _, basis = design(row - 1)
+        x, _, basis = design(tables, row - 1)
         w = np.sqrt(equity[row - 1]) * ~np.isnan(returns[row])
         r = np.nan_to_num(returns[row])
         xb = x @ basis
@@ -219,6 +229,137 @@ def test_model_is_the_dense_estimator(lags):
     assert m["clipped_eigenvalues"] == 0
     share = np.bincount(industries[-1], equity[-1]) / equity[-1].sum()
     assert share @ m["factor_covariance"][1:5, 1:5] @ share < 1e-15
+
+
+def test_regime_multipliers_are_the_mean_of_the_squared_surprises():
+    """Eq. 4.3, 4.4, 5.10 and 5.11 of USE4 written from the factor returns and
+    residuals of regressions made here."""
+    (returns, equity, industries, styles), _, _ = market(5, periods=201)
+    returns = returns * np.r_[np.ones(170), np.full(31, 2.0)][:, None]
+    returns[50:70, 7] = np.nan
+    returns[100:180, 9] = np.nan
+    # Market values move between industries, so the constraint does too.
+    equity = equity * np.exp(np.outer(np.linspace(0, 1, 201), industries[0] == 2))
+    model = dict(MODEL, lookback=100, minimum_observations=40, specific_half_life=60.0)
+    plain = qb.factor_risk_model(returns, equity, industries, styles, **model)
+    model.update(regime_lookback=80, regime_half_life=20.0)
+    m = qb.factor_risk_model(returns, equity, industries, styles, **model)
+    tables = (returns, equity, industries, styles)
+    f, u, shifts = [np.zeros(7)], [np.zeros(80)], [np.eye(7)]
+    for t in range(1, 201):
+        x, share, basis = design(tables, t - 1)
+        kept = ~np.isnan(returns[t])
+        xb, w = (x @ basis)[kept], np.sqrt(equity[t - 1][kept])
+        f.append(basis @ np.linalg.solve((xb.T * w) @ xb, xb.T * w @ returns[t][kept]))
+        u.append(returns[t] - x @ f[-1])
+        shifts.append(centre(share, 7))
+    f, u = np.array(f), np.array(u)
+    factor, specific = [], []
+    for t in range(121, 201):
+        past = slice(t - 100, t)
+        read = decay(100, model["volatility_half_life"])
+        factor.append(np.mean(f[t] ** 2 / (read @ (f[past] @ shifts[t].T) ** 2)))
+        w = decay(100, model["specific_half_life"])[:, None] * ~np.isnan(u[past])
+        own = np.nansum(w * u[past] ** 2, axis=0) / w.sum(axis=0)
+        used = ~np.isnan(u[t]) & ((~np.isnan(u[past])).sum(axis=0) >= 40)
+        value = equity[t - 1][used]
+        specific.append(value @ (u[t] ** 2 / own)[used] / value.sum())
+    weights = decay(80, 20.0)
+    assert m["factor_multiplier"] == pytest.approx(np.sqrt(weights @ factor))
+    assert m["specific_multiplier"] == pytest.approx(np.sqrt(weights @ specific))
+    assert m["factor_multiplier"] > 1.2 and m["specific_multiplier"] > 1.2
+    assert plain["factor_multiplier"] == plain["specific_multiplier"] == 1.0
+    np.testing.assert_allclose(
+        m["factor_covariance"], plain["factor_covariance"] * (weights @ factor)
+    )
+    np.testing.assert_allclose(
+        m["specific_volatility"],
+        plain["specific_volatility"] * m["specific_multiplier"],
+    )
+
+
+def test_regime_leaves_out_an_asset_that_made_its_industry():
+    """Alone in its industry an asset has no residual but rounding noise; the
+    others then join it."""
+    (returns, equity, industries, styles), _, _ = market(5, periods=401)
+    equity = equity.copy()
+    members = np.flatnonzero(industries[0] == 3)
+    equity[:320, members[1:]] = np.nan
+    equity[:, members[0]] = 1.0
+    model = dict(MODEL, lookback=70, minimum_observations=40)
+    model.update(regime_lookback=100, regime_half_life=42.0)
+    w = np.full((1, 80), 1 / 80)
+    args = dict(first=370, newey_west_lags=0)
+    m = qb.factor_risk_model(returns, equity, industries, styles, **model)
+    assert m["specific_multiplier"] == pytest.approx(1.0, abs=0.1)
+    r = qb.factor_risk_backtest(
+        returns, equity, industries, styles, portfolios=w, **args, **model
+    )
+    assert r["bias"][0]["value"] == pytest.approx(1.0, abs=0.4)
+
+
+def test_regime_backtest_is_the_model_of_each_date():
+    (returns, equity, industries, styles), _, _ = market(6, periods=200)
+    industries = industries.copy()
+    industries[:10, ::9] = 4  # an industry that only the regime reads
+    w = np.full((1, 80), 1 / 80)
+    model = dict(MODEL, lookback=100, regime_lookback=60, regime_half_life=20.0)
+    r = qb.factor_risk_backtest(
+        returns[8:],
+        equity[8:],
+        np.where(industries == 4, 0, industries)[8:],
+        styles[8:],
+        portfolios=w,
+        newey_west_lags=0,
+        **model,
+    )
+    assert r["as_of"][0] == 160
+    for f in (0, 15, 30):
+        m = qb.factor_risk_model(
+            returns[8:],
+            equity[8:],
+            np.where(industries == 4, 0, industries)[8:],
+            styles[8:],
+            as_of=160 + f,
+            portfolios=w,
+            **model,
+        )
+        assert r["volatility"][f, 0] == m["portfolios"][0]["volatility"]
+    # An industry of the rows that only the regime reads is not ignored.
+    for call, extra in (
+        (qb.factor_risk_model, dict(as_of=165)),
+        (qb.factor_risk_backtest, dict(portfolios=w, newey_west_lags=0, first=165)),
+    ):
+        with pytest.raises(qb.Error, match="industry 4 has no asset"):
+            call(returns, equity, industries, styles, **extra, **model)
+
+
+def test_regime_adjustment_changes_little_when_volatility_does_not_move():
+    model = dict(MODEL, regime_lookback=250, regime_half_life=42.0)
+    multipliers = []
+    for seed in range(20):
+        m = qb.factor_risk_model(*market(seed)[0], **model)
+        multipliers.append([m["factor_multiplier"], m["specific_multiplier"]])
+    np.testing.assert_allclose(np.mean(multipliers, axis=0), 1.0, atol=0.03)
+
+
+def test_regime_adjustment_needs_its_history():
+    tables, _, _ = market(1, periods=300)
+    with pytest.raises(qb.Error, match="row 350"):
+        qb.factor_risk_model(
+            *tables, **dict(MODEL, regime_lookback=100, regime_half_life=42.0)
+        )
+    with pytest.raises(qb.Error, match="before the data"):
+        qb.factor_risk_backtest(
+            *tables,
+            portfolios=np.full((1, 80), 1 / 80),
+            newey_west_lags=0,
+            **dict(MODEL, regime_lookback=2**64 - 100, regime_half_life=42.0),
+        )
+    for lookback, half_life in ((10, 0.0), (0, 42.0), (10, np.nan)):
+        wrong = dict(MODEL, regime_lookback=lookback, regime_half_life=half_life)
+        with pytest.raises(qb.Error, match="zero for both"):
+            qb.factor_risk_model(*tables, **wrong)
 
 
 def test_noise_is_read_with_the_weights_of_the_factors():

@@ -145,6 +145,7 @@ at its end, when it has decided nothing.
 | Portfolio | `equal_weight`, `minimum_variance`, `maximum_sharpe`, `risk_parity`, each over an optional mask; `long_short` long only in equal weights | B11 |
 | Portfolio | `long_short` with a short leg or other weights, `rank_weights`, `proportional` | B13 |
 | Portfolio | `pairs_distance` (Gatev, Goetzmann & Rouwenhorst 2006), whose rules are in ADR-022 | B19 |
+| Portfolio | `stat_arb_residual` and `stat_arb_pca` (Avellaneda & Lee 2010), whose rules are in ADR-026 and ADR-029 | B19 |
 | Overlay | `target_volatility`, `volatility_cap`, `risk_contribution_cap`, `max_weight` (the rules of ADR-018); estimators `realized(window)`, `ewma(decay, window)` | B11 |
 | Overlay | `neutral(dollar \| beta \| sector)`, `max_gross` | B13 |
 | Named signals | `grinold_alpha(score, ic, horizon, volatility)` (ADR-027) | B21 |

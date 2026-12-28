@@ -46,7 +46,12 @@ def stocks():
             volume=rng.uniform(1e5, 1e6, close.shape),
             universes={"sp500_members": members},
             factors=factors,
-            groups={"sector": np.arange(STOCKS) % 4},
+            groups={
+                "sector": np.arange(STOCKS) % 4,
+                # The first four stocks stand for the four sectors.
+                "market_etf": np.where(np.arange(STOCKS) == 0, 0, -1),
+                "sector_etf": np.where(np.arange(STOCKS) < 4, np.arange(STOCKS), -1),
+            },
             fundamentals={
                 name: (which, when, rng.uniform(50.0, 150.0, len(which)))
                 for name in (
@@ -133,7 +138,10 @@ def test_every_script_of_the_corpus_runs(entry):
     # equal weights: nothing of the legs, the bands or the limits of the script.
     equal = result["equal_weight"]
     assert (equal["shares"] >= 0.0).all() and (equal["shares"] != 0.0).any()
-    assert (result["buy_and_hold"] is None) == ("pairs_distance" in entry["script"])
+    assert (result["buy_and_hold"] is None) == any(
+        method in entry["script"]
+        for method in ("pairs_distance", "stat_arb_residual", "stat_arb_pca")
+    )
 
 
 MONTHLY = 'strategy "t"\nuniverse all\nschedule rebalance monthly\n'

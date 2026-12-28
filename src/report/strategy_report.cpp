@@ -671,6 +671,95 @@ namespace quantBacktest
 
         // ---- Exposure ----
 
+        // The risk of the book by a factor risk model: its volatility before the
+        // fact, where it comes from, and whether what followed agreed.
+        void exAnteRisk(const Context &c, ReportSection &s)
+        {
+            if (c.in.factor_risk == nullptr)
+            {
+                omit(s, "ex_ante_risk", "the risk of the book was not given: run strategy_factor_risk on this run and pass its result as factor_risk");
+                return;
+            }
+            const FactorRiskPath &risk = *c.in.factor_risk;
+            const Index factors = risk.factor_names.size();
+            std::vector<Date> known;
+            std::vector<Date> held;
+            std::vector<Real> volatility;
+            // Shares of the volatility: market, industries, styles, specific.
+            std::array<std::vector<Real>, 4> shares;
+            std::vector<std::vector<Real>> exposures(factors);
+            std::vector<std::vector<Real>> contributions(factors + 1);
+            for (Index t = 0; t < risk.dates.size(); ++t)
+            {
+                const Real total = risk.volatility[t];
+                if (is_missing(total))
+                {
+                    continue;
+                }
+                known.push_back(risk.dates[t]);
+                volatility.push_back(total * std::sqrt(c.ppy));
+                if (!(total > 0.0))
+                {
+                    continue;
+                }
+                held.push_back(risk.dates[t]);
+                std::array<Real, 4> day{};
+                for (Index k = 0; k < factors; ++k)
+                {
+                    const Real share = risk.factor_contributions[t * factors + k] / total;
+                    day[k == 0 ? 0 : (k <= risk.industries ? 1 : 2)] += share;
+                    contributions[k].push_back(share);
+                    exposures[k].push_back(risk.exposures[t * factors + k]);
+                }
+                day[3] = risk.specific_contribution[t] / total;
+                contributions[factors].push_back(day[3]);
+                for (Index b = 0; b < 4; ++b)
+                {
+                    shares[b].push_back(day[b]);
+                }
+            }
+            if (held.empty())
+            {
+                omit(s, "ex_ante_risk", "the risk model covers the book on no date where it held something");
+                return;
+            }
+            const auto average = [](const std::vector<Real> &x)
+            { return std::accumulate(x.begin(), x.end(), 0.0) / static_cast<Real>(x.size()); };
+            const std::string sample = counted(held.size(), "date") + " held and covered by the model, of the " + counted(risk.dates.size(), "date") + " it was run on";
+            Estimate bias = risk.bias;
+            bias.convention += "; it leaves out " + counted(risk.omitted, "date") + " with a holding that the model does not cover and " +
+                               counted(risk.unrealized, "date") + " with a holding that has no next return";
+            s.figures.push_back({"risk_bias_statistic", std::move(bias)});
+            s.figures.push_back({"average_ex_ante_volatility", exact(average(volatility), c.confidence,
+                                                                     "mean of the volatility forecast at each close for the next period, annualised by the root of the periods per year, zero on a date without a position; " + risk.convention,
+                                                                     "annualised volatility")});
+            const char *names[] = {"market", "industries", "styles", "specific"};
+            const char *unit = "fraction of the ex-ante volatility";
+            for (Index b = 0; b < 4; ++b)
+            {
+                const std::string what = std::string("contribution of ") + (b == 3 ? "the specific risk" : (b == 0 ? "the market" : std::string("the ") + names[b])) +
+                                         " to the ex-ante volatility, over that volatility: the four shares sum to one, and a share is negative where it hedges the rest";
+                s.figures.push_back({std::string("risk_share_") + names[b], exact(average(shares[b]), c.confidence, "mean " + what + "; " + sample, unit)});
+                s.charts.push_back(c.overTime(std::string("risk_share_") + names[b], held, shares[b], unit, what));
+            }
+            s.charts.push_back(c.overTime("ex_ante_volatility", known, volatility, "annualised volatility",
+                                          "volatility forecast at the close for the next period, annualised; " + risk.convention));
+            const auto spread = [&](std::string name, const std::vector<std::vector<Real>> &series, const char *of, std::string convention)
+            {
+                Table table;
+                table.name = std::move(name);
+                table.convention = std::move(convention) + "; three rows: the mean, the minimum and the maximum over the " + sample;
+                for (Index k = 0; k < series.size(); ++k)
+                {
+                    const auto [low, high] = std::minmax_element(series[k].begin(), series[k].end());
+                    table.columns.push_back({k < factors ? risk.factor_names[k] : "specific", of, {average(series[k]), *low, *high}});
+                }
+                s.tables.push_back(std::move(table));
+            };
+            spread("factor_exposures", exposures, "exposure", "exposure of the book to each factor: the sum over the assets of weight times exposure");
+            spread("factor_risk_shares", contributions, unit, "contribution of each factor to the ex-ante volatility, over that volatility");
+        }
+
         ReportSection exposure(const Context &c)
         {
             ReportSection s{"exposure", {}, {}, {}, {}};
@@ -680,6 +769,7 @@ namespace quantBacktest
                 {
                     omit(s, name, "the exposure of the book was not given");
                 }
+                exAnteRisk(c, s);
                 return s;
             }
             const Index assets = c.in.exposure.cols();
@@ -755,6 +845,7 @@ namespace quantBacktest
                                               "summed exposure over the value of the " + counted(assets - shown, "other asset")));
             }
             omit(s, "weights_by_sector", "no sector map is an input of the report yet");
+            exAnteRisk(c, s);
             return s;
         }
 
@@ -1908,6 +1999,67 @@ namespace quantBacktest
         if (in.cost_sensitivity != nullptr)
         {
             curve(in.cost_sensitivity->points, "the cost sensitivity");
+        }
+        if (in.factor_risk != nullptr)
+        {
+            const FactorRiskPath &risk = *in.factor_risk;
+            const Index rows = risk.dates.size();
+            const Index factors = risk.factor_names.size();
+            if (rows == 0 || factors < 1 + risk.industries || risk.volatility.size() != rows || risk.specific_contribution.size() != rows || (!in.exposure.empty() && risk.weights.size() != rows * in.exposure.cols()) ||
+                risk.exposures.size() != rows * factors || risk.factor_contributions.size() != rows * factors)
+            {
+                throw Error("strategy report: the ex-ante risk must have one row per date, one name per factor and the weights of every asset of the run");
+            }
+            for (Index t = 0; t < rows; ++t)
+            {
+                if ((t > 0 && risk.dates[t] <= risk.dates[t - 1]) || !std::binary_search(in.dates.begin(), in.dates.end(), risk.dates[t]))
+                {
+                    throw Error("strategy report: the ex-ante risk was not computed on this run, " + format_date(risk.dates[t]) + " is not one of its dates in order");
+                }
+            }
+            for (Index k = 0; k < factors; ++k)
+            {
+                const std::string &name = risk.factor_names[k];
+                if ((k == 0) != (name == "market") || name == "specific" || std::count(risk.factor_names.begin(), risk.factor_names.end(), name) > 1)
+                {
+                    throw Error("strategy report: the factors of the ex-ante risk need different names, the first 'market' and none 'specific': '" + name + "'");
+                }
+            }
+            for (Index t = 0; t < rows; ++t)
+            {
+                const Index day = static_cast<Index>(std::lower_bound(in.dates.begin(), in.dates.end(), risk.dates[t]) - in.dates.begin());
+                for (Index a = 0; a < in.exposure.cols(); ++a)
+                {
+                    if (!(std::abs(in.exposure(day, a) / in.value[day] - risk.weights[t * in.exposure.cols() + a]) <= 1e-9))
+                    {
+                        throw Error("strategy report: the ex-ante risk was computed on another book, its weights differ on " + format_date(risk.dates[t]));
+                    }
+                }
+                if (is_missing(risk.volatility[t]))
+                {
+                    continue;
+                }
+                Real sum = risk.specific_contribution[t];
+                bool finite = risk.volatility[t] >= 0.0 && std::isfinite(risk.volatility[t]);
+                for (Index k = 0; k < factors; ++k)
+                {
+                    sum += risk.factor_contributions[t * factors + k];
+                    finite = finite && std::isfinite(risk.exposures[t * factors + k]);
+                }
+                if (!finite || !(std::abs(sum - risk.volatility[t]) <= 1e-9 * risk.volatility[t]))
+                {
+                    throw Error("strategy report: the contributions of the ex-ante risk do not sum to its volatility on " + format_date(risk.dates[t]));
+                }
+            }
+            if (!std::isfinite(risk.bias.value))
+            {
+                throw Error("strategy report: the bias statistic of the ex-ante risk is not a number");
+            }
+            if (risk.bias.confidence != config.performance.confidence)
+            {
+                throw Error("strategy report: the ex-ante risk was computed at a confidence of " + number(risk.bias.confidence) + ", the report is at " +
+                            number(config.performance.confidence) + ": run it again at the report's level");
+            }
         }
         if (!in.exposure.empty() && in.exposure.rows() != days)
         {

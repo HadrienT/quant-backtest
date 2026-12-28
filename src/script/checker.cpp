@@ -235,9 +235,13 @@ namespace quantBacktest::script
             }
             if (op == "volatility" || op == "ewma_volatility" || op == "beta" || op == "residual_volatility" || op == "realized" || op == "ewma" ||
                 op == "equal_weight" || is_optimised(op) || op == "risk_parity" || op == "long_short" ||
-                op == "rank_weights" || op == "proportional" || op == "betting_against_beta")
+                op == "rank_weights" || op == "proportional" || op == "betting_against_beta" || op == "stat_arb_residual")
             {
                 return {span(node.argument("window"))};
+            }
+            if (op == "stat_arb_pca")
+            {
+                return {span(node.argument("correlation"))};
             }
             if (op == "pairs_distance")
             {
@@ -1006,7 +1010,50 @@ namespace quantBacktest::script
                 {
                     error(node.argument("formation").at, "the standard deviation of a pair needs at least 2 daily returns: write formation=2d or more");
                 }
-                if ((op == "rank_weights" || op == "proportional" || op == "betting_against_beta" || op == "ts_momentum" || op == "pairs_distance") &&
+                if (op == "stat_arb_residual" || op == "stat_arb_pca")
+                {
+                    const bool components = op == "stat_arb_pca";
+                    for (const char *table : {"sectors", "hedges"})
+                    {
+                        if (components && std::string(table) == "sectors")
+                        {
+                            continue;
+                        }
+                        const Node &group = node.argument(table);
+                        if (group.kind != Node::Kind::Group || group.text == "universe")
+                        {
+                            error(group.at, std::string("'") + table + "' of " + op + " is a table of 'groups', such as " + (components ? "market_etf" : "sector"));
+                        }
+                    }
+                    if (!components && node.argument("sectors").text == node.argument("hedges").text)
+                    {
+                        error(node.argument("hedges").at, "'sectors' and 'hedges' are two tables: an asset that stands for a sector is not a stock of it");
+                    }
+                    if (components)
+                    {
+                        const Node &window = node.argument("window");
+                        const Real least = node.argument("components").number + 4.0;
+                        if (window.number < least)
+                        {
+                            error(window.at, "a regression on that many components needs a window of at least " + std::to_string(static_cast<long long>(least)) + "d");
+                        }
+                        const Node &correlation = node.argument("correlation");
+                        if (correlation.number < window.number)
+                        {
+                            error(correlation.at, "the correlation matrix reads at least the days of the regressions: correlation must not be below window");
+                        }
+                    }
+                    for (const std::string side : {"long", "short"})
+                    {
+                        const Node &close = node.argument("close_" + side);
+                        if (close.number >= node.argument("open_" + side).number)
+                        {
+                            error(close.at, "a " + side + " closes nearer to zero than it opens: close_" + side + " must be below open_" + side);
+                        }
+                    }
+                }
+                if ((op == "rank_weights" || op == "proportional" || op == "betting_against_beta" || op == "ts_momentum" || op == "pairs_distance" ||
+                     op == "stat_arb_residual" || op == "stat_arb_pca") &&
                     node.type == Type::Portfolio && !options_.allow_short)
                 {
                     error(node.at, op + " holds a short leg: the run must allow short selling (allow_short)");
@@ -1737,9 +1784,46 @@ namespace quantBacktest::script
                 }
             }
 
+            // The residuals are read every day and a position closes on its
+            // s-score, whatever the weights are (ADR-026).
+            void residualsDomain(const Program &program)
+            {
+                const std::string &op = program.portfolio.text;
+                for (const Node &o : program.overlays)
+                {
+                    error(o.at, o.text + " does not apply to " + op +
+                                    ": the size of a position is fixed when it opens, and nothing may hold back its "
+                                    "closing");
+                }
+                const Node &drift = program.schedule.argument("drift");
+                if (!drift.is_none())
+                {
+                    error(drift.at, "drift does not apply to " + op + ": a leg grows with its own return until its position closes");
+                }
+                for (const char *name : {"cooldown", "min_trade"})
+                {
+                    const Node &value = program.schedule.argument(name);
+                    if (value.number != 0.0)
+                    {
+                        error(value.at, std::string(name) + " does not apply to " + op + ": it could hold back the closing of a position");
+                    }
+                }
+                const Node &rebalance = program.schedule.argument("rebalance");
+                if (!rebalance.is_none())
+                {
+                    error(rebalance.at, op + " reads its residuals after every close and trades when one crosses a threshold: it takes no calendar, "
+                                             "write rebalance none");
+                }
+            }
+
             void domain(const Program &program)
             {
                 const Node &portfolio = program.portfolio;
+                if (portfolio.text == "stat_arb_residual" || portfolio.text == "stat_arb_pca")
+                {
+                    residualsDomain(program);
+                    return;
+                }
                 if (portfolio.text == "pairs_distance")
                 {
                     pairsDomain(program);

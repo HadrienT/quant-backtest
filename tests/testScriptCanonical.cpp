@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "quantBacktest/construction/pairs.hpp"
+#include "quantBacktest/construction/residuals.hpp"
 #include "quantBacktest/script/strategy_script.hpp"
 
 #include "support/script_fuzz.hpp"
@@ -254,6 +255,90 @@ namespace quantBacktest::script
             const Validation changed = validate(text, shorts);
             ASSERT_TRUE(changed.ok) << text;
             EXPECT_NE(changed.fingerprint, v.fingerprint) << to;
+        }
+    }
+
+    // ADR-026: the same for the residuals.
+    TEST(ScriptCanonical, TheReadBackOfTheResidualsSaysEveryRule)
+    {
+        CheckOptions shorts;
+        shorts.allow_short = true;
+        const std::string script = "strategy \"t\"\nuniverse all\nschedule rebalance none\n"
+                                   "portfolio stat_arb_residual(sectors=sector, hedges=etf, window=60d, reversion=30d, open_long=1.25, close_long=0.5, "
+                                   "open_short=1.25, close_short=0.75, mean=centered, hedge=opening, size=2%)\n";
+        const Validation v = validate(script, shorts);
+        ASSERT_TRUE(v.ok) << format(v.errors.front());
+        for (const std::string &piece : std::vector<std::string>{
+                 "Avellaneda and Lee 2010",
+                 "over the last 60 trading days are regressed, with a constant, on those of its hedge",
+                 "the sectors of the stocks are each group of \"sector\"",
+                 "the hedge of a sector is the asset that each group of \"etf\" gives it",
+                 "kept if it reverts in fewer than 30 trading days",
+                 "around the mean of those of all the stocks whose model is kept that day",
+                 "bought when its s-score is under -1.25 and sold when it is above -0.5; it is sold short above 1.25 and bought back under 0.75",
+                 "The stock leg opens at 2% of the value",
+                 "of the day the position opened, where the paper hedges every day",
+                 "nor is the gross exposure",
+                 kResidualBrokenRule,
+                 kResidualGapRule,
+                 kResidualResentRule,
+                 "the portfolio is read after every close",
+                 "The first decision needs 60 trading days of data before it."})
+        {
+            EXPECT_NE(v.read_back.find(piece), std::string::npos) << "'" << piece << "' is missing from\n"
+                                                                  << v.read_back;
+        }
+        EXPECT_EQ(v.read_back.find("built once"), std::string::npos);
+        for (const auto &[from, to] : std::vector<std::pair<std::string, std::string>>{
+                 {"sectors=sector", "sectors=gics"}, {"hedges=etf", "hedges=funds"}, {"window=60d", "window=61d"}, {"reversion=30d", "reversion=20d"}, {"open_long=1.25", "open_long=1.5"}, {"close_long=0.5", "close_long=0.4"}, {"open_short=1.25", "open_short=1.5"}, {"close_short=0.75", "close_short=0.5"}, {"mean=centered", "mean=own"}, {"size=2%", "size=1%"}})
+        {
+            std::string text = script;
+            text.replace(text.find(from), from.size(), to);
+            const Validation changed = validate(text, shorts);
+            ASSERT_TRUE(changed.ok) << text;
+            EXPECT_NE(changed.fingerprint, v.fingerprint) << to;
+        }
+    }
+
+    // ADR-029: with principal components, and with a hedge set every day.
+    TEST(ScriptCanonical, TheReadBackOfTheComponentsSaysEveryRule)
+    {
+        CheckOptions shorts;
+        shorts.allow_short = true;
+        const std::string script = "strategy \"t\"\nuniverse all\nschedule rebalance none\n"
+                                   "portfolio stat_arb_pca(hedges=spy, correlation=252d, components=15, window=60d, reversion=30d, open_long=1.25, "
+                                   "close_long=0.5, open_short=1.25, close_short=0.75, mean=centered, hedge=daily, size=2%)\n";
+        const Validation v = validate(script, shorts);
+        ASSERT_TRUE(v.ok) << format(v.errors.front());
+        for (const std::string &piece : std::vector<std::string>{
+                 "Avellaneda and Lee 2010",
+                 "the correlation matrix of the daily total returns over the last 252 trading days",
+                 "gives its 15 first eigenportfolios",
+                 "over the last 60 trading days are regressed, with a constant, on those of these portfolios",
+                 "The hedge of every stock is the one asset in a group, each group of \"spy\" counting as the market",
+                 "kept if it reverts in fewer than 30 trading days",
+                 "the beta being that of the day on the hedge alone, over the days of the regression",
+                 "after every close, the hedge is set to minus the sum of that beta times the value held in each stock of its open positions",
+                 "nor is the gross exposure",
+                 kComponentsBrokenRule,
+                 kComponentsGapRule,
+                 kResidualResentRule,
+                 "the portfolio is read after every close",
+                 "The first decision needs 252 trading days of data before it."})
+        {
+            EXPECT_NE(v.read_back.find(piece), std::string::npos) << "'" << piece << "' is missing from\n"
+                                                                  << v.read_back;
+        }
+        EXPECT_EQ(v.read_back.find("where the paper hedges every day"), std::string::npos);
+        for (const auto &[from, to] : std::vector<std::pair<std::string, std::string>>{
+                 {"hedges=spy", "hedges=etf"}, {"correlation=252d", "correlation=253d"}, {"components=15", "components=14"}, {"window=60d", "window=61d"}, {"hedge=daily", "hedge=opening"}})
+        {
+            std::string text = script;
+            text.replace(text.find(from), from.size(), to);
+            const Validation changed = validate(text, shorts);
+            ASSERT_TRUE(changed.ok) << text;
+            EXPECT_NE(changed.fingerprint, v.fingerprint) << to;
+            EXPECT_NE(changed.read_back, v.read_back) << to;
         }
     }
 

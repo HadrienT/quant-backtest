@@ -43,6 +43,8 @@ namespace quantBacktest
                     return "each asset sized by its own signal, over the number of assets (Moskowitz, Ooi and Pedersen 2012, section 4.1)";
                 case AllocationMethod::PairsDistance:
                     return "pairs trading (Gatev, Goetzmann and Rouwenhorst 2006)";
+                case AllocationMethod::StatArbResidual:
+                    return "residual statistical arbitrage (Avellaneda and Lee 2010)";
             }
             return "";
         }
@@ -143,6 +145,34 @@ namespace quantBacktest
             CalendarSchedule calendar_;
         };
 
+        // The comparison of a portfolio of residuals, which has no calendar:
+        // the stocks that can have a model, in equal weights, on the first day
+        // of each month from the first full window on.
+        class EqualWeightOfResiduals final : public Strategy
+        {
+          public:
+            explicit EqualWeightOfResiduals(const ResidualConfig &residuals)
+                : residuals_(residuals) {}
+
+            void decide(const MarketView &market, const BookView &, Decision &decision) override
+            {
+                if (market.day() < residuals_.history() || !calendar_fires({CalendarRule::FirstDayOfMonth, 0, std::nullopt}, market.dates(), market.day()))
+                {
+                    return;
+                }
+                const std::vector<Index> eligible = residual_eligible(market, residuals_);
+                decision.kind = DecisionKind::TargetWeights;
+                decision.values.assign(market.assets(), 0.0);
+                for (const Index i : eligible)
+                {
+                    decision.values[i] = 1.0 / static_cast<Real>(eligible.size());
+                }
+            }
+
+          private:
+            ResidualConfig residuals_;
+        };
+
     } // namespace
 
     void AssetSelection::signal(const MarketView &, std::span<const std::uint8_t>, SignalDay &) const
@@ -153,7 +183,7 @@ namespace quantBacktest
     bool AllocationConfig::sells_short() const noexcept
     {
         return min_weight < 0.0 || method == AllocationMethod::RankWeights || method == AllocationMethod::Proportional ||
-               method == AllocationMethod::TimeSeries || method == AllocationMethod::PairsDistance ||
+               method == AllocationMethod::TimeSeries || method == AllocationMethod::PairsDistance || method == AllocationMethod::StatArbResidual ||
                (method == AllocationMethod::LongShort && short_leg);
     }
 
@@ -166,7 +196,8 @@ namespace quantBacktest
     {
         // A negative minimum weight is refused by the engine at the first
         // short order, as in B4.
-        const bool legs = isSignal(allocation.method) || allocation.method == AllocationMethod::PairsDistance;
+        const bool legs = isSignal(allocation.method) || allocation.method == AllocationMethod::PairsDistance ||
+                          allocation.method == AllocationMethod::StatArbResidual;
         if (legs && allocation.sells_short() && !backtest.allow_short)
         {
             throw Error("a portfolio with a short leg sells short: the run must allow short selling");
@@ -355,20 +386,38 @@ namespace quantBacktest
             }
         }
         const RebalancePolicy &policy = config.rebalancing;
-        validate(policy, config.lookback);
+        // The residuals have neither calendar nor trigger, which no other method
+        // may do without; what they refuse is checked below.
+        if (!config.residuals)
+        {
+            validate(policy, config.lookback);
+        }
         if (config.pairs.has_value() != (config.method == AllocationMethod::PairsDistance))
         {
             throw Error("pairs trading needs its own parameters, and no other method takes them");
         }
-        if (config.pairs)
+        if (config.residuals.has_value() != (config.method == AllocationMethod::StatArbResidual))
+        {
+            throw Error("residual statistical arbitrage needs its own parameters, and no other method takes them");
+        }
+        if (config.pairs || config.residuals)
         {
             if (config.selection || neutral.any() || config.max_gross || config.leg_beta || config.cohorts != 1 || config.band || config.min_weight != 0.0 ||
                 config.max_weight != 1.0)
             {
-                throw Error("a portfolio of pairs takes no selection, no neutrality, no bound on its weights or its gross exposure, no overlapping "
-                            "portfolio and no buy/hold band: they could block the closing of a pair");
+                throw Error(std::string("a portfolio of ") + (config.pairs ? "pairs" : "residuals") +
+                            " takes no selection, no neutrality, no bound on its weights or its gross exposure, no overlapping portfolio and no buy/hold "
+                            "band: they could block the closing of a " +
+                            (config.pairs ? "pair" : "position"));
             }
-            validate(*config.pairs, policy);
+            if (config.pairs)
+            {
+                validate(*config.pairs, policy);
+            }
+            else
+            {
+                validate(*config.residuals, policy);
+            }
         }
         const bool redistributes = (policy.volatility_cap && policy.volatility_cap->action == CapAction::Redistribute) ||
                                    (policy.risk_contribution_cap && policy.risk_contribution_cap->action == CapAction::Redistribute);
@@ -392,6 +441,10 @@ namespace quantBacktest
                 case OnUndefined::Cash:
                     return text + "; on a day when fewer pairs can be formed, every set ends and everything is sold";
             }
+        }
+        if (config_.residuals)
+        {
+            return quantBacktest::describe(*config_.residuals);
         }
         char bounds[96];
         std::snprintf(bounds, sizeof(bounds), "each weight between %g %% and %g %%", 100.0 * config_.min_weight, 100.0 * config_.max_weight);
@@ -543,6 +596,11 @@ namespace quantBacktest
         if (config_.pairs)
         {
             decidePairs(market, book, decision);
+            return;
+        }
+        if (config_.residuals)
+        {
+            decideResiduals(market, book, decision);
             return;
         }
         advanceShadow(market);
@@ -704,16 +762,7 @@ namespace quantBacktest
             sets_.push_back({std::move(*formed), first});
         }
 
-        // The engine drops what it cannot fill. No other rule would send it
-        // again: a closing that was dropped would leave a position for ever.
-        for (const Index i : book.unfilled)
-        {
-            if (sent[i] == 0 && !is_missing(market.close(t, i)))
-            {
-                sent[i] = 1;
-                reasons.push_back({RebalanceCause::Resent, i});
-            }
-        }
+        resend(market, book, sent, reasons);
 
         // Each asset sent gets one target: its open legs over all the pairs,
         // at their initial size, long minus short.
@@ -735,6 +784,114 @@ namespace quantBacktest
             }
         }
         emit(market, decision, std::move(weights), false, std::move(reasons), kNaN, kNaN, eligible);
+    }
+
+    // The engine drops what it cannot fill. No other rule would send it again:
+    // a closing that was dropped would leave a position for ever.
+    void AllocationStrategy::resend(const MarketView &market, const BookView &book, std::vector<std::uint8_t> &sent,
+                                    std::vector<RebalanceReason> &reasons) const
+    {
+        for (const Index i : book.unfilled)
+        {
+            if (sent[i] == 0 && !is_missing(market.close(market.day(), i)))
+            {
+                sent[i] = 1;
+                reasons.push_back({RebalanceCause::Resent, i});
+            }
+        }
+    }
+
+    // ADR-026. As for the pairs, the sides are read after every close, whatever
+    // orders wait.
+    void AllocationStrategy::decideResiduals(const MarketView &market, const BookView &book, Decision &decision)
+    {
+        if (market.shows_products())
+        {
+            throw Error("residual statistical arbitrage does not run over futures products: it needs stocks and the hedge of their sector");
+        }
+        const Index assets = market.assets();
+        const Date today = market.date(market.day());
+        if (!residualBook_)
+        {
+            residualBook_.emplace(*config_.residuals);
+            openResidual_.assign(assets, npos);
+        }
+        std::vector<ResidualChange> changes;
+        residualBook_->advance(market, changes);
+
+        std::vector<RebalanceReason> reasons;
+        // The assets sent today: the stocks that changed side and their hedges.
+        std::vector<std::uint8_t> sent(assets, 0);
+        for (const ResidualChange &change : changes)
+        {
+            Index &open = openResidual_[change.stock];
+            if (change.cause == RebalanceCause::PairOpened)
+            {
+                open = residuals_.size();
+                residuals_.push_back({change.stock, change.hedge, change.side, residualBook_->stocks()[change.stock].beta, change.observed, today, std::nullopt,
+                                      RebalanceCause::PairClosed});
+            }
+            else
+            {
+                residuals_[open].closed = today;
+                residuals_[open].cause = change.cause;
+                open = npos;
+            }
+            reasons.push_back({change.cause, change.stock, change.observed, change.limit, change.hedge});
+            sent[change.stock] = 1;
+            sent[change.hedge] = 1;
+        }
+        const std::vector<ResidualState> &stocks = residualBook_->stocks();
+        std::vector<Real> weights = residualBook_->weights(held_);
+        if (config_.residuals->daily_hedge)
+        {
+            // Every hedge of an open position, on a day with a quote.
+            std::vector<std::uint8_t> hedges(assets, 0);
+            for (const ResidualState &state : stocks)
+            {
+                if (state.side != 0)
+                {
+                    hedges[state.hedge] = 1;
+                }
+            }
+            for (Index i = 0; i < assets; ++i)
+            {
+                if (hedges[i] != 0 && sent[i] == 0 && !is_missing(market.close(market.day(), i)) && weights[i] != held_[i])
+                {
+                    sent[i] = 1;
+                    reasons.push_back({RebalanceCause::HedgeAdjusted, i, held_[i], weights[i]});
+                }
+            }
+        }
+        resend(market, book, sent, reasons);
+
+        for (Index i = 0; i < assets; ++i)
+        {
+            weights[i] = sent[i] != 0 ? weights[i] : kNaN;
+        }
+        emit(market, decision, std::move(weights), false, std::move(reasons), kNaN, kNaN, residualBook_->modelled());
+    }
+
+    std::vector<LiveResidual> AllocationStrategy::live_residuals() const
+    {
+        std::vector<LiveResidual> out;
+        if (!residualBook_)
+        {
+            return out;
+        }
+        const std::vector<ResidualState> &stocks = residualBook_->stocks();
+        for (Index i = 0; i < stocks.size(); ++i)
+        {
+            if (stocks[i].side != 0)
+            {
+                out.push_back({i, stocks[i], residuals_[openResidual_[i]].opened});
+            }
+            else if (stocks[i].modelled)
+            {
+                out.push_back({i, stocks[i], std::nullopt});
+            }
+        }
+        return out;
     }
 
     std::vector<LivePair> AllocationStrategy::live_pairs() const
@@ -1833,7 +1990,8 @@ namespace quantBacktest
             out.columns = roots->columns();
         }
         const bool pairs = allocation.pairs.has_value();
-        const double runs = (backtest.costs != nullptr ? 4.0 : 3.0) - (pairs ? 1.0 : 0.0);
+        const bool residuals = allocation.residuals.has_value();
+        const double runs = (backtest.costs != nullptr ? 4.0 : 3.0) - (pairs || residuals ? 1.0 : 0.0);
         double done = 1.0;
         AllocationStrategy strategy(allocation);
         out.description = strategy.describe();
@@ -1842,6 +2000,7 @@ namespace quantBacktest
         out.allocations = strategy.history();
         out.undefined_days = strategy.undefined_days();
         out.pairs = strategy.pairs();
+        out.residuals = strategy.residuals();
 
         // The data were controlled by the first run.
         BacktestConfig again = backtest;
@@ -1853,6 +2012,17 @@ namespace quantBacktest
             out.equal_weight = run_strategy(market, equalWeight, nullptr, again, share(control, done++ / runs, 1.0 / runs));
             out.buy_and_hold_omitted = "not given: the first decision of a portfolio of pairs is the first pair to open, two legs of a small part of the "
                                        "capital, and holding it would compare nothing";
+        }
+        else if (residuals)
+        {
+            EqualWeightOfResiduals equalWeight(*allocation.residuals);
+            out.equal_weight = run_strategy(market, equalWeight, nullptr, again, share(control, done++ / runs, 1.0 / runs));
+            out.equal_weight_rule = std::string(allocation.residuals->components > 0
+                                                    ? "the stocks in the universe and quoted on every day of the window of the correlation matrix"
+                                                    : "the stocks in the universe and quoted on every day of the window, as the hedge of their sector is") +
+                                    ", in equal weights, rebalanced on the first trading day of each month: the strategy has no calendar to follow";
+            out.buy_and_hold_omitted = "not given: the first decision of a portfolio of residuals is the first position to open, a small part of the capital "
+                                       "against its hedge, and holding it would compare nothing";
         }
         else
         {
@@ -1918,6 +2088,7 @@ namespace quantBacktest
         out.held = strategy.held();
         out.undefined_days = strategy.undefined_days();
         out.pairs = strategy.live_pairs();
+        out.residuals = strategy.live_residuals();
         const std::vector<AllocationRecord> &history = strategy.history();
         if (!history.empty() && history.back().date == out.as_of)
         {

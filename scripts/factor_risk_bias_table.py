@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Print the tables of ADR-025: the factor risk model on simulated markets.
 
-Three tables on markets whose risk is known, then two shorter measures:
+Three tables on markets whose risk is known, then three other measures:
 1. what a forecast of the model leaves out, against the true covariance, with and
    without the corrections of the model, over independent markets;
 2. the bias statistic on the returns that follow, one market per row;
 3. the same when the volatility of the market moves, which the model does not know;
-4. what is left of a shock on the volatility of one industry;
-5. how often the interval of the bias statistic holds 1 when the forecasts are right.
+4. the risk of the next day when the volatility moves and when it does not, with
+   and without the volatility regime adjustment;
+5. what is left of a shock on the volatility of one industry;
+6. how often the interval of the bias statistic holds 1 when the forecasts are right.
 
 It needs the quantbacktest wheel (scripts/build_wheel.sh).
 
@@ -34,6 +36,9 @@ MODEL = dict(
     minimum_observations=60,
     seed=1,
 )
+# USE4S reads its volatility regime with a half-life of 42 days (USE4, table 4.1).
+NO_REGIME = dict(regime_lookback=0, regime_half_life=0.0)
+REGIME_LOOKBACK = 252
 SIMULATIONS = 50
 NAMES = [
     "market",
@@ -81,6 +86,7 @@ class Market:
         f = rng.multivariate_normal(np.zeros(factors), covariance, periods)
         u = rng.normal(size=(periods, assets)) * specific
         self.returns = (f @ x.T + u) * level[:, None]
+        self.level = level
         self.equity, self.code, self.raw, self.x = equity, code, raw, x
         # The regression of the model, for the portfolios of its factors and
         # for the version without corrections.
@@ -143,7 +149,7 @@ def risk_ratios(assets, seed):
     covariances = [uncorrected(market)]
     for simulations in (0, SIMULATIONS):
         m = qb.factor_risk_model(
-            *market.tables(), eigenfactor_simulations=simulations, **MODEL
+            *market.tables(), eigenfactor_simulations=simulations, **NO_REGIME, **MODEL
         )
         x = m["exposures"]
         covariances.append(
@@ -178,9 +184,50 @@ def bias(assets, forecasts, seed, regimes, threads):
         newey_west_lags=20 if regimes else 0,
         eigenfactor_simulations=0,
         threads=threads,
+        **NO_REGIME,
         **MODEL,
     )
     return r["bias"] + r["optimized_bias"]
+
+
+def moving_risk(seed, half_life, regimes, threads, assets=200, forecasts=100):
+    """Forecasts every 10 periods against the volatility the market really has the
+    day after: mean of true over forecast variance, and mean squared error of the
+    logarithm of the volatility, per portfolio."""
+    step, first = 10, LOOKBACK + REGIME_LOOKBACK
+    market = Market(assets, first + step * forecasts + 1, seed, regimes)
+    regime = dict(regime_lookback=REGIME_LOOKBACK, regime_half_life=half_life)
+    given, alphas = market.given(), market.alphas()
+    r = qb.factor_risk_backtest(
+        *market.tables(),
+        portfolios=given,
+        alphas=alphas,
+        first=first,
+        horizon=step,
+        newey_west_lags=0,
+        eigenfactor_simulations=0,
+        threads=threads,
+        **(regime if half_life else NO_REGIME),
+        **MODEL,
+    )
+    given = np.broadcast_to(given, (forecasts, *given.shape))
+    held = np.concatenate([given, r["optimized_weights"]], axis=1)
+    true = np.einsum("tpi,ij,tpj->tp", held, market.true, held, optimize=True)
+    true *= market.level[r["as_of"] + 1][:, None] ** 2
+    ratio = true / (r["volatility"] ** 2 / step)
+    return ratio.mean(axis=0), (np.log(ratio) ** 2).mean(axis=0) / 4
+
+
+def moving(half_life, regimes, worlds, threads):
+    both = np.array(
+        [moving_risk(2000 + k, half_life, regimes, threads) for k in range(worlds)]
+    )
+    mean = both.mean(axis=0)
+    error = both[:, 0].std(axis=0, ddof=1) / np.sqrt(worlds) / (2 * np.sqrt(mean[0]))
+    return [
+        f"{np.sqrt(mean[0, p]):.3f} ({error[p]:.3f}); {np.sqrt(mean[1, p]):.0%}"
+        for p in range(len(NAMES))
+    ]
 
 
 def industry_shock(seed, factor, half_life, assets=200, length=60):
@@ -196,7 +243,11 @@ def industry_shock(seed, factor, half_life, assets=200, length=60):
     held = members / members.sum() - market.equity / market.equity.sum()
     model = dict(MODEL, volatility_half_life=half_life, specific_half_life=half_life)
     m = qb.factor_risk_model(
-        *market.tables(), eigenfactor_simulations=0, portfolios=held[None], **model
+        *market.tables(),
+        eigenfactor_simulations=0,
+        portfolios=held[None],
+        **NO_REGIME,
+        **model,
     )
     w = 0.5 ** (np.arange(LOOKBACK)[::-1] / half_life)
     past = market.returns[-LOOKBACK:] @ held
@@ -226,6 +277,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--worlds", type=int, default=100)
     parser.add_argument("--forecasts", type=int, default=1000)
+    parser.add_argument("--moving-worlds", type=int, default=10)
     parser.add_argument("--threads", type=int, default=1)
     args = parser.parse_args()
     for assets in (200, 500):
@@ -249,6 +301,21 @@ def main():
         ["market A", "market B", "volatility that moves"],
         list(zip(*columns)),
     )
+    for regimes in (True, False):
+        show(
+            "Risk of the next day, bias (standard error); typical error of a forecast,"
+            f" 200 assets, {args.moving_worlds} markets, volatility that"
+            + (" moves" if regimes else " does not move"),
+            ["model", "regime, half-life 42", "regime, half-life 21"],
+            list(
+                zip(
+                    *(
+                        moving(h, regimes, args.moving_worlds, args.threads)
+                        for h in (0.0, 42.0, 21.0)
+                    )
+                )
+            ),
+        )
     print(
         "\nLargest industry less the market, forecast over its own recent"
         f" volatility, 200 assets, {args.worlds} markets\n"

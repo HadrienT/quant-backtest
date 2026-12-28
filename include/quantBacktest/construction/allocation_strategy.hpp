@@ -4,6 +4,7 @@
 #include "quantBacktest/construction/futures_roots.hpp"
 #include "quantBacktest/construction/pairs.hpp"
 #include "quantBacktest/construction/rebalance_policy.hpp"
+#include "quantBacktest/construction/residuals.hpp"
 #include "quantBacktest/construction/signal_portfolio.hpp"
 #include "quantBacktest/core/run_control.hpp"
 #include "quantBacktest/core/types.hpp"
@@ -48,6 +49,10 @@ namespace quantBacktest
         /// it takes its parameters in `AllocationConfig::pairs`, forms its
         /// pairs on the calendar and reads their sides every day.
         PairsDistance,
+        /// Residual statistical arbitrage (Avellaneda and Lee 2010, ADR-026):
+        /// it takes its parameters in `AllocationConfig::residuals` and reads
+        /// its sides every day, without a calendar.
+        StatArbResidual,
     };
 
     /// What the strategy does on a day when the portfolio asked for does not
@@ -246,6 +251,9 @@ namespace quantBacktest
         /// the weights being refused.
         std::optional<PairsConfig> pairs;
 
+        /// The same for stat_arb_residual.
+        std::optional<ResidualConfig> residuals;
+
         /// Not empty: the data are too short for a decision, unless a day
         /// without a portfolio sells everything (`OnUndefined::Cash`) before a
         /// scaling by the realized volatility has its window. A run or a
@@ -322,6 +330,15 @@ namespace quantBacktest
         /// strategy was asked to decide.
         std::vector<LivePair> live_pairs() const;
 
+        /// For stat_arb_residual: every position opened so far, in the order
+        /// of the openings, then of the stocks.
+        const std::vector<ResidualRecord> &residuals() const noexcept { return residuals_; }
+
+        /// For stat_arb_residual: the stocks with a model that is kept or with
+        /// an open position, after the last day the strategy was asked to
+        /// decide.
+        std::vector<LiveResidual> live_residuals() const;
+
         /// The method and its parameters, in English.
         std::string describe() const;
 
@@ -334,6 +351,8 @@ namespace quantBacktest
         };
 
         void decidePairs(const MarketView &market, const BookView &book, Decision &decision);
+        void decideResiduals(const MarketView &market, const BookView &book, Decision &decision);
+        void resend(const MarketView &market, const BookView &book, std::vector<std::uint8_t> &sent, std::vector<RebalanceReason> &reasons) const;
         void estimate(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
         void estimateOrThrow(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
         void sellEverything(const MarketView &market, Decision &decision, std::vector<RebalanceReason> reasons);
@@ -381,6 +400,11 @@ namespace quantBacktest
         /// The live sets of pairs, oldest first: a cache of `fold_pairs`.
         std::vector<LiveSet> sets_;
         std::vector<PairRecord> pairs_;
+        /// The sides of the residuals: a cache of `fold_residuals`.
+        std::optional<ResidualBook> residualBook_;
+        std::vector<ResidualRecord> residuals_;
+        /// For each asset, its open position in `residuals_`; `npos` for none.
+        std::vector<Index> openResidual_;
     };
 
     /// Throws when the allocation needs what the run does not allow: short
@@ -408,6 +432,8 @@ namespace quantBacktest
         std::vector<UndefinedDay> undefined_days;
         /// For pairs_distance: the pairs alive on the decision day.
         std::vector<LivePair> pairs;
+        /// For stat_arb_residual: the stocks with a model or a position.
+        std::vector<LiveResidual> residuals;
     };
 
     DecisionAt decide_at(const MarketData &market, const AllocationConfig &allocation, const BacktestConfig &backtest, const RunControl &control = {},
@@ -431,9 +457,12 @@ namespace quantBacktest
     ///   cash on a day when none can, or when its positions are too few for
     ///   the risk-contribution cap; for
     ///   pairs_distance, over the assets eligible for formation, from the
-    ///   first formation date on;
-    /// - buy and hold of the strategy's first weights; not for pairs_distance,
-    ///   whose first decision is the first pair to open (ADR-022, choice 9).
+    ///   first formation date on; for stat_arb_residual, which has no
+    ///   calendar, over the stocks quoted over the window, as their hedge is,
+    ///   on the first day of each month;
+    /// - buy and hold of the strategy's first weights; not for pairs_distance
+    ///   and stat_arb_residual, whose first decision is the first position to
+    ///   open (ADR-022, choice 9).
     ///
     /// - the strategy itself without costs, when it has costs.
     ///
@@ -447,6 +476,9 @@ namespace quantBacktest
         /// says why.
         std::optional<BacktestResult> buy_and_hold;
         std::string buy_and_hold_omitted;
+        /// What the equal-weight portfolio is, when it does not follow the
+        /// calendar of the strategy; else empty.
+        std::string equal_weight_rule;
         /// The strategy again with no transaction cost at all: gross and net
         /// side by side (section 5.2). Absent when the run had no cost.
         std::optional<BacktestResult> gross;
@@ -460,6 +492,8 @@ namespace quantBacktest
         std::vector<StrategyColumn> columns;
         /// For pairs_distance: every pair formed, and what it did.
         std::vector<PairRecord> pairs;
+        /// For stat_arb_residual: every position.
+        std::vector<ResidualRecord> residuals;
     };
 
     /// With futures in the market, `futures` says how the products map to

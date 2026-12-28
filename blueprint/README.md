@@ -161,8 +161,8 @@ graph LR
 | B16 | Costs and capacity | #38 | [`wp/B16-costs-capacity.md`](wp/B16-costs-capacity.md) | Capacity curve (net Sharpe against capital, square-root impact), break-even capital, trading rules that cut costs (buy/hold spread), borrow cost from data |
 | B17 | Data biases | #9 | delivered (ADR-021) | Delisting returns once the data exists, fundamentals read at their filing date, liquidity filters as script operators |
 | B18 | Listed option strategies on historical chains | #15 | [`wp/B18-option-strategies.md`](wp/B18-option-strategies.md) | Option book accounting, put-write and buy-write against the Cboe benchmarks, delta-hedged options, costs as a share of the quoted spread |
-| B19 | Pairs and residual statistical arbitrage | #61 | [ADR-022](decisions.md), **proposed** | The state of a position opened at one threshold and closed at another; `pairs_distance` (Gatev, Goetzmann & Rouwenhorst 2006), then `stat_arb_residual` (Avellaneda & Lee 2010) |
-| B20 | Equity factor risk model | #113 | [ADR-025](decisions.md), **proposed** | Exposures to the market, industries and styles, factor covariance, specific risk, decomposition of the risk of a portfolio, judged by the bias statistic. Simulated markets only so far |
+| B19 | Pairs and residual statistical arbitrage | #61 | delivered ([ADR-022](decisions.md); [ADR-026](decisions.md); [ADR-029](decisions.md)) | The state of a position opened at one threshold and closed at another; `pairs_distance` (Gatev, Goetzmann & Rouwenhorst 2006), then `stat_arb_residual` and `stat_arb_pca` (Avellaneda & Lee 2010) |
+| B20 | Equity factor risk model | #113 | [ADR-025](decisions.md), **proposed** | Exposures to the market, industries and styles, factor covariance, specific risk, decomposition of the risk of a portfolio, judged by the bias statistic; the ex-ante risk of a run in its report. Simulated markets only so far |
 | B21 | Limits and expected returns in the optimizer | #9 | [ADR-027](decisions.md), **proposed** | Sector limits and a turnover limit as constraints of the optimisation; expected returns from a signal (Grinold 1994); mean-variance and Black-Litterman portfolios |
 
 **B13**. Accepted when: a quantile long-short portfolio on a synthetic signal has weights that sum
@@ -236,8 +236,8 @@ graph TD
 How to read it:
 
 - **B9 to B16 are delivered ([`wp/B16-costs-capacity.md`](wp/B16-costs-capacity.md); the borrow fees on real data wait for HadrienT/data-ingest#91).** Pairs and residual statistical arbitrage, taken out of
-  B12, are B19 (issue #61): ADR-022, on state in the language, is proposed and waits for the maintainer;
-  `pairs_distance` is written from it, `stat_arb_residual` is not.
+  B12, are B19 (issue #61): ADR-022, on state in the language, and ADR-026, on the residuals, are
+  accepted. Both strategies are written.
 - **B11 is the keystone** of the natural-language path. The assistant, the read-back, the
   promotion and the live decision all go through the script.
 - **B12 needs data that partly exists**: prices, `sec_fundamentals` with its `filed` date, and the
