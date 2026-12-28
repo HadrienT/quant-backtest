@@ -406,3 +406,93 @@ def test_numpy_values_describe_a_hedging_option_too():
         },
     )
     assert np.array_equal(plain["pnl"], same["pnl"])
+
+
+JUMPS = {"jump_intensity": 1.0, "jump_mean": -0.1, "jump_deviation": 0.1}
+MERTON = {**BLACK_SCHOLES, "model": "merton", **JUMPS}
+BATES = {**HESTON, "model": "bates", **JUMPS}
+SHORT = dict(strike=100.0, maturity=0.25, rebalances=13, paths=40, seed=3, threads=2)
+
+
+@pytest.mark.parametrize("world", [MERTON, BATES])
+def test_a_world_with_jumps_is_named_and_costs_more(world):
+    quiet = {**world, "jump_intensity": 0.0}
+    jumpy = qb.hedging_backtest(world, hedge="true_model", **SHORT)
+    calm = qb.hedging_backtest(quiet, hedge="true_model", **SHORT)
+    assert jumpy["premium"] > calm["premium"]
+    assert "jumps" in jumpy["convention"]
+    assert "jumps" not in calm["convention"]
+
+
+def test_jumps_are_given_whole_and_only_to_the_worlds_that_have_them():
+    with pytest.raises(qb.Error, match="jump_mean"):
+        incomplete = {k: v for k, v in MERTON.items() if k != "jump_mean"}
+        qb.hedging_backtest(incomplete, hedge="true_model", **SHORT)
+    with pytest.raises(qb.Error, match="has no jumps"):
+        qb.hedging_backtest({**HESTON, **JUMPS}, hedge="true_model", **SHORT)
+
+
+def test_local_volatility_says_how_well_it_is_calibrated():
+    local = qb.hedging_backtest(HESTON, hedge="local_volatility", **SHORT)
+    assert 0 < local["repricing_error"] < 0.01
+    assert local["largest_repricing_error"] >= local["repricing_error"]
+    other = qb.hedging_backtest(HESTON, hedge="black_scholes_implied", **SHORT)
+    assert other["repricing_error"] is None
+    with pytest.raises(qb.Error, match="shortest_quoted_maturity"):
+        qb.hedging_backtest(BATES, hedge="local_volatility", **SHORT)
+    jumpy = qb.hedging_backtest(
+        BATES, hedge="local_volatility", shortest_quoted_maturity=0.02, **SHORT
+    )
+    assert jumpy["repricing_error"] < 0.02
+
+
+BUCKETS = dict(
+    options=[
+        {"strike": 95.0, "maturity": 0.25, "is_call": True},
+        {"strike": 105.0, "maturity": 0.25, "is_call": False},
+    ],
+    hedge="black_scholes_implied",
+    dates_per_year=252.0,
+    paths=100,
+    seed=3,
+    moneyness_edges=np.array([0.9, 1.0, 1.1, 9.0]),
+    maturity_edges=[0.0, 0.125, 0.25],
+)
+
+
+def test_hedging_buckets_share_the_intervals_out():
+    table = qb.hedging_buckets(HESTON, threads=2, **BUCKETS)
+    buckets = table["buckets"]
+    assert len(buckets) == 6
+    assert sum(b["observations"] for b in buckets) + table["outside"] == 2 * 100 * 63
+    assert buckets[0]["moneyness"] == (0.9, 1.0)
+    assert buckets[0]["maturity"] == (0.0, 0.125)
+    measured = buckets[0]
+    assert set(measured["standard_deviation"]) == ESTIMATE_KEYS
+    assert measured["discretisation_noise"] > 0
+    assert measured["quantiles"]["0.01"] < measured["quantiles"]["0.99"]
+    again = qb.hedging_buckets(HESTON, threads=1, **BUCKETS)
+    assert repr(again) == repr(table)
+
+
+def test_a_bucket_without_paths_has_no_figure():
+    table = qb.hedging_buckets(HESTON, **{**BUCKETS, "moneyness_edges": [5.0, 6.0]})
+    assert table["buckets"][0]["paths"] == 0
+    assert table["buckets"][0]["standard_deviation"] is None
+    assert table["buckets"][0]["kurtosis"] is None
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ({"options": []}, "at least one option"),
+        ({"options": [{"strike": 95.0, "maturity": 0.25}]}, "is_call"),
+        ({"options": None}, "'options' must be a list"),
+        ({"dates_per_year": 250.0}, "whole number of intervals"),
+        ({"moneyness_edges": [1.0, 0.9]}, "moneyness_edges"),
+        ({"maturity_edges": "all"}, "maturity_edges"),
+    ],
+)
+def test_hedging_buckets_refuses_by_name(change, message):
+    with pytest.raises(qb.Error, match=message):
+        qb.hedging_buckets(HESTON, **{**BUCKETS, **change})

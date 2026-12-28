@@ -2361,14 +2361,32 @@ namespace
 
     // world: {"model": "black_scholes", "spot", "rate", "dividend_yield", "volatility"}
     //     or {"model": "heston", "spot", "rate", "dividend_yield", "v0", "kappa", "theta", "xi", "rho"}.
+    // "merton" is the first and "bates" the second, with the jumps: "jump_intensity"
+    // (per year), "jump_mean" and "jump_deviation" (of the log of the jump).
     // A model is named and given by its parameters: no object of the pricing
     // wheel crosses (ADR-005).
     qb::HedgingConfig hedgingConfig(const py::dict &world, double strike, double maturity, const py::object &isCall, std::size_t rebalances,
                                     std::size_t paths, std::uint64_t seed, std::size_t threads)
     {
         qb::HedgingConfig config;
-        config.world.kind = choose<qb::WorldKind>(text(world, "model", "world"), "model",
-                                                  {{"black_scholes", qb::WorldKind::BlackScholes}, {"heston", qb::WorldKind::Heston}});
+        const std::string model = text(world, "model", "world");
+        config.world.kind = choose<qb::WorldKind>(model, "model",
+                                                  {{"black_scholes", qb::WorldKind::BlackScholes},
+                                                   {"heston", qb::WorldKind::Heston},
+                                                   {"merton", qb::WorldKind::BlackScholes},
+                                                   {"bates", qb::WorldKind::Heston}});
+        const bool jumps = model == "merton" || model == "bates";
+        for (const char *key : {"jump_intensity", "jump_mean", "jump_deviation"})
+        {
+            if (!jumps && world.contains(key))
+            {
+                throw qb::Error("the model '" + model + "' has no jumps: '" + key + "' is for 'merton' and 'bates'");
+            }
+        }
+        if (jumps)
+        {
+            config.world.jumps = {number(world, "jump_intensity", "world"), number(world, "jump_mean", "world"), number(world, "jump_deviation", "world")};
+        }
         config.world.spot = number(world, "spot", "world");
         config.world.rate = number(world, "rate", "world");
         config.world.dividend_yield = number(world, "dividend_yield", "world");
@@ -2654,6 +2672,44 @@ namespace
         return out;
     }
 
+    // A list of options, each a dict {"strike", "maturity", "is_call"}, all three
+    // given. `name`: the argument read.
+    std::vector<qb::HedgedOption> optionList(const py::object &options, const char *name)
+    {
+        const std::string where = name;
+        if (!py::isinstance<py::list>(options) && !py::isinstance<py::tuple>(options))
+        {
+            throw qb::Error("'" + where + "' must be a list of dicts {'strike', 'maturity', 'is_call'}");
+        }
+        std::vector<qb::HedgedOption> out;
+        for (const py::handle &entry : options)
+        {
+            if (!py::isinstance<py::dict>(entry))
+            {
+                throw qb::Error("each of '" + where + "' must be a dict {'strike', 'maturity', 'is_call'}");
+            }
+            const py::dict option = py::reinterpret_borrow<py::dict>(entry);
+            for (const auto &[key, unused] : option)
+            {
+                const std::string field = py::str(key);
+                if (field != "strike" && field != "maturity" && field != "is_call")
+                {
+                    throw qb::Error("unknown key '" + field + "' in '" + where + "': strike, maturity, is_call");
+                }
+            }
+            for (const char *key : {"strike", "maturity", "is_call"})
+            {
+                if (!option.contains(key))
+                {
+                    throw qb::Error(std::string("'") + name + "' needs the key '" + key + "'");
+                }
+            }
+            out.push_back({number(option, "strike", name), number(option, "maturity", name),
+                           asFlag(option["is_call"], entryName("is_call", name))});
+        }
+        return out;
+    }
+
     // The hedging options of hedging_backtest(): None, or a list of dicts
     // {"strike", "maturity", "is_call"}, all three given.
     void setHedgingOptions(qb::HedgingConfig &config, const py::object &hedgingOptions, const py::object &neutralize,
@@ -2678,31 +2734,7 @@ namespace
         {
             throw qb::Error("'hedging_options' need 'neutralize', 'max_option_position' and 'option_cost_rate'");
         }
-        for (const py::handle &entry : hedgingOptions)
-        {
-            if (!py::isinstance<py::dict>(entry))
-            {
-                throw qb::Error("each of 'hedging_options' must be a dict {'strike', 'maturity', 'is_call'}");
-            }
-            const py::dict option = py::reinterpret_borrow<py::dict>(entry);
-            for (const auto &[key, unused] : option)
-            {
-                const std::string name = py::str(key);
-                if (name != "strike" && name != "maturity" && name != "is_call")
-                {
-                    throw qb::Error("unknown key '" + name + "' in 'hedging_options': strike, maturity, is_call");
-                }
-            }
-            for (const char *key : {"strike", "maturity", "is_call"})
-            {
-                if (!option.contains(key))
-                {
-                    throw qb::Error(std::string("'hedging_options' needs the key '") + key + "'");
-                }
-            }
-            config.hedging_options.push_back({number(option, "strike", "hedging_options"), number(option, "maturity", "hedging_options"),
-                                              asFlag(option["is_call"], entryName("is_call", "hedging_options"))});
-        }
+        config.hedging_options = optionList(hedgingOptions, "hedging_options");
         bool gamma = false;
         bool vega = false;
         if (!listed(neutralize))
@@ -2750,17 +2782,15 @@ namespace
         return std::isnan(value) ? py::object(py::none()) : py::object(py::float_(value));
     }
 
-    py::dict hedgingBacktest(const py::dict &world, double strike, double maturity, const std::string &hedge, std::size_t rebalances,
-                             std::size_t paths, std::uint64_t seed, const py::object &isCall, const py::object &hedgeVolatility, const py::object &coefficients,
-                             double costRate, double confidence, const py::object &hedgingOptions, const py::object &neutralize,
-                             const py::object &maxOptionPosition, const py::object &optionCostRate, std::size_t threads, const Callback &progress,
-                             const Callback &cancel)
+    // The hedge by its name, with the arguments that some hedges need.
+    void setHedge(qb::HedgingConfig &config, const std::string &hedge, const py::object &hedgeVolatility, const py::object &coefficients,
+                  const py::object &shortestQuotedMaturity)
     {
-        qb::HedgingConfig config = hedgingConfig(world, strike, maturity, isCall, rebalances, paths, seed, threads);
         config.hedge = choose<qb::HedgeKind>(hedge, "hedge",
                                              {{"black_scholes_fixed", qb::HedgeKind::BlackScholesFixed},
                                               {"black_scholes_implied", qb::HedgeKind::BlackScholesImplied},
                                               {"skew_adjusted", qb::HedgeKind::SkewAdjusted},
+                                              {"local_volatility", qb::HedgeKind::LocalVolatility},
                                               {"minimum_variance", qb::HedgeKind::MinimumVariance},
                                               {"true_model", qb::HedgeKind::TrueModel}});
         if (config.hedge == qb::HedgeKind::BlackScholesFixed)
@@ -2781,6 +2811,21 @@ namespace
             config.coefficients = {number(k, "a", "coefficients"), number(k, "b", "coefficients"), number(k, "c", "coefficients"),
                                    asFlag(item(k, "is_call", "coefficients"), entryName("is_call", "coefficients"))};
         }
+        if (!shortestQuotedMaturity.is_none())
+        {
+            config.shortest_quoted_maturity = asNumber(shortestQuotedMaturity, "'shortest_quoted_maturity'");
+        }
+    }
+
+    py::dict hedgingBacktest(const py::dict &world, double strike, double maturity, const std::string &hedge, std::size_t rebalances,
+                             std::size_t paths, std::uint64_t seed, const py::object &isCall, const py::object &hedgeVolatility, const py::object &coefficients,
+                             double costRate, double confidence, const py::object &hedgingOptions, const py::object &neutralize,
+                             const py::object &maxOptionPosition, const py::object &optionCostRate, const py::object &shortestQuotedMaturity, std::size_t threads,
+                             const Callback &progress,
+                             const Callback &cancel)
+    {
+        qb::HedgingConfig config = hedgingConfig(world, strike, maturity, isCall, rebalances, paths, seed, threads);
+        setHedge(config, hedge, hedgeVolatility, coefficients, shortestQuotedMaturity);
         config.cost_rate = costRate;
         config.confidence = confidence;
         setHedgingOptions(config, hedgingOptions, neutralize, maxOptionPosition, optionCostRate);
@@ -2828,7 +2873,73 @@ namespace
         out["gamma_integral"] = r.gamma_integral ? py::object(toDict(*r.gamma_integral)) : py::object(py::none());
         out["explanation"] = toDict(r.explanation);
         out["option_hedge"] = optionHedge;
+        out["repricing_error"] = r.repricing_error ? py::object(py::float_(*r.repricing_error)) : py::object(py::none());
+        out["largest_repricing_error"] = r.largest_repricing_error ? py::object(py::float_(*r.largest_repricing_error)) : py::object(py::none());
         out["pnl"] = toArray(r.pnl);
+        out["uncalibrated_steps"] = r.uncalibrated_steps;
+        out["convention"] = r.convention;
+        return out;
+    }
+
+    std::vector<double> edges(const py::object &values, const char *name)
+    {
+        const Array array = Array::ensure(values);
+        if (!array || array.ndim() != 1)
+        {
+            PyErr_Clear();
+            throw qb::Error(std::string("'") + name + "' must be a one-dimensional array of numbers");
+        }
+        return {array.data(), array.data() + array.size()};
+    }
+
+    py::dict hedgingBuckets(const py::dict &world, const py::object &options, const std::string &hedge, double datesPerYear, std::size_t paths,
+                            std::uint64_t seed, const py::object &moneynessEdges, const py::object &maturityEdges, const py::object &hedgeVolatility,
+                            const py::object &coefficients, const py::object &shortestQuotedMaturity, double costRate, double confidence,
+                            std::size_t threads, const Callback &progress, const Callback &cancel)
+    {
+        qb::HedgingBucketsConfig config;
+        config.base = hedgingConfig(world, 1.0, 1.0, py::bool_(true), 1, paths, seed, threads);
+        setHedge(config.base, hedge, hedgeVolatility, coefficients, shortestQuotedMaturity);
+        config.base.cost_rate = costRate;
+        config.base.confidence = confidence;
+        config.options = optionList(options, "options");
+        config.dates_per_year = datesPerYear;
+        config.moneyness_edges = edges(moneynessEdges, "moneyness_edges");
+        config.maturity_edges = edges(maturityEdges, "maturity_edges");
+        const Control control(progress, cancel);
+        qb::HedgingBuckets r;
+        {
+            const py::gil_scoped_release release;
+            r = qb::run_hedging_buckets(config, control.get());
+        }
+        py::list buckets;
+        for (const qb::HedgingBucket &b : r.buckets)
+        {
+            // Too few paths to bound anything: None, not a number.
+            const bool measured = b.paths >= 4;
+            py::dict d;
+            d["moneyness"] = py::make_tuple(b.moneyness_lower, b.moneyness_upper);
+            d["maturity"] = py::make_tuple(b.maturity_lower, b.maturity_upper);
+            d["observations"] = b.observations;
+            d["paths"] = b.paths;
+            d["mean"] = measured ? py::object(toDict(b.mean)) : py::object(py::none());
+            d["standard_deviation"] = measured ? py::object(toDict(b.standard_deviation)) : py::object(py::none());
+            d["skewness"] = orNone(b.skewness);
+            d["kurtosis"] = orNone(b.kurtosis);
+            py::dict quantiles;
+            quantiles["0.01"] = orNone(b.quantile_01);
+            quantiles["0.05"] = orNone(b.quantile_05);
+            quantiles["0.95"] = orNone(b.quantile_95);
+            quantiles["0.99"] = orNone(b.quantile_99);
+            d["quantiles"] = quantiles;
+            d["autocorrelation"] = orNone(b.autocorrelation);
+            d["discretisation_noise"] = orNone(b.discretisation_noise);
+            d["mean_price"] = orNone(b.mean_price);
+            buckets.append(d);
+        }
+        py::dict out;
+        out["buckets"] = buckets;
+        out["outside"] = r.outside;
         out["uncalibrated_steps"] = r.uncalibrated_steps;
         out["convention"] = r.convention;
         return out;
@@ -4647,15 +4758,21 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("cost_rate") = 0.0, py::arg("confidence") = 0.95,
           py::arg("hedging_options") = py::none(), py::arg("neutralize") = py::none(),
           py::arg("max_option_position") = py::none(), py::arg("option_cost_rate") = py::none(),
+          py::arg("shortest_quoted_maturity") = py::none(),
           py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
           "Hedging backtest in a simulated world: one option bought and delta-hedged,\n"
           "with options too if hedging_options are given.\n\n"
           "world: dict naming the model the market follows and its parameters:\n"
           "    {'model': 'black_scholes', 'spot', 'rate', 'dividend_yield', 'volatility'} or\n"
           "    {'model': 'heston', 'spot', 'rate', 'dividend_yield', 'v0', 'kappa', 'theta',\n"
-          "     'xi', 'rho'}. Rates are continuous, per year; maturity is in years.\n"
+          "     'xi', 'rho'}; or 'merton' (the first) and 'bates' (the second) with log-normal\n"
+          "    jumps: 'jump_intensity' per year, 'jump_mean' and 'jump_deviation' of the log of\n"
+          "    the jump. Rates are continuous, per year; maturity is in years.\n"
           "hedge: black_scholes_fixed (needs hedge_volatility), black_scholes_implied,\n"
-          "    skew_adjusted, minimum_variance (needs coefficients) or true_model.\n"
+          "    skew_adjusted, local_volatility, minimum_variance (needs coefficients) or true_model.\n"
+          "    local_volatility is Dupire's model recalibrated on each date on the whole smile.\n"
+          "shortest_quoted_maturity: for local_volatility, in years: the smile is read from this\n"
+          "    maturity on. Required in a world with jumps.\n"
           "coefficients: dict a, b, c, is_call of fit_minimum_variance_delta(). is_call, the type\n"
           "    they were estimated on, must be that of the option hedged: for a put, estimate them\n"
           "    with is_call=False. A hedging option of the other type is corrected by parity.\n"
@@ -4675,6 +4792,28 @@ PYBIND11_MODULE(quantbacktest, m)
           "largest_net_gamma, largest_net_vega, singular_steps, limited_steps, kept_fraction,\n"
           "share_costs, option_costs, explanation, step_error_deviation); pnl (one value per\n"
           "path);\n"
+          "uncalibrated_steps; convention; repricing_error and largest_repricing_error\n"
+          "(local_volatility only, else None): the model's price minus the world's, in currency.");
+
+    m.def("hedging_buckets", &hedgingBuckets,
+          py::arg("world"),
+          py::kw_only(),
+          py::arg("options"), py::arg("hedge"), py::arg("dates_per_year"), py::arg("paths"), py::arg("seed"),
+          py::arg("moneyness_edges"), py::arg("maturity_edges"),
+          py::arg("hedge_volatility") = py::none(), py::arg("coefficients") = py::none(), py::arg("shortest_quoted_maturity") = py::none(),
+          py::arg("cost_rate") = 0.0, py::arg("confidence") = 0.95,
+          py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
+          "The hedging error of one interval by moneyness and by time left, for several options\n"
+          "hedged with the underlying on the same simulated paths.\n\n"
+          "world, hedge and its arguments, cost_rate: those of hedging_backtest().\n"
+          "options: list of dicts {'strike', 'maturity', 'is_call'}. The life of each must be a\n"
+          "    whole number of intervals at dates_per_year.\n"
+          "moneyness_edges: strike over forward, lower edge included; maturity_edges: years left,\n"
+          "    upper edge included. Read at the start of each interval.\n\n"
+          "Returns a dict: buckets, by maturity then moneyness (moneyness, maturity: the edges;\n"
+          "observations, paths; mean and standard_deviation, with errors clustered by path;\n"
+          "skewness, kurtosis, quantiles; autocorrelation; discretisation_noise, what a perfect\n"
+          "delta leaves; mean_price; None below four paths); outside, the intervals in no bucket;\n"
           "uncalibrated_steps; convention.");
 #endif
 
