@@ -273,7 +273,7 @@ système à résoudre à chaque itération est de la taille de ces poids-là.
 **Limites assumées.** Seules les bornes par titre et le budget sont des
 contraintes : ni secteur, ni neutralité au marché, ni limite de rotation
 (§4.5). Les ajouter demandera des inégalités générales, donc de revenir sur
-cette décision. La covariance doit être définie positive : celle de
+cette décision (done since: ADR-015 for the equalities, ADR-027 for the inequalities). La covariance doit être définie positive : celle de
 l'échantillon ne l'est pas avec moins de périodes que de titres, et elle est
 alors refusée avec un message qui renvoie à l'estimateur contracté.
 
@@ -427,7 +427,7 @@ every attempt. A ledger written by the system on every run does not depend on me
 **Decision.** The optimizer accepts general linear **equality** constraints next to the budget and
 the bounds: dollar neutrality ($\sum_i w_i = 0$), beta neutrality ($\beta^\top w = 0$), and sector
 neutrality. General linear inequalities (a sector cap, a turnover limit) stay out until a work
-package needs them.
+package needs them (they are in ADR-027 since B21).
 
 A problem with an equality other than the budget is solved by the **dual active-set method of
 Goldfarb and Idnani** (1983), written in `construction/` on Eigen, with the Givens updates of
@@ -1385,6 +1385,79 @@ by `decide_at`, as for the pairs.
 
 **References.** Avellaneda, M. and Lee, J.-H. (2010), "Statistical arbitrage in the US equities market",
 *Quantitative Finance* 10(7), 761-782, in the authors' copy of June 16, 2009.
+
+---
+
+## ADR-027 — Sector and turnover limits inside the optimizer; expected returns come from a signal
+
+**Status.** Proposed on 2026-12-27; the maintainer has not accepted it yet (B21, issue #9). It
+supersedes the sentence of ADR-015 that leaves general linear inequalities out. `docs/contract.md`
+changes by additions only.
+
+**Context.** A sector limit or a turnover limit applied after the optimisation breaks the other
+constraints (§4.5 of the companion, finding 5). And `maximum_sharpe` reads its expected returns from
+past means, which §6.1 of the companion warns against.
+
+**Decision.**
+1. **The dual method of ADR-015 also takes inequalities** $a^\top w \le b$. A sector limit is one row per
+   sector and side.
+2. **The turnover limit** $\sum_i \lvert w_i - h_i \rvert \le 2\tau$, with $h$ the weights held at the close of
+   the decision, is the intersection of $2^n$ half-spaces, one per vector of signs. The method only ever
+   needs the most violated one, whose signs are those of $w - h$, so the rows are made on demand. The
+   solution is exact, with no extra variable and no tolerance on the trades.
+3. **Nothing that ran before changes.** A problem with bounds and a budget alone keeps the primal method
+   of ADR-010, and the beta-neutral minimum variance keeps its path of B13. A test pins the runs of the
+   corpus to the bit.
+4. **The highest Sharpe ratio under limits is one convex quadratic problem**, by the change of variables
+   $y = \kappa w$, $\mu^\top y = 1$ (Cornuejols and Tütüncü 2007, section 8.2). It has a solution when an
+   admissible portfolio has a positive expected excess return; otherwise the day has none.
+5. **What the turnover limit covers.** It is one-way, as the turnover of the engine. The sale of an asset
+   that can no longer be held counts. It does not apply while nothing is held, or the first portfolio
+   could not be built. When no admissible portfolio is within the limit, the day has no portfolio, and
+   `on_undefined` says what the run does. The weights are fixed at the close of the decision, so the
+   trades at the execution price differ by the move of the prices in between.
+6. **What would trade or move weight after the optimisation is refused with the limits**: for the
+   turnover, the volatility and risk-contribution rules, `max_gross`, overlapping portfolios, and drift
+   bands that trade back to the target; for the sectors, overlapping portfolios and the caps that
+   redistribute weight. The checker says so with its position.
+7. **An asset without a sector is in no limit**, as it is in no neutrality (B13). The classification is
+   the one of the decision day.
+8. **Expected returns from a signal**: `grinold_alpha`, the volatility times the information coefficient
+   times the score (Grinold 1994), annualised by the square root of the number of horizons in a year.
+   The information coefficient has no default. It must be measured on data that come before the
+   backtest, and the read-back shows it; the engine cannot check where it was measured.
+9. **Black-Litterman with one view per asset.** The prior is $\Pi = \delta \Sigma w_{mkt}$. A view says that the
+   expected return of an asset is its equilibrium one plus its alpha; an asset without an alpha has no
+   view. The uncertainty is $\Omega = \frac{1-c}{c}\,\mathrm{diag}(P \tau \Sigma P^\top)$, with $c$ the confidence, so
+   $\tau$ cancels and is not a parameter. A confidence of 50 % is the choice of He and Litterman (1999).
+10. **The new behaviours are new operators** (`grinold_alpha`, `mean_variance`, `black_litterman`,
+    `sector_limits`, `max_turnover`), so no script changes fingerprint. They exist in scripts only:
+    `run_allocation` does not take them.
+
+**Departure from the paper.** He and Litterman optimise with $\Sigma$ plus the posterior covariance of the
+expected returns. Here the optimisation uses $\Sigma$ alone: without any view or binding limit, the
+portfolio is then exactly the market portfolio, which is the property the method is built for, and a
+test checks it.
+
+**Set aside.**
+- *Splitting each trade into a purchase and a sale* to make the turnover limit linear: three times the
+  variables, and a covariance that is no longer positive definite.
+- *A penalty on trades* instead of a limit: its unit is a cost, which `costs` already declares, and the
+  turnover it gives is only known afterwards.
+- *OSQP or another solver*: the reasons of ADR-010 still hold.
+- *Views on portfolios* ("this sector beats that one"): the language has no way to write one yet, and an
+  alpha per asset covers a signal.
+
+**Limits.** `maximum_sharpe` with a beta neutrality is still refused; the method of point 4 could now
+solve it. The information coefficient is one number for the whole run. The limits hold on the target
+weights: a minimum trade (`min_trade`) that leaves a small position in place, or whole shares, moves
+what is held away from them by as much.
+
+**References.** Cornuejols, G. and Tütüncü, R. (2007), *Optimization Methods in Finance*. Goldfarb, D. and
+Idnani, A. (1983), *Mathematical Programming* 27. Grinold, R. (1994), "Alpha is Volatility Times IC Times
+Score", *Journal of Portfolio Management* 20(4). Black, F. and Litterman, R. (1992), "Global Portfolio
+Optimization", *Financial Analysts Journal* 48(5). He, G. and Litterman, R. (1999), "The Intuition Behind
+Black-Litterman Model Portfolios", Goldman Sachs.
 
 ---
 

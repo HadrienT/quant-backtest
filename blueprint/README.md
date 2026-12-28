@@ -163,6 +163,7 @@ graph LR
 | B18 | Listed option strategies on historical chains | #15 | [`wp/B18-option-strategies.md`](wp/B18-option-strategies.md) | Option book accounting, put-write and buy-write against the Cboe benchmarks, delta-hedged options, costs as a share of the quoted spread |
 | B19 | Pairs and residual statistical arbitrage | #61 | delivered ([ADR-022](decisions.md); [ADR-026](decisions.md); [ADR-029](decisions.md)) | The state of a position opened at one threshold and closed at another; `pairs_distance` (Gatev, Goetzmann & Rouwenhorst 2006), then `stat_arb_residual` and `stat_arb_pca` (Avellaneda & Lee 2010) |
 | B20 | Equity factor risk model | #113 | [ADR-025](decisions.md), **proposed** | Exposures to the market, industries and styles, factor covariance, specific risk, decomposition of the risk of a portfolio, judged by the bias statistic; the ex-ante risk of a run in its report. Simulated markets only so far |
+| B21 | Limits and expected returns in the optimizer | #9 | [ADR-027](decisions.md), **proposed** | Sector limits and a turnover limit as constraints of the optimisation; expected returns from a signal (Grinold 1994); mean-variance and Black-Litterman portfolios |
 
 **B13**. Accepted when: a quantile long-short portfolio on a synthetic signal has weights that sum
 to zero and gross exposure equal to the declared one; a beta-neutral portfolio has an ex-ante beta
@@ -197,6 +198,7 @@ graph TD
     B17[B17 · Data biases]
     B18[B18 · Option strategies]
     B19[B19 · Pairs, residual arbitrage]
+    B21[B21 · Limits, expected returns]
     QMa[["quant-modeling<br/>assistant and read-back"]]
     QMb[["quant-modeling<br/>trial ledger"]]
     QMc[["quant-modeling<br/>report page"]]
@@ -228,6 +230,7 @@ graph TD
     B10 --> B18
     B12 --> B19
     B13 --> B19
+    B13 --> B21
 ```
 
 How to read it:

@@ -64,6 +64,14 @@ namespace quantBacktest
     /// other lengths.
     DeflatedSharpe deflated_sharpe_of_best(MatrixView returns, Index other_trials = 0);
 
+    /// What every place that shows the probability of backtest overfitting says
+    /// with it. Measured on simulated returns without any signal (issue #9):
+    /// the deviation was 0.17 to 0.21 over the cases tried, and no bootstrap
+    /// interval tried had its nominal coverage.
+    inline constexpr const char *kBacktestOverfittingWarning =
+        "it varies by about 0.2 (one standard deviation) from one sample to another, as measured with 20 configurations without any "
+        "signal over 1,000 days in 10 blocks: a single value such as 0.3 does not tell an edge from noise";
+
     struct BacktestOverfitting
     {
         /// Share of the splits in which the configuration that is best
@@ -73,6 +81,8 @@ namespace quantBacktest
         ///
         /// It is a frequency over splits that share their data: no standard
         /// error is attached to it, and `logits` shows the whole distribution.
+        /// It moves a lot from one sample to another: see
+        /// `kBacktestOverfittingWarning`, to be shown with it.
         Real probability = 0.0;
         Index splits = 0;
         /// For each split, ln(w / (1 - w)) with w the relative rank

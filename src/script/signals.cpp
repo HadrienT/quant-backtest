@@ -117,6 +117,13 @@ namespace quantBacktest::script
             // Novy-Marx (2013): gross profits over total assets.
             return std::make_shared<const Node>(operation("/", Type::Cross, at, {fundamental("gross_profit", at), fundamental("total_assets", at)}));
         }
+        if (op == "grinold_alpha")
+        {
+            // Grinold (1994): alpha = volatility x IC x score. The evaluator
+            // annualises it, with the periods per year of the run.
+            Node standardised = call("zscore", Type::Cross, at, {{"within", text(Node::Kind::Group, Type::Group, at, "universe")}, {"x", c.argument("score")}});
+            return std::make_shared<const Node>(operation("*", Type::Cross, at, {c.argument("ic"), c.argument("volatility"), std::move(standardised)}));
+        }
         return nullptr;
     }
 

@@ -6878,7 +6878,7 @@
     "confidence": 0.95,
     "convention": "share of the splits where the trial best in sample ranks below the median out of sample",
     "lower": 0.7571428571428571,
-    "method": "Bailey, Borwein, Lopez de Prado and Zhu (2017), 70 splits of 8 blocks: a frequency over splits that share their data",
+    "method": "Bailey, Borwein, Lopez de Prado and Zhu (2017), 70 splits of 8 blocks: a frequency over splits that share their data; it varies by about 0.2 (one standard deviation) from one sample to another, as measured with 20 configurations without any signal over 1,000 days in 10 blocks: a single value such as 0.3 does not tell an edge from noise",
     "standard_error": 0.0,
     "unit": "probability",
     "upper": 0.7571428571428571,

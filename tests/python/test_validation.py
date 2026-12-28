@@ -62,6 +62,7 @@ def test_overfitting_statistics_tell_noise_from_an_edge():
     overfit = qb.backtest_overfitting(plain, blocks=10)
     assert overfit["splits"] == 252
     assert 0.2 < overfit["probability"] < 0.8
+    assert "varies by about 0.2" in overfit["warning"]
     assert overfit["mean_in_sample_sharpe"] > overfit["mean_out_of_sample_sharpe"]
 
     skilled = noise(rows=2520, columns=40, seed=3, skill=2.5)

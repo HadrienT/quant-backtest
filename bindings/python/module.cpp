@@ -1638,6 +1638,7 @@ namespace
         const double annual = std::sqrt(periodsPerYear);
         py::dict out;
         out["probability"] = r.probability;
+        out["warning"] = qb::kBacktestOverfittingWarning;
         out["splits"] = r.splits;
         out["logits"] = toArray(r.logits);
         out["mean_in_sample_sharpe"] = r.mean_in_sample_sharpe * annual;
@@ -4860,7 +4861,8 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("periods_per_year") = 252.0,
           "Probability of backtest overfitting by combinatorially symmetric cross-validation\n"
           "(Bailey, Borwein, Lopez de Prado and Zhu 2017); `blocks` is even, at most 20.\n\n"
-          "Returns a dict: probability, splits, logits (one per split), and the champion's\n"
+          "Returns a dict: probability, warning (how much the probability varies from one\n"
+          "sample to another), splits, logits (one per split), and the champion's\n"
           "mean_in_sample_sharpe and mean_out_of_sample_sharpe (annualised).");
 
     m.def("data_snooping", &dataSnooping,

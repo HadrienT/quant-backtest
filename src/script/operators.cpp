@@ -380,6 +380,24 @@ namespace quantBacktest::script
                                "equation 9")
                     .delivered("B12"),
 
+                O("grinold_alpha", Context::Expression, "signal", Type::Cross,
+                  "the annualised expected excess return a score stands for: the information coefficient of the score, times the volatility of the "
+                  "asset, times the z-score of the score across the assets, times the square root of the number of horizons in a year")
+                    .with(params({std::move(P("score", Type::Cross, "the score, standardised here across the assets that have one").paper("Grinold: any forecast, with a mean of zero and a standard deviation of one")),
+                                  std::move(P("ic", Type::Number, "the information coefficient: the correlation of the score with the return over the horizon that follows")
+                                                .above(0.0)
+                                                .atMost(1.0)
+                                                .paper("Grinold: measured on the past forecasts of the score, never on the returns of the backtest; a few hundredths "
+                                                       "for a good signal")),
+                                  std::move(P("horizon", Type::Days, "the horizon of the return the information coefficient was measured on")
+                                                .atLeast(1)
+                                                .whole()
+                                                .paper("Grinold: the period between two forecasts")),
+                                  std::move(P("volatility", Type::Cross, "the annualised volatility of what is forecast")
+                                                .paper("Grinold: the residual volatility, such as residual_volatility([\"mkt_rf\"], 252d)"))}))
+                    .reference("Grinold (1994), Journal of Portfolio Management 20(4), \"Alpha is volatility times IC times score\"")
+                    .delivered("B21"),
+
                 // ---- Cross-section ----
                 O("rank", Context::Expression, "cross-section", Type::Cross, "the rank of each asset, from 0 (lowest) to 1 (highest), ties at their mean rank")
                     .with(params({P("x", Type::Cross, "what is ranked"), within()})),
@@ -416,6 +434,33 @@ namespace quantBacktest::script
                 O("maximum_sharpe", Context::Portfolio, "portfolio", Type::Portfolio,
                   "the portfolio of highest Sharpe ratio within the bounds, expected excess returns equal to their mean over the window")
                     .with(params({where(), estimation(), covariance(), expanding(), minWeight(), maxWeight()})),
+                O("mean_variance", Context::Portfolio, "portfolio", Type::Portfolio,
+                  "the portfolio of highest expected excess return less half the risk aversion times the variance, within the bounds, the expected "
+                  "returns being the alphas; an asset without an alpha is not held")
+                    .with(params({std::move(P("alpha", Type::Cross, "the annualised expected excess return of each asset, such as grinold_alpha(...)").paper("Markowitz leaves the forecast to the analyst")),
+                                  std::move(P("risk_aversion", Type::Number, "the return asked for one unit of variance")
+                                                .above(0.0)
+                                                .paper("He and Litterman (1999): 2.5, for the average investor of the world")),
+                                  where(), estimation(), covariance(), expanding(), minWeight(), maxWeight()}))
+                    .reference("Markowitz (1952), Journal of Finance 7(1)")
+                    .delivered("B21"),
+                O("black_litterman", Context::Portfolio, "portfolio", Type::Portfolio,
+                  "the mean-variance portfolio whose expected returns start from those that make the market portfolio the best one, each moved by "
+                  "the alphas in proportion to the confidence; without any alpha and any binding limit, it is the market portfolio")
+                    .with(params({std::move(P("alpha", Type::Cross, "the views: the annualised expected excess return of an asset above its equilibrium one; no view where undefined").paper("Black and Litterman: views on any portfolio; here one asset each")),
+                                  std::move(P("market", Type::Cross, "the market value of each asset; one without is not held")
+                                                .paper("Black and Litterman: the market capitalisation, market_equity()")),
+                                  std::move(P("risk_aversion", Type::Number, "the return asked for one unit of variance")
+                                                .above(0.0)
+                                                .paper("He and Litterman (1999): 2.5, for the average investor of the world")),
+                                  std::move(P("confidence", Type::Fraction, "the confidence in the views: 100% takes them as certain")
+                                                .above(0.0)
+                                                .atMost(1.0)
+                                                .paper("He and Litterman (1999): a view as uncertain as the prior on the same asset, 50%")),
+                                  where(), estimation(), covariance(), expanding(), minWeight(), maxWeight()}))
+                    .reference("Black and Litterman (1992), Financial Analysts Journal 48(5); He and Litterman (1999), \"The intuition behind "
+                               "Black-Litterman model portfolios\"")
+                    .delivered("B21"),
                 O("risk_parity", Context::Portfolio, "portfolio", Type::Portfolio, "the long portfolio whose assets contribute equally to its variance")
                     .with(params({where(), estimation(), covariance(), expanding()}))
                     .reference("Maillard, Roncalli and Teiletche (2010), Journal of Portfolio Management 36(4)"),
@@ -616,13 +661,29 @@ namespace quantBacktest::script
                     .with(params({std::move(P("maximum", Type::Fraction, "the highest weight").above(0.0).atMost(2.0))})),
                 O("neutral", Context::Overlay, "overlay", Type::Overlay,
                   "no net weight (dollar), no beta, or no net weight in each sector: a signal portfolio becomes the nearest one with the same legs "
-                  "and gross exposure, a minimum-variance portfolio takes a beta of zero as a constraint")
+                  "and gross exposure, a minimum-variance or mean-variance portfolio takes a beta of zero as a constraint")
                     .with(params({P("to", 0, "what the portfolio is neutral to").choices({"dollar", "beta", "sector"}),
                                   std::move(P("by", Type::Group | Type::Cross, "the betas, such as beta(factor(\"market\"), 252d), or the table of 'groups' of the sectors; none for dollar")
                                                 .otherwise("none")
                                                 .choices({"none"}))}))
                     .reference("Frazzini and Pedersen (2014), Journal of Financial Economics 111(1), section 3.2")
                     .delivered("B13"),
+                O("sector_limits", Context::Overlay, "overlay", Type::Overlay,
+                  "the least and the most the assets of each sector weigh together, as constraints of an optimised portfolio; an asset without a "
+                  "sector is in no limit")
+                    .with(params({P("by", Type::Group, "the table of 'groups' of the sectors"),
+                                  std::move(P("maximum", Type::Fraction, "the highest weight of a sector, or none").choices({"none"}).otherwise("none").atLeast(-2.0).atMost(2.0)),
+                                  std::move(P("minimum", Type::Fraction, "the lowest weight of each sector that has an asset that can be held, or none")
+                                                .choices({"none"})
+                                                .otherwise("none")
+                                                .atLeast(-2.0)
+                                                .atMost(1.0))}))
+                    .delivered("B21"),
+                O("max_turnover", Context::Overlay, "overlay", Type::Overlay,
+                  "the most one rebalancing trades, one way (half the sum of the absolute changes of weight), as a constraint of an optimised "
+                  "portfolio; the sale of what can no longer be held counts, and the limit does not apply while nothing is held")
+                    .with(params({std::move(P("maximum", Type::Fraction, "the largest one-way turnover of a rebalancing").above(0.0).atMost(2.0))}))
+                    .delivered("B21"),
                 O("max_gross", Context::Overlay, "overlay", Type::Overlay, "the largest sum of absolute weights: a portfolio above it is scaled down to it")
                     .with(params({std::move(P("maximum", Type::Fraction, "the largest gross exposure").above(0.0))}))
                     .delivered("B13"),
@@ -750,6 +811,11 @@ namespace quantBacktest::script
             }
         }
         return nullptr;
+    }
+
+    bool is_optimised(std::string_view portfolio)
+    {
+        return portfolio == "minimum_variance" || portfolio == "maximum_sharpe" || portfolio == "mean_variance" || portfolio == "black_litterman";
     }
 
     std::vector<std::string> closest(std::string_view name, const std::vector<std::string> &candidates)

@@ -65,6 +65,7 @@ add_library(quantBacktest
   src/attribution/factor_regression.cpp
   src/construction/covariance.cpp
   src/construction/optimizer.cpp
+  src/construction/black_litterman.cpp
   src/construction/signal_portfolio.cpp
   src/construction/allocation_strategy.cpp
   src/construction/rebalance_policy.cpp

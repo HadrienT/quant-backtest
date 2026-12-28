@@ -98,6 +98,10 @@ The hedge is set at the openings or every day (`hedge=opening | daily`).
 **B20 is in progress** (ADR-025, proposed; issue #113): `risk_models/factor_risk.hpp` estimates a
 fundamental factor risk model of equities, and `risk_models/bias_statistic.hpp` judges it. It is tested
 on simulated markets only; real data are not done.
+**B21 is in progress** (ADR-027, proposed; issue #9): an optimised portfolio of a script takes
+`sector_limits` and `max_turnover` as constraints of the optimisation; `grinold_alpha` turns a score into
+expected returns, for the portfolios `mean_variance` and `black_litterman`. Scripts only:
+`run_allocation` does not have them.
 **B16 is delivered** ([`blueprint/wp/B16-costs-capacity.md`](blueprint/wp/B16-costs-capacity.md)): the
 capacity curve, the break-even capital with its interval by test inversion and the cost sensitivity
 curve, and `strategy_report(capacity=..., cost_sensitivity=...)` lays them out in its
@@ -106,7 +110,8 @@ the legs of `long_short` with what the book holds; `borrow_rate` also takes a ta
 each asset, NaN where it cannot be borrowed (a short sale is then cut, `rejected_no_borrow`, and a
 short held is bought back, `recalled`). The fees on real data wait for HadrienT/data-ingest#91.
 
-Available optimization constraints: per-asset bounds and budget, nothing else (ADR-010).
+Available optimization constraints: per-asset bounds and budget (ADR-010), beta neutrality of
+`minimum_variance` (ADR-015) and `mean_variance`, sector limits and a turnover limit in scripts (ADR-027).
 
 The hedging backtest runs in a **simulated world** only (Black-Scholes or Heston), with the
 underlying and, since issue #15, one or two options that neutralise the gamma, the vega or both

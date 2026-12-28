@@ -222,6 +222,7 @@ namespace quantBacktest::script
             {"Betting against beta", "50c1a6806e7e4d5a"},
             {"Time-series momentum", "cf8569cecaaf9783"},
             {"Momentum with a buy/hold spread", "2e61268d126d22cf"},
+            {"Value around the market", "3d1853b4356c7d31"}, // came with ADR-027
         };
         const ExactMarket market;
         const ScriptData tables = market.tables();

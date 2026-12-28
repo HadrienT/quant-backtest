@@ -1,6 +1,7 @@
 #include "quantBacktest/script/interpreter.hpp"
 
 #include "quantBacktest/core/error.hpp"
+#include "quantBacktest/script/operators.hpp"
 #include "quantBacktest/script/strategy_script.hpp"
 
 #include <Eigen/Dense>
@@ -397,6 +398,19 @@ namespace quantBacktest::script
                 }
                 if (node.expansion)
                 {
+                    if (node.text == "grinold_alpha")
+                    {
+                        // Over one horizon, volatility and alpha are both those
+                        // of the horizon: sigma sqrt(h / year) x IC x score. Per
+                        // year, that times year / h.
+                        Value alpha = eval(*node.expansion, s, known);
+                        const Real horizons = std::sqrt(ppy_ / node.argument("horizon").number);
+                        for (Real &x : alpha.values)
+                        {
+                            x *= horizons;
+                        }
+                        return alpha;
+                    }
                     return eval(*node.expansion, s, known);
                 }
                 if (node.kind == Node::Kind::Reference)
@@ -1585,7 +1599,12 @@ namespace quantBacktest::script
                     }
                 }
                 const Node &portfolio = program_.portfolio;
-                const Node *scoreNode = find("score");
+                const bool alphas = portfolio.text == "mean_variance" || portfolio.text == "black_litterman";
+                const Node *scoreNode = find(alphas ? "alpha" : "score");
+                if (portfolio.text == "black_litterman")
+                {
+                    day.market = e.eval(portfolio.argument("market"), t).values;
+                }
                 Value score;
                 if (portfolio.text == "betting_against_beta")
                 {
@@ -1932,6 +1951,13 @@ namespace quantBacktest::script
         {
             a.method = AllocationMethod::MaximumSharpe;
         }
+        else if (p.text == "mean_variance" || p.text == "black_litterman")
+        {
+            const bool market = p.text == "black_litterman";
+            a.method = market ? AllocationMethod::BlackLitterman : AllocationMethod::MeanVariance;
+            a.risk_aversion = p.argument("risk_aversion").number;
+            a.confidence = market ? p.argument("confidence").number : 0.0;
+        }
         else if (p.text == "risk_parity")
         {
             a.method = AllocationMethod::RiskParity;
@@ -2016,12 +2042,12 @@ namespace quantBacktest::script
         {
             a.lookback = whole(p.argument("window"));
         }
-        if (p.text == "minimum_variance" || p.text == "maximum_sharpe" || p.text == "risk_parity")
+        if (is_optimised(p.text) || p.text == "risk_parity")
         {
             a.covariance = p.argument("covariance").text == "sample" ? CovarianceEstimator::Sample : CovarianceEstimator::LedoitWolf;
             a.expanding = p.argument("expanding").text == "true";
         }
-        if (p.text == "minimum_variance" || p.text == "maximum_sharpe")
+        if (is_optimised(p.text))
         {
             a.min_weight = p.argument("min_weight").number;
             a.max_weight = p.argument("max_weight").number;
@@ -2106,6 +2132,26 @@ namespace quantBacktest::script
                     a.neutral.sectors_by_date = groups.by_date;
                 }
             }
+            else if (o.text == "sector_limits")
+            {
+                const Groups &groups = prepared.groups.at(o.argument("by").text);
+                SectorLimits limits;
+                limits.sectors.assign(groups.group.begin(), groups.group.end());
+                limits.sectors_by_date = groups.by_date;
+                if (!o.argument("minimum").is_none())
+                {
+                    limits.minimum = o.argument("minimum").number;
+                }
+                if (!o.argument("maximum").is_none())
+                {
+                    limits.maximum = o.argument("maximum").number;
+                }
+                a.sector_limits = std::move(limits);
+            }
+            else if (o.text == "max_turnover")
+            {
+                a.max_turnover = o.argument("maximum").number;
+            }
             else if (o.text == "max_gross")
             {
                 a.max_gross = o.argument("maximum").number;
@@ -2137,7 +2183,7 @@ namespace quantBacktest::script
         }
         const bool legs = p.text == "long_short" && a.method == AllocationMethod::EqualWeight;
         if (p.text == "long_short" || p.text == "rank_weights" || p.text == "proportional" || p.text == "betting_against_beta" || p.text == "ts_momentum" ||
-            (!a.pairs && !a.residuals && !p.argument("where").is_none()) || a.neutral.beta)
+            p.text == "mean_variance" || p.text == "black_litterman" || (!a.pairs && !a.residuals && !p.argument("where").is_none()) || a.neutral.beta)
         {
             a.selection = std::make_shared<ScriptSelection>(program, std::move(prepared), periodsPerYear, legs);
         }
