@@ -1390,7 +1390,7 @@ by `decide_at`, as for the pairs.
 
 ## ADR-027 — Sector and turnover limits inside the optimizer; expected returns come from a signal
 
-**Status.** Proposed on 2026-12-27; the maintainer has not accepted it yet (B21, issue #9). It
+**Status.** Accepted, all choices as taken here, by the maintainer on 2026-12-28 (B21, issue #9). It
 supersedes the sentence of ADR-015 that leaves general linear inequalities out. `docs/contract.md`
 changes by additions only.
 

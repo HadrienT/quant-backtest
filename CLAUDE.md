@@ -98,7 +98,7 @@ The hedge is set at the openings or every day (`hedge=opening | daily`).
 **B20 is in progress** (ADR-025, proposed; issue #113): `risk_models/factor_risk.hpp` estimates a
 fundamental factor risk model of equities, and `risk_models/bias_statistic.hpp` judges it. It is tested
 on simulated markets only; real data are not done.
-**B21 is in progress** (ADR-027, proposed; issue #9): an optimised portfolio of a script takes
+**B21 is delivered** (ADR-027; issue #9): an optimised portfolio of a script takes
 `sector_limits` and `max_turnover` as constraints of the optimisation; `grinold_alpha` turns a score into
 expected returns, for the portfolios `mean_variance` and `black_litterman`. Scripts only:
 `run_allocation` does not have them.
