@@ -562,6 +562,11 @@ namespace quantBacktest
     // the call of section 11.5 went from 3.9141994 to 3.9142018, and the Fourier
     // integral of Lewis, summed apart, gives 3.9142018. The six other rows did
     // not move.
+    //
+    // The row of the true model under Heston was rewritten once more when its
+    // derivative in the variance became the exact one of the series instead of a
+    // difference of 1 % of the variance (issue #127); with that difference, the
+    // figures of before come back to 3e-9. The nine other rows did not move.
     TEST(OptionHedge, WithoutHedgingOptionsTheRunIsTheOneOfBefore)
     {
         struct Golden
@@ -582,7 +587,7 @@ namespace quantBacktest
             {WorldKind::Heston, HedgeKind::BlackScholesImplied, 1.0704144271316227, -0.00094787339607194099, 0.056876584393308977},
             {WorldKind::Heston, HedgeKind::SkewAdjusted, 0.96001699033119037, -0.61690598577320088, 0.37498622849843299},
             {WorldKind::Heston, HedgeKind::MinimumVariance, 1.0190033541521271, -0.94578459779002344, 0.87897690655658611},
-            {WorldKind::Heston, HedgeKind::TrueModel, 0.96492489198823606, -0.57839171348457796, 0.33726922417501182},
+            {WorldKind::Heston, HedgeKind::TrueModel, 0.96492631770005244, -0.57838889970268781, 0.33726522319708535},
         };
         for (const Golden &g : golden)
         {

@@ -1576,3 +1576,46 @@ that `hedges` does not mark is a stock like any other.
    `tests/python/test_corpus.py`).
 
 **References.** Avellaneda and Lee (2010), as in ADR-026.
+
+---
+
+## ADR-030 — The paths of a hedging run share the coefficients of the world's prices
+
+**Status.** Proposed (issue #127). No change of `docs/contract.md`.
+
+**Context.** Under Heston, the option was priced for each path on each date by a separate call to the
+COS method of `quantModeling`. Since its commit `5143f50` that method takes as many terms as the
+characteristic function asks for, thousands in a world far from the Feller condition: right prices,
+but a run up to 17 times slower.
+
+**Decision.** The characteristic function of the world is $E(u) e^{D(u) v}$, $v$ being the variance of
+the path. All paths stand at the same distance from the maturity on a date, so `SharedSmile` computes
+$E$ and $D$ once per date.
+- **The model stays in `quantModeling`.** $E$ and $D$ are read on its characteristic function, at a zero
+  variance and at a zero long-run variance. Only the sum of the cosine series is written here, with
+  its range and its largest number of terms.
+- **The variance is cut into bands**, since the range of the series depends on it. A band takes a range
+  that holds those of its two ends.
+- **A price depends on its arguments only.** What does not fit in the memory allowed (128 MB per option) is
+  computed again, to the same bits, so a run still does not depend on the number of threads.
+- **The derivative in the variance is that of the series**, term by term, instead of a difference of
+  1 % of the variance. The delta of the true model moves by a few millionths; nothing else does by
+  more than 1e-8 for a spot of 100 in the worlds tested.
+- **The series stops on a bound that falls with the frequency.** The characteristic function of
+  frequent jumps of nearly one size dips and comes back up; stopped in the dip, the price was wrong by
+  up to 1e-2. `quantModeling` stops on the function itself.
+
+**Limits.**
+- With jumps, the average over the jump that the true delta needs is still priced path by path.
+- The range of a band is wider than that of one variance, so its cap of terms is the 8,192 of
+  `quantModeling` in proportion. In extreme worlds both series stop at their cap, with errors of the
+  same size.
+- The memory allowed is per option: the run by buckets has one set of coefficients for each.
+
+**Set aside.**
+- *A looser tolerance of the series*: where the characteristic function decays slowly, the number of
+  terms grows only with the logarithm of the tolerance.
+- *A table of prices in spot and variance, interpolated*: one more error to bound, for a hedge whose
+  second derivatives are read on these prices.
+- *The sum in `quantModeling`*: a better home if a second consumer appears. It would have needed two
+  pull requests and a pin.

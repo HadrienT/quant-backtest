@@ -51,6 +51,7 @@ if(QB_BUILD_HEDGING)
     testHedging.cpp
     testOptionHedge.cpp
     testHedgingWorlds.cpp
+    testSharedSmile.cpp
     testOptionStrategy.cpp
   )
   # testHedgingPricing.cpp prices with quantModeling directly.
