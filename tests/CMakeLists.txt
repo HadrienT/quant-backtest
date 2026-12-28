@@ -50,6 +50,7 @@ if(QB_BUILD_HEDGING)
     testHedgingPricing.cpp
     testHedging.cpp
     testOptionHedge.cpp
+    testHedgingWorlds.cpp
     testOptionStrategy.cpp
   )
   # testHedgingPricing.cpp prices with quantModeling directly.
@@ -59,6 +60,8 @@ if(QB_BUILD_HEDGING)
       quantModeling
       GTest::gtest_main
   )
+  # testHedgingWorlds.cpp also tests a private header of hedging/.
+  target_include_directories(quantBacktest_hedging_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
   qb_set_warnings(quantBacktest_hedging_tests)
   gtest_discover_tests(quantBacktest_hedging_tests PROPERTIES LABELS hedging)
 endif()

@@ -1461,6 +1461,57 @@ Black-Litterman Model Portfolios", Goldman Sachs.
 
 ---
 
+## ADR-028 — Jumps in the simulated world, a local volatility recalibrated on the whole smile, errors by bucket
+
+**Status.** Proposed (issue #15). `docs/contract.md` changes, by additions only.
+
+**Context.** Issue #15 lists what the hedging backtest of B6 leaves out. Three items need no history
+of option prices: jumps in the world, a hedge by a recalibrated local volatility, and the error by
+moneyness and maturity that section 11.3 of the companion asks for.
+
+**Decision.**
+- **Jumps are added to either world**, log-normal and at a constant rate: Merton (1976) on the
+  Black-Scholes world, Bates (1996) on the Heston one. They are priced without a premium, so no hedge
+  earns anything on average and what is measured stays a risk. `quantModeling` prices them, by its COS
+  method on the characteristic function of the world.
+- **The true delta with jumps is the one of least variance over the next instant**, jumps included. No
+  delta removes the risk of a jump.
+- **The local volatility is calibrated on the smile of the world itself**, every strike and every
+  maturity, without a fit in between. What is measured is then the error of the model (Hull and Suo
+  2002), not that of a parametrisation. Dupire's formula is read on the characteristic function, and
+  the option is valued by the finite differences of `quantModeling`. `repricing_error` says what the
+  calibration leaves; the position is marked at the price of the world.
+- **With jumps, the caller declares the shortest maturity quoted.** In a jump world the local variance
+  off the money grows as $1/T$ when $T$ goes to zero (Friz, Gerhold and Yor 2013, equation 1.2). The
+  model still gives back the prices, but its delta does not exist: measured here, the gamma at the
+  spot doubled when the mesh was halved. Markets quote no maturity of zero: before the first
+  one, the total implied variance is linear in time, the convention of the surfaces of
+  `quantModeling`. The delta then converges, and depends on that maturity: there is no default.
+- **The table by bucket counts intervals, not lives.** An option changes bucket as it ages and as the
+  spot moves, as in section 11.3. All options see the same paths. The errors of one path are not
+  independent, so the standard errors are clustered by path.
+- **The vega of the local volatility, for a hedge with options, is that of Black-Scholes**: a vanilla
+  is repriced exactly after a parallel move of the implied volatilities and a new calibration. Its
+  gamma is that of the model.
+
+**What was not checked against the primary text.** Merton, Bates, Dupire, Gatheral, and Cont and
+Tankov were not at hand. The formulas are derived in the comments and checked by numbers: the Merton
+price against the Poisson mixture, the moments of a jump against a quadrature, the local volatility by
+the prices it gives back. Friz, Gerhold and Yor was read (arXiv 1302.5548).
+
+**Set aside.**
+- *Fitting eSSVI or SVI slices each day, then the Dupire grid of `quantModeling`*: that is what the
+  site does, and it is the right test of the site's chain. Here it would mix the error of the fit with
+  that of the model. It fits the version on historical surfaces.
+- *A cap on the local volatility instead of a first maturity*: the delta would depend on a number that
+  no market shows.
+- *Simulating with a premium for the risk of jumps*: the drift of the P&L would then come from a
+  parameter that nothing here can estimate.
+- *Rough Bergomi as the truth*: it has no characteristic function, so each price of each date is a
+  simulation. It stays in issue #15.
+
+---
+
 ## ADR-029 — Residual arbitrage on principal components, and a hedge set every day
 
 **Status.** Accepted, all six choices as taken here, by the maintainer on 2026-12-27 (issue #119). `docs/contract.md` changes, by additions only: a new portfolio

@@ -914,6 +914,58 @@ est connue, ce qui en fait un test de la chaîne elle-même.
 > double du plancher, est le risque de volatilité qu'aucun delta ne couvre : il
 > faudrait une seconde option.
 
+> **Jumps, a recalibrated local volatility, and the error by bucket (issue #15,
+> ADR-028).** Simulated paths, where the truth is known: this says nothing of a
+> market. The option is the three-month at-the-money call of the note above,
+> hedged daily, over 2 000 paths that all the hedges of one world share. Merton
+> is a Black-Scholes world at 15 % with one jump a year on average, of mean
+> −10 % and deviation 10 % in logarithm; Bates adds the same jumps to the Heston
+> world. The local volatility reads the smile from one week on. Standard
+> deviation of the P&L, its standard error in brackets, as printed by
+> `python scripts/hedging_worlds_table.py lives` (seed 11):
+>
+> | Delta | Heston (premium 3.91) | Merton (3.93) | Bates (4.73) |
+> |---|---|---|---|
+> | Black-Scholes, implied volatility of the day | 1.067 (0.017) | 2.183 (0.102) | 2.372 (0.112) |
+> | Corrected by the slope of the smile | 0.983 (0.016) | 2.043 (0.092) | 2.103 (0.114) |
+> | Minimum variance of Hull and White, estimated | 0.985 (0.016) | 1.979 (0.073) | 2.064 (0.103) |
+> | Local volatility, recalibrated each day | 0.983 (0.016) | 1.985 (0.083) | 2.011 (0.109) |
+> | Least variance of the true model | 0.979 (0.017) | 1.970 (0.074) | 1.897 (0.069) |
+> | Floor of discrete hedging (§11.2) | 0.42 | 0.42 | 0.51 |
+>
+> - *The local volatility hedges well here*, as well as the true delta under
+>   Heston. That is not what Dumas, Fleming and Whaley found on S&P 500 options.
+>   These worlds are kind to it: the smile slopes down because the spot and the
+>   volatility move against each other, or because the jumps go down, and a delta
+>   below that of Black-Scholes is right in both cases. The test on market data is
+>   still to be done.
+> - *It does not beat the rule of thumb under Heston*: 0.983 for both.
+> - *A jump is not hedged.* The error is about four to five times the floor even with
+>   the true delta, and its kurtosis goes from 3 to about 12 or more.
+> - *The calibration leaves little*: the model gives back the price of the option
+>   to 0.001 to 0.003 (root mean square).
+>
+> By moneyness and time left, `python scripts/hedging_worlds_table.py buckets`:
+> error of one day, for calls of six months at 90, 100 and 110 over 500 paths,
+> standard deviation divided by the noise that a perfect delta would leave.
+> Black-Scholes delta, then local volatility, then true delta:
+>
+> | World, years left | Strike / forward 0.85 to 0.95 | 0.95 to 1.05 | 1.05 to 1.15 |
+> |---|---|---|---|
+> | Heston, up to 1/12 | 1.35, 1.27, 1.27 | 1.27, 1.21, 1.21 | 1.40, 1.34, 1.33 |
+> | Heston, 1/12 to 1/4 | 2.58, 2.42, 2.38 | 3.22, 2.94, 2.93 | 3.29, 3.00, 2.97 |
+> | Heston, 1/4 to 1/2 | 4.82, 4.63, 4.43 | 5.98, 5.57, 5.49 | 7.02, 6.29, 6.25 |
+> | Bates, up to 1/12 | 5.98, 4.41, 3.96 | 3.91, 2.94, 2.58 | 2.58, 2.71, 2.74 |
+> | Bates, 1/12 to 1/4 | 4.75, 4.01, 3.94 | 4.29, 3.38, 3.35 | 4.28, 3.82, 3.85 |
+> | Bates, 1/4 to 1/2 | 6.43, 5.22, 4.99 | 6.33, 5.32, 5.09 | 6.98, 6.17, 6.13 |
+>
+> The further the expiry, the more of the error is the risk of volatility, which
+> no delta removes. Near expiry the Heston world is almost a Black-Scholes one,
+> and jumps are what is left in the Bates one. The standard errors, clustered by
+> path, are 1 to 8 % of the values under Heston and 4 to 31 % under Bates, where a
+> few jumps make the figure: out of the money near expiry, the three deltas of the
+> Bates world cannot be told apart.
+
 ### 11.6 Backtest de stratégies de volatilité
 
 Vendre une option et la couvrir en delta, c'est encaisser $\sigma_i^2 - \sigma_t^2$
@@ -1412,6 +1464,11 @@ la page.
 | Derman, « Regimes of Volatility », *Risk*, 1999 | §11.4 |
 | Hull & White, « Optimal Delta Hedging for Options », *Journal of Banking & Finance* 82, 2017 | §11.4 |
 | Hull & Suo, « A Methodology for Assessing Model Risk and Its Application to the Implied Volatility Function Model », *Journal of Financial and Quantitative Analysis* 37(2), 2002 | §11.5 |
+| Merton, "Option Pricing When Underlying Stock Returns Are Discontinuous", *Journal of Financial Economics* 3, 1976 † | §11.5 |
+| Bates, "Jumps and Stochastic Volatility: Exchange Rate Processes Implicit in Deutsche Mark Options", *Review of Financial Studies* 9(1), 1996 † | §11.5 |
+| Dupire, "Pricing with a Smile", *Risk* 7(1), 1994 † | §11.5 |
+| Friz, Gerhold & Yor, "How to make Dupire's local volatility work with jumps", arXiv 1302.5548, 2013 | §11.5 |
+| Cont & Tankov, *Financial Modelling with Jump Processes*, Chapman & Hall / CRC, 2004, ch. 10 † | §11.5 |
 | Bakshi & Kapadia, « Delta-Hedged Gains and the Negative Market Volatility Risk Premium », *Review of Financial Studies* 16(2), 2003 | §11.6 |
 | Carr & Wu, « Variance Risk Premiums », *Review of Financial Studies* 22(3), 2009 | §11.6 |
 | Broadie, Chernov & Johannes, « Understanding Index Option Returns », *Review of Financial Studies* 22(11), 2009 | §11.6 |

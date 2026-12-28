@@ -34,11 +34,13 @@ It covers the four things a desk calls "backtest":
 - validation against overfitting: a grid of configurations, walk-forward
   selection, combinatorial purged cross-validation, the deflated Sharpe ratio
   and the probability of backtest overfitting;
-- the hedging backtest in a simulated world (Black-Scholes or Heston): an
-  option bought and delta-hedged with a Black-Scholes delta, a skew-adjusted
-  delta, the minimum-variance delta of Hull and White or the delta of the true
-  model, and with one or two options to neutralise its gamma, its vega or both,
-  with the P&L explained by the greeks. It is the only part that prices with
+- the hedging backtest in a simulated world (Black-Scholes or Heston,
+  with or without jumps): an option bought and delta-hedged with a
+  Black-Scholes delta, a skew-adjusted delta, the minimum-variance delta of Hull
+  and White, the delta of a local volatility recalibrated on each date or that
+  of the true model, and with one or two options to neutralise its gamma, its
+  vega or both, with the P&L explained by the greeks, and the error by moneyness
+  and time left. It is the only part that prices with
   `quantModeling`;
 - the backtest of a risk model: Kupiec and Christoffersen tests, the Basel
   traffic-light zones, the P&L attribution test and the desk-level limits of

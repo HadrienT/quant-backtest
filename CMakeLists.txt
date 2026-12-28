@@ -120,6 +120,7 @@ qb_set_warnings(quantBacktest)
 if(QB_BUILD_HEDGING)
   add_library(quantBacktest_hedging
     src/hedging/hedging_backtest.cpp
+    src/hedging/world_smile.cpp
     src/hedging/option_strategy.cpp
     src/hedging/option_script.cpp
   )

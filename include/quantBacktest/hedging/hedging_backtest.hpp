@@ -35,6 +35,20 @@ namespace quantBacktest
         Real rho = -0.6;
     };
 
+    /// Jumps of the spot, added to the diffusion of either world: at rate
+    /// `intensity`, the spot is multiplied by Y, ln Y ~ N(mean, deviation^2)
+    /// (Merton, "Option Pricing When Underlying Stock Returns Are
+    /// Discontinuous", Journal of Financial Economics 3, 1976). With Heston it
+    /// is the model of Bates ("Jumps and Stochastic Volatility", Review of
+    /// Financial Studies 9(1), 1996). Their mean effect is taken off the drift.
+    /// The market prices them as they occur: no premium for the risk of jump.
+    struct JumpParameters
+    {
+        Real intensity = 0.0; ///< jumps per year; 0: none
+        Real mean = 0.0;      ///< mean of ln Y
+        Real deviation = 0.0; ///< standard deviation of ln Y
+    };
+
     enum class WorldKind
     {
         BlackScholes,
@@ -51,6 +65,8 @@ namespace quantBacktest
         /// Realised volatility of the Black-Scholes world.
         Real volatility = 0.2;
         HestonParameters heston;
+        /// None by default. The volatility of the world is that of the diffusion.
+        JumpParameters jumps;
         /// Simulation steps inside each hedging interval, for Heston.
         Index substeps = 8;
     };
@@ -75,8 +91,19 @@ namespace quantBacktest
         BlackScholesImplied,
         /// The same plus vega times the slope of the smile in strike: the
         /// local-volatility rule of thumb of Derman, "Regimes of Volatility",
-        /// 1999. It is not a recalibrated Dupire model.
+        /// 1999. It is not a recalibrated Dupire model: `LocalVolatility` is.
         SkewAdjusted,
+        /// The delta of the local-volatility model of Dupire ("Pricing with a
+        /// Smile", Risk 7(1), 1994), recalibrated on each date on the whole
+        /// smile of the world and frozen for the derivative in the spot: the
+        /// hedge tested by Dumas, Fleming and Whaley, "Implied Volatility
+        /// Functions: Empirical Tests", Journal of Finance 53(6), 1998, and by
+        /// Hull and Suo (2002). The smile is read without error, at every
+        /// strike and maturity: what is tested is the model, not a fit. With
+        /// hedging options, the gamma is the model's; the vega is that of
+        /// Black-Scholes, which is the derivative of a recalibrated vanilla
+        /// price in a parallel move of the implied volatilities.
+        LocalVolatility,
         /// Hull and White, "Optimal Delta Hedging for Options", Journal of
         /// Banking and Finance 82, 2017: the Black-Scholes delta plus
         /// vega / (S sqrt(T)) (a + b delta + c delta^2), with coefficients
@@ -84,7 +111,12 @@ namespace quantBacktest
         MinimumVariance,
         /// The minimum-variance delta of the model the world follows: the
         /// Black-Scholes delta at the true volatility, or under Heston
-        /// dC/dS + rho xi / S dC/dv.
+        /// dC/dS + rho xi / S dC/dv. With jumps, the shares that minimise the
+        /// variance of the hedged position over the next instant, jumps
+        /// included (the quadratic hedging of Cont and Tankov, "Financial
+        /// Modelling with Jump Processes", 2004, chapter 10; derived here):
+        /// (v dC/dS + rho xi v / S dC/dv + lambda E[(C(SY) - C)(Y - 1)] / S) /
+        /// (v + lambda E[(Y - 1)^2]), v being the variance of the diffusion.
         TrueModel,
     };
 
@@ -123,6 +155,16 @@ namespace quantBacktest
         /// put) of the hedged one. A hedging option of the other type is
         /// corrected at the delta of its counterpart by put-call parity.
         MinimumVarianceCoefficients coefficients;
+        /// For LocalVolatility only: the shortest maturity quoted, in years. The
+        /// hedger reads the smile of the world from there on; before it, the
+        /// implied volatility at each log-moneyness is that of this maturity (of
+        /// the option's expiry if it is nearer). 0: every maturity is read. A
+        /// world with jumps needs it positive: there the local variance off the
+        /// money grows as one over the maturity when it falls to zero (Friz,
+        /// Gerhold and Yor, "How to make Dupire's local volatility work with
+        /// jumps", 2013, equation 1.2), and the frozen surface has no delta at
+        /// the spot it was calibrated on.
+        Real shortest_quoted_maturity = 0.0;
         /// Number of rebalancings over the life of the option, equally
         /// spaced: 252 a year is daily.
         Index rebalances = 0;
@@ -245,7 +287,9 @@ namespace quantBacktest
 
         /// For BlackScholesFixed: the mean over the paths of the integral of
         /// section 11.1, sum of e^{r(T-t)} (1/2) Gamma S^2 (sigma_t^2 -
-        /// sigma_hedge^2) dt, which the mean P&L must match.
+        /// sigma_hedge^2) dt, which the mean P&L must match. With jumps, the
+        /// integral of e^{r(T-t)} lambda E[C(SY) - C - delta S (Y - 1)] dt is
+        /// added, C and delta being those of the hedging volatility.
         std::optional<Estimate> gamma_integral;
 
         /// Of the hedged option alone; `option_hedge` has the hedging options'.
@@ -253,6 +297,14 @@ namespace quantBacktest
 
         /// With hedging options only.
         std::optional<OptionHedge> option_hedge;
+
+        /// For LocalVolatility: root mean square and largest absolute value,
+        /// over the dates of all paths on which it was calibrated, of the model's
+        /// price of the hedged option minus the world's, in currency. It is what
+        /// the calibration and the finite differences leave; the position is
+        /// marked at the world's price.
+        std::optional<Real> repricing_error;
+        std::optional<Real> largest_repricing_error;
 
         /// One value per path.
         std::vector<Real> pnl;
@@ -268,6 +320,76 @@ namespace quantBacktest
     /// Throws `Error` on an inconsistent configuration, `Cancelled` if asked
     /// to stop.
     HedgingResult run_hedging_backtest(const HedgingConfig &config, const RunControl &control = {});
+
+    /// The table of section 11.3: several options hedged in one world, and the
+    /// hedging error of one interval by moneyness and by time left.
+    struct HedgingBucketsConfig
+    {
+        /// The world, the hedge, the paths, the seed, the threads, the cost and
+        /// the confidence. Its `option` and `rebalances` are not read, and it
+        /// takes no hedging options.
+        HedgingConfig base;
+        /// The options followed. All see the same paths.
+        std::vector<HedgedOption> options;
+        /// Rebalancing dates per year, the same interval for all options: the
+        /// life of each must be a whole number of intervals.
+        Real dates_per_year = 0.0;
+        /// Edges of the buckets, strictly increasing, at least two of each. In
+        /// strike over forward of the option's expiry, lower edge included; in
+        /// years left, upper edge included. Both are read at the start of the
+        /// interval, so an option changes bucket as it lives.
+        std::vector<Real> moneyness_edges;
+        std::vector<Real> maturity_edges;
+    };
+
+    /// The errors of one bucket: the change of the hedged position over one
+    /// interval, in excess of the risk-free rate, in currency, for one option
+    /// bought. The errors of one path are not independent (one option on two
+    /// dates, two options on one date), so the standard errors are clustered by
+    /// path.
+    struct HedgingBucket
+    {
+        Real moneyness_lower = 0.0;
+        Real moneyness_upper = 0.0;
+        Real maturity_lower = 0.0;
+        Real maturity_upper = 0.0;
+        /// Intervals in the bucket, and paths they come from.
+        Index observations = 0;
+        Index paths = 0;
+        /// Fewer than four paths give no interval: everything below is NaN.
+        Estimate mean;
+        Estimate standard_deviation;
+        Real skewness = 0.0;
+        Real kurtosis = 0.0;
+        Real quantile_01 = 0.0;
+        Real quantile_05 = 0.0;
+        Real quantile_95 = 0.0;
+        Real quantile_99 = 0.0;
+        /// Of the errors of one option on two dates in a row, both in the bucket.
+        Real autocorrelation = 0.0;
+        /// Root mean square of Gamma S^2 sigma^2 dt / sqrt(2), at the
+        /// Black-Scholes gamma and the implied volatility of the start of each
+        /// interval: the standard deviation of (1/2) Gamma (dS^2 - sigma^2 S^2
+        /// dt), all that a perfect delta leaves in a Black-Scholes world. Summed
+        /// over a life it is the noise floor of section 11.2.
+        Real discretisation_noise = 0.0;
+        /// Mean price of the options at the start of the intervals.
+        Real mean_price = 0.0;
+    };
+
+    struct HedgingBuckets
+    {
+        /// By maturity, then by moneyness; empty buckets included.
+        std::vector<HedgingBucket> buckets;
+        /// Intervals that fall in no bucket.
+        Index outside = 0;
+        Index uncalibrated_steps = 0;
+        std::string convention;
+    };
+
+    /// Throws `Error` on an inconsistent configuration, `Cancelled` if asked to
+    /// stop.
+    HedgingBuckets run_hedging_buckets(const HedgingBucketsConfig &config, const RunControl &control = {});
 
     /// Estimates the coefficients of the minimum-variance delta on simulated
     /// paths of the world, by least squares of the change of the option's
