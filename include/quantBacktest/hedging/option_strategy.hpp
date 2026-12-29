@@ -233,7 +233,10 @@ namespace quantBacktest
         MarkedAtMid,
         /// Black-76 at the last implied volatility: no quote, or not used.
         MarkedByModel,
-        /// The last mark, neither the quote nor the model being available.
+        /// Black-76 at the last implied volatility on a forward that follows the
+        /// close of the index: neither a quote nor a forward that day.
+        MarkedOnIndex,
+        /// The last mark, nothing else being available.
         MarkCarried,
         /// Nothing was opened; tried again on the next close.
         OpeningPostponed,
@@ -281,6 +284,8 @@ namespace quantBacktest
         Index mid_marks = 0;
         Index model_marks = 0;
         Index oldest_model_mark = 0;
+        /// Days marked on the close of the index (`UnusableAction::MarkedOnIndex`).
+        Index index_marks = 0;
         /// Days the last mark was carried (`UnusableAction::MarkCarried`);
         /// they count in the age of the oldest model mark.
         Index carried_marks = 0;

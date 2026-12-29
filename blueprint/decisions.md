@@ -1634,7 +1634,8 @@ two years). Work package B18 asked for a check that *fails the day*; the code fa
 - **Nothing is traded on data that cannot be checked**: an opening waits for the next close, and so does a
   renewal, with both its legs.
 - **A held contract is still marked**, by the first available of: its mid, unless parity rejects it; the
-  model at its last implied volatility; its last mark. This is Principle 3's non-tradable day: no
+  model at its last implied volatility, on a forward that follows the close of the index when the day has
+  none; its last mark. This is Principle 3's non-tradable day: no
   quote is repaired or interpolated.
 - **When parity fails on most strikes of the expiry, the forward is the suspect**, not the quote: the mark
   is the mid. The model on a wrong forward would move the equity for nothing.
@@ -1654,6 +1655,9 @@ is not, so it corrects the marks before it.
   held or chosen on it, which the run alone knows, and the good windows would stay short.
 - *Keep the mid when parity fails on one strike*: the forward comes from the whole chain and the quote from
   one contract, so the quote is the likelier to be wrong. The gap is in the report.
+- *Carry the last mark whenever the forward is missing too*: simpler, and it smooths a crash. On the stored
+  SPX chains the equity of March 2020 was off by up to 9 % on such a day and the worst day of a put-write was -8.8 %
+  instead of -11.2 %; elsewhere the gap stayed under 1.3 %. The final return is the same.
 - *Sell the held contract and wait in cash for the next one*: the book would leave the market on the days
   whose data is worst, which are not drawn at random.
 - *Open on another strike or expiry*: it changes the strategy.

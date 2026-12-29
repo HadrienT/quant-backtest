@@ -89,6 +89,10 @@ namespace quantBacktest
             // Trading days since the last mark at a mid.
             Index mark_age = 0;
             Real mark = kNaN;
+            // Forward over close, and the continuous rate of the discount, on the
+            // day of `vol_age`: what a day without terms is marked with.
+            Real carry = kNaN;
+            Real rate = kNaN;
         };
 
         // Black-76 on the forward to the expiry: the price of the contract and
@@ -211,7 +215,8 @@ namespace quantBacktest
             c += "; put-call parity checked on every held or chosen strike, within the sum of the two half-spreads";
             c += "; the run lists every day whose data could not be used: a quote beyond parity gives way to the model, unless "
                  "parity fails on most strikes of the expiry, the forward being then the suspect; the mark is the mid without a "
-                 "forward to check it, and the last mark without a quote either; an opening, or a renewal with both its legs, waits "
+                 "forward to check it, and without a quote either the model at the last implied volatility, on a forward that follows the close of the index, or "
+                 "the last mark when that is not possible; an opening, or a renewal with both its legs, waits "
                  "for the next close, for at most " +
                  std::to_string(spec.max_model_mark_age) + " trading days, a day without a close not counting";
             c += "; time to expiry in calendar days / 365; delta is dV/dS of the underlying close; implied volatilities by the "
@@ -406,6 +411,12 @@ namespace quantBacktest
                 position_.reset();
             }
 
+            void keepTerms(Position &p, const Terms &tm) const
+            {
+                p.carry = tm.forward / close(); // NaN without a close
+                p.rate = -std::log(tm.discount) / ttm(p.contract.expiry);
+            }
+
             void mark()
             {
                 Position &p = *position_;
@@ -435,6 +446,7 @@ namespace quantBacktest
                     }
                     // A checked quote that gives no volatility keeps the last one.
                     p.vol_age = 0;
+                    keepTerms(p, *tm);
                     const Real vol = impliedVol(p.contract, *tm, ttm(p.contract.expiry), p.mark);
                     if (!is_missing(vol))
                         p.implied = vol;
@@ -454,11 +466,22 @@ namespace quantBacktest
                     report(*obstacle, UnusableAction::MarkedByModel);
                     return;
                 }
+                if (!tm && !is_missing(p.implied) && p.vol_age <= limit && !is_missing(p.carry) && !is_missing(close()))
+                {
+                    // No terms either: the forward follows the close of the index, so
+                    // that a crash without quotes is not hidden until they return.
+                    const Real tau = ttm(p.contract.expiry);
+                    p.mark = modelPrice(p.contract, {p.carry * close(), std::exp(-p.rate * tau)}, tau, p.implied);
+                    ++result_.index_marks;
+                    result_.oldest_model_mark = std::max(result_.oldest_model_mark, p.vol_age);
+                    report(*obstacle, UnusableAction::MarkedOnIndex);
+                    return;
+                }
                 if (p.mark_age > limit)
                     throw Error("the held " + describe(p.contract) + " has had no usable quote for " + std::to_string(p.mark_age) +
                                 " trading days on " + format_date(today()) + ", more than the declared limit of " +
                                 std::to_string(limit) + "; that day: " + obstacle->detail);
-                // Neither the quote nor the model: the last mark stands.
+                // No quote, no model and no close to follow: the last mark stands.
                 ++result_.carried_marks;
                 result_.oldest_model_mark = std::max(result_.oldest_model_mark, p.mark_age);
                 report(*obstacle, UnusableAction::MarkCarried);
@@ -618,6 +641,7 @@ namespace quantBacktest
                     return; // tried again on the next close
                 const Real mid = quote(contract)->mid();
                 position_ = Position{contract, quantity, t_, impliedVol(contract, choice.terms, ttm(contract.expiry), mid), 0, 0, mid};
+                keepTerms(*position_, choice.terms);
                 const Real reserved = collateral();
                 if (cash_ < reserved - 1e-9 * reserved)
                     throw Error("the short " + describe(contract) + " opened on " + format_date(today()) + " needs " +
@@ -847,6 +871,8 @@ namespace quantBacktest
                 return "marked_at_mid";
             case UnusableAction::MarkedByModel:
                 return "marked_by_model";
+            case UnusableAction::MarkedOnIndex:
+                return "marked_on_index";
             case UnusableAction::MarkCarried:
                 return "mark_carried";
             case UnusableAction::OpeningPostponed:

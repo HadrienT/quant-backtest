@@ -2658,6 +2658,7 @@ namespace
         marks["mid"] = r.mid_marks;
         marks["model"] = r.model_marks;
         marks["oldest_model_mark"] = r.oldest_model_mark;
+        marks["index"] = r.index_marks;
         marks["carried"] = r.carried_marks;
 
         // Columnar, as the journal; the expiry is an ISO date, None when none is concerned.
@@ -4770,9 +4771,10 @@ PYBIND11_MODULE(quantbacktest, m)
           "expiry, type, strike, quantity, price, mid, cost, delta, event in opened, closed,\n"
           "rejected_no_quote, settled); pnl_parts (premiums, settlements, interest, open_value, costs:\n"
           "equity - initial equity = premiums + settlements + interest + open_value - costs); marks\n"
-          "(mid, model, oldest_model_mark, carried); parity_checks; unusable_days (columnar: date,\n"
+          "(mid, model, oldest_model_mark, index, carried); parity_checks; unusable_days (columnar: date,\n"
           "expiry, reason in no_forward, no_quote, parity, forward_off_parity, no_close, action in\n"
-          "marked_at_mid, marked_by_model, mark_carried, opening_postponed, closing_postponed, detail):\n"
+          "marked_at_mid, marked_by_model, marked_on_index, mark_carried, opening_postponed,\n"
+          "closing_postponed, detail):\n"
           "the days whose data could not be used and what was done; crossed_quotes (ask below bid, not\n"
           "usable); conventions.");
 

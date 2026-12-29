@@ -365,7 +365,7 @@ TEST(OptionStrategy, AQuoteBeyondParityIsMarkedByTheModelAndListed)
     expectParts(r);
 }
 
-TEST(OptionStrategy, WithoutAForwardTheMarkIsTheMidThenTheLastMark)
+TEST(OptionStrategy, WithoutAForwardTheMarkIsTheMidThenTheModelOnTheIndex)
 {
     const OptionStrategyResult clean = runOn(makeChain(), putWrite());
     const auto first = entries(clean, OptionEvent::Opened).front();
@@ -378,16 +378,40 @@ TEST(OptionStrategy, WithoutAForwardTheMarkIsTheMidThenTheLastMark)
     EXPECT_EQ(r.unusable_days[0].reason, UnusableReason::NoTerms);
     EXPECT_EQ(r.unusable_days[0].action, UnusableAction::MarkedAtMid);
     EXPECT_EQ(r.unusable_days[1].reason, UnusableReason::NoTerms);
-    EXPECT_EQ(r.unusable_days[1].action, UnusableAction::MarkCarried);
-    EXPECT_EQ(r.carried_marks, 1u);
+    EXPECT_EQ(r.unusable_days[1].action, UnusableAction::MarkedOnIndex);
+    EXPECT_EQ(r.index_marks, 1u);
+    EXPECT_EQ(r.carried_marks, 0u);
     EXPECT_EQ(r.model_marks, 0u);
     EXPECT_DOUBLE_EQ(r.options_value[5], clean.options_value[5]);
-    EXPECT_DOUBLE_EQ(r.options_value[6], r.options_value[5]);
+    // One volatility and one rate everywhere: only the ratio of the forward to
+    // the close is two days old.
+    EXPECT_NEAR(r.options_value[6], clean.options_value[6], 0.01 * std::abs(clean.options_value[6]));
     EXPECT_DOUBLE_EQ(r.equity.back(), clean.equity.back());
     expectParts(r);
 }
 
-TEST(OptionStrategy, ACarriedMarkHasTheAgeLimitOfAModelMark)
+TEST(OptionStrategy, ACrashWithoutAnyQuoteIsNotHidden)
+{
+    const auto first = entries(runOn(makeChain(), putWrite()), OptionEvent::Opened).front();
+    SyntheticChain m = makeChain();
+    dropTerms(m, first.expiry, {kStart + 5});
+    m.drop(first.expiry, false, first.strike, {kStart + 5});
+    const OptionStrategyResult calm = runOn(m, putWrite());
+    m.close[5] *= 0.9;
+    const OptionStrategyResult crash = runOn(m, putWrite());
+    EXPECT_EQ(crash.index_marks, 1u);
+    EXPECT_LT(crash.equity[5], calm.equity[5] - 0.05 * 1'000'000.0);
+    EXPECT_DOUBLE_EQ(crash.equity[6], calm.equity[6]);
+
+    // Without a close there is nothing to follow: the last mark stands.
+    m.close[5] = std::nan("");
+    const OptionStrategyResult blind = runOn(m, putWrite());
+    EXPECT_EQ(blind.carried_marks, 1u);
+    EXPECT_DOUBLE_EQ(blind.options_value[5], blind.options_value[4]);
+    EXPECT_EQ(blind.unusable_days[0].action, UnusableAction::MarkCarried);
+}
+
+TEST(OptionStrategy, AMarkOnTheIndexHasTheAgeLimitOfAModelMark)
 {
     const auto first = entries(runOn(makeChain(40), putWrite()), OptionEvent::Opened).front();
     std::set<Date> days;
@@ -396,7 +420,7 @@ TEST(OptionStrategy, ACarriedMarkHasTheAgeLimitOfAModelMark)
     SyntheticChain m = makeChain(40);
     dropTerms(m, first.expiry, days);
     m.drop(first.expiry, false, first.strike, days);
-    EXPECT_EQ(runOn(m, putWrite()).carried_marks, 5u);
+    EXPECT_EQ(runOn(m, putWrite()).index_marks, 5u);
 
     days.insert(kStart + 8);
     dropTerms(m, first.expiry, days);
@@ -404,7 +428,7 @@ TEST(OptionStrategy, ACarriedMarkHasTheAgeLimitOfAModelMark)
     try
     {
         runOn(m, putWrite());
-        FAIL() << "a mark carried beyond the limit must stop the run";
+        FAIL() << "a mark without a quote beyond the limit must stop the run";
     }
     catch (const Error &e)
     {

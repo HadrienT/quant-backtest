@@ -221,10 +221,13 @@ and what was done:
 |---|---|---|
 | Put-call parity fails beyond the spreads for the contract (`parity`) | the quote is not used: marked by the model at the last implied volatility | waits for the next close |
 | It fails on more than half of the strikes of the expiry that can be checked (`forward_off_parity`) | the forward is the suspect: marked at the mid | waits for the next close |
-| No forward and discount for the expiry (`no_forward`) | marked at the mid if the quote is usable, otherwise the last mark is carried | waits for the next close |
-| No usable quote (`no_quote`): of the held contract, at all for the type, or the one the rules choose is crossed | by the model, otherwise the last mark is carried | an opening waits; a sale is refused and journaled |
+| No forward and discount for the expiry (`no_forward`) | marked at the mid if the quote is usable, otherwise by the model on a forward that follows the close of the index (`marked_on_index`) | waits for the next close |
+| No usable quote (`no_quote`): of the held contract, at all for the type, or the one the rules choose is crossed | by the model | an opening waits; a sale is refused and journaled |
 | No close of the underlying (`no_close`) | as on any day | a sale goes on; an opening waits |
 
+- **The last mark is carried only when nothing else is possible** (no close, or a volatility too old). It
+  hides a crash until the quotes return: in the spring of 2020 a put-write showed a worst day of -8.8 %
+  that way, and -11.2 % on the index. The forward keeps its last ratio to the close and its last rate.
 - The volatility behind a model mark and a mark that is carried are at most `max_model_mark_age` trading
   days old, and an opening or a renewal waits at most as many: beyond, the run stops with the reason of
   the last day. A day without a close does not count, as before.
