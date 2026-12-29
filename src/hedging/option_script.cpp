@@ -38,6 +38,16 @@ namespace quantBacktest
             spec.size_rule = SizeRule::Collateral;
             spec.size_value = z.argument("share").number;
         }
+        else if (z.text == "collateral_with_premium")
+        {
+            spec.size_rule = SizeRule::CollateralWithPremium;
+            spec.size_value = z.argument("share").number;
+        }
+        else if (z.text == "covered")
+        {
+            spec.size_rule = SizeRule::Covered;
+            spec.size_value = z.argument("share").number;
+        }
         else if (z.text == "notional")
         {
             spec.size_rule = SizeRule::Notional;

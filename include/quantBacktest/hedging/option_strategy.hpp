@@ -15,8 +15,8 @@ namespace quantBacktest
 {
 
     // A strategy on listed options over historical chains (B18, lot 1;
-    // blueprint/wp/B18-option-strategies.md, section 5, and ADR-017). One
-    // root of European, cash-settled index options is traded at the close:
+    // blueprint/wp/B18-option-strategies.md, sections 5 and 6, and ADR-017).
+    // One root of European, cash-settled index options is traded at the close:
     // contracts are chosen by a declared rule, filled at a declared fraction of
     // the quoted half-spread, held in whole contracts times the multiplier,
     // marked every day and settled in cash at expiry. Only this module
@@ -68,11 +68,16 @@ namespace quantBacktest
     /// The underlying on the calendar of the run: its close and the simple
     /// rate cash earns over the period that ends on each date (as
     /// `MarketData::cash_rate`). An empty rate means cash earns nothing.
+    /// `dividend`: the cash dividends of one unit of the underlying that go ex
+    /// after the previous date and up to each date, in index points. A covered
+    /// call holds the underlying and needs them, zeros included; the other
+    /// strategies do not read them.
     struct OptionUnderlying
     {
         std::span<const Date> dates;
         std::span<const Real> close;
         std::span<const Real> cash_rate;
+        std::span<const Real> dividend = {};
     };
 
     enum class OptionSide
@@ -108,14 +113,26 @@ namespace quantBacktest
 
     /// How many contracts. Quantities are rounded down to whole contracts.
     /// - `Collateral`: a short put whose strike x multiplier x quantity is at
-    ///   most `value` x the equity of the day (the Cboe PutWrite rule when
-    ///   `value` is 1);
+    ///   most `value` x the equity of the day;
+    /// - `CollateralWithPremium`: a short put whose strike, discounted to the
+    ///   expiry, is covered by `value` x the equity and the premium received:
+    ///   quantity x multiplier = value x equity / (K D - P), P the fill price.
+    ///   With `value` at 1, the number of puts of the Cboe PutWrite indices
+    ///   (Cboe S&P 500 PutWrite Indices Methodology, version 3.1, equations 6
+    ///   and 8), D standing for the bill rate to the next roll;
+    /// - `Covered`: a short call against as many units of the underlying as it
+    ///   is written on, the premium paying for part of them: quantity x
+    ///   multiplier = value x equity / (S - P). With `value` at 1, the covered
+    ///   portfolio S - C of the Cboe BuyWrite indices (Cboe BuyWrite Indices
+    ///   Methodology, section 3.1);
     /// - `Notional`: underlying close x multiplier x quantity at most `value` x
     ///   the equity;
     /// - `Contracts`: `value` contracts, a whole number.
     enum class SizeRule
     {
         Collateral,
+        CollateralWithPremium,
+        Covered,
         Notional,
         Contracts,
     };
@@ -183,11 +200,15 @@ namespace quantBacktest
         RejectedNoQuote,
         /// Expired and settled in cash.
         Settled,
+        /// Units of the underlying bought or sold at its close, to cover calls.
+        UnderlyingTraded,
     };
 
     struct OptionJournalEntry
     {
         Date date = 0;
+        /// The contract; meaningless on an `UnderlyingTraded` line, whose
+        /// quantity is in units of the underlying and whose price is the close.
         Date expiry = 0;
         bool is_call = false;
         Real strike = 0.0;
@@ -264,19 +285,27 @@ namespace quantBacktest
         std::vector<Real> cash;
         /// Value of the open options at their marks, signed.
         std::vector<Real> options_value;
-        /// Collateral held aside for short puts (part of `cash`).
+        /// Strike x multiplier x contracts of the short puts: held aside in
+        /// `cash` with `SizeRule::Collateral`, reached at expiry with the
+        /// interest to come with `SizeRule::CollateralWithPremium`.
         std::vector<Real> collateral;
+        /// The underlying held against short calls, at its close, and its units.
+        std::vector<Real> underlying_value;
+        std::vector<Real> underlying_quantity;
 
         std::vector<OptionJournalEntry> journal;
 
         /// The parts of equity - initial equity, which they add up to (the
         /// conservation test of the companion, section 16): premiums at the
-        /// mid (received positive), settlements, interest, the open value,
-        /// and the half-spread costs (positive, subtracted).
+        /// mid (received positive), settlements, interest, the open value, the
+        /// price moves of the underlying held and its dividends, and the
+        /// half-spread costs (positive, subtracted).
         Real premiums = 0.0;
         Real settlements = 0.0;
         Real interest = 0.0;
         Real open_value = 0.0;
+        Real underlying_moves = 0.0;
+        Real dividends = 0.0;
         Real costs = 0.0;
 
         /// Marks of held contracts by source, over the run, and the oldest

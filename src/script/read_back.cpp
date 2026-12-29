@@ -779,6 +779,17 @@ namespace quantBacktest::script
                     lines.push_back("Size: as many puts as keep strike x multiplier x contracts at most " + words(z.argument("share")) +
                                     " of equity, rounded down; that amount stays in cash as collateral.");
                 }
+                else if (z.text == "collateral_with_premium")
+                {
+                    lines.push_back("Size: as many puts as " + words(z.argument("share")) +
+                                    " of equity and the premium received cover at their strike discounted to the expiry, rounded down.");
+                }
+                else if (z.text == "covered")
+                {
+                    lines.push_back("Size: each call is covered by the units of the underlying it is written on, bought at the close at no cost; as many "
+                                    "as keep (close - premium) x multiplier x contracts at most " +
+                                    words(z.argument("share")) + " of equity, rounded down. Dividends are paid in cash and reinvested at the next renewal.");
+                }
                 else if (z.text == "notional")
                 {
                     lines.push_back("Size: as many contracts as keep the close of the underlying x multiplier x contracts at most " +

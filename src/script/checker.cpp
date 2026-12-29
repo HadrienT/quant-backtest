@@ -1697,9 +1697,19 @@ namespace quantBacktest::script
                 }
                 if (lines.size.kind == Node::Kind::Call)
                 {
-                    if (lines.size.text == "collateral" && !(lines.side == "short" && contract.text == "put"))
+                    const std::string &size = lines.size.text;
+                    const bool shortCall = lines.side == "short" && contract.text == "call";
+                    if ((size == "collateral" || size == "collateral_with_premium") && !(lines.side == "short" && contract.text == "put"))
                     {
-                        error(lines.size.at, "collateral sizes short puts only; use notional(...) or contracts(...)");
+                        error(lines.size.at, size + " sizes short puts only; use " + (shortCall ? "covered(...)" : "notional(...) or contracts(...)"));
+                    }
+                    else if (size == "covered" && !shortCall)
+                    {
+                        error(lines.size.at, "covered sizes short calls only: it holds the underlying they are written on");
+                    }
+                    else if (shortCall && size != "covered")
+                    {
+                        error(lines.size.at, "a short call is covered by the underlying: size covered(100%)");
                     }
                 }
                 if (lines.schedule.kind == Node::Kind::Call)
@@ -1709,11 +1719,6 @@ namespace quantBacktest::script
                     {
                         error(roll.argument("anchor").at, "the roll of options counts its days from each opening: every() takes no anchor here");
                     }
-                }
-                if (lines.side == "short" && contract.text == "call")
-                {
-                    error(contract.at, "a short call is refused: it would be uncovered, and covering it with the underlying (the buy-write) comes "
-                                       "with B18, lot 3 (issue #15)");
                 }
             }
 

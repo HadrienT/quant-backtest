@@ -2485,6 +2485,8 @@ namespace
         const py::dict size = dict(spec, "size", "spec");
         s.size_rule = choose<qb::SizeRule>(text(size, "rule", "size"), "size rule",
                                            {{"collateral", qb::SizeRule::Collateral},
+                                            {"collateral_with_premium", qb::SizeRule::CollateralWithPremium},
+                                            {"covered", qb::SizeRule::Covered},
                                             {"notional", qb::SizeRule::Notional},
                                             {"contracts", qb::SizeRule::Contracts}});
         s.size_value = number(size, "value", "size");
@@ -2575,6 +2577,10 @@ namespace
                                              ? reals(underlying["cash_rate"], "cash_rate", days.size())
                                              : std::vector<double>{};
 
+        const std::vector<double> dividend = underlying.contains("dividend") && !underlying["dividend"].is_none()
+                                                 ? reals(underlying["dividend"], "dividend", days.size())
+                                                 : std::vector<double>{};
+
         const std::vector<qb::Date> qdate = toDates(item(chain, "date", "chain"), "chain date");
         const std::vector<qb::Date> qexpiry = toDates(item(chain, "expiry", "chain"), "chain expiry");
         const std::vector<double> callFlag = reals(item(chain, "is_call", "chain"), "is_call", qdate.size());
@@ -2615,19 +2621,21 @@ namespace
         qb::OptionStrategyResult r;
         {
             const py::gil_scoped_release release;
-            r = qb::run_option_strategy({days, close, rate}, {qdate, qexpiry, qcall, qstrike, qbid, qask},
+            r = qb::run_option_strategy({days, close, rate, dividend}, {qdate, qexpiry, qcall, qstrike, qbid, qask},
                                         {tdate, texpiry, forward, discount}, {sexpiry, svalue}, config, control.get());
         }
 
         py::dict journal;
-        std::vector<qb::Date> jdate, jexpiry;
+        std::vector<qb::Date> jdate;
+        std::vector<std::optional<qb::Date>> jexpiry;
         std::vector<double> jstrike, jquantity, jprice, jmid, jcost, jdelta;
         py::list jtype, jevent;
         for (const auto &e : r.journal)
         {
             jdate.push_back(e.date);
-            jexpiry.push_back(e.expiry);
-            jtype.append(e.is_call ? "call" : "put");
+            jexpiry.push_back(e.event == qb::OptionEvent::UnderlyingTraded ? std::nullopt : std::optional<qb::Date>(e.expiry));
+            jtype.append(e.event == qb::OptionEvent::UnderlyingTraded ? "underlying" : e.is_call ? "call"
+                                                                                                 : "put");
             jstrike.push_back(e.strike);
             jquantity.push_back(e.quantity);
             jprice.push_back(e.price);
@@ -2652,6 +2660,8 @@ namespace
         parts["settlements"] = r.settlements;
         parts["interest"] = r.interest;
         parts["open_value"] = r.open_value;
+        parts["underlying_moves"] = r.underlying_moves;
+        parts["dividends"] = r.dividends;
         parts["costs"] = r.costs;
 
         py::dict marks;
@@ -2685,6 +2695,8 @@ namespace
         out["cash"] = toArray(r.cash);
         out["options_value"] = toArray(r.options_value);
         out["collateral"] = toArray(r.collateral);
+        out["underlying_value"] = toArray(r.underlying_value);
+        out["underlying_quantity"] = toArray(r.underlying_quantity);
         out["journal"] = journal;
         out["pnl_parts"] = parts;
         out["marks"] = marks;
@@ -4755,7 +4767,8 @@ PYBIND11_MODULE(quantbacktest, m)
           "options long|short put|call(...), size ..., costs fill(...)), with `facts` for what the\n"
           "data says (multiplier, settlement, max_model_mark_age, max_expiry_days,\n"
           "max_abs_log_moneyness, initial_equity), or `spec`, the same as a dict.\n\n"
-          "underlying: {'dates': datetime64, 'close', 'cash_rate' (simple rate of each period, optional)}.\n"
+          "underlying: {'dates': datetime64, 'close', 'cash_rate' (simple rate of each period, optional),\n"
+          "    'dividend' (index points going ex since the previous date; required by the size 'covered')}.\n"
           "chain: {'date', 'expiry' (datetime64), 'is_call' (0/1), 'strike', 'bid', 'ask'}, one row per\n"
           "    (date, contract), sorted by date; a missing quote is NaN.\n"
           "terms: {'date', 'expiry', 'forward', 'discount'}, one row per (date, expiry).\n"
@@ -4763,14 +4776,16 @@ PYBIND11_MODULE(quantbacktest, m)
           "spec: {'side': 'long' | 'short', 'type': 'call' | 'put',\n"
           "    'expiry': {'rule': 'nearest' | 'first_after', 'days'},\n"
           "    'strike': {'rule': 'atm' | 'atm_below' | 'atm_above' | 'moneyness' | 'delta', 'value', 'within'},\n"
-          "    'size': {'rule': 'collateral' | 'notional' | 'contracts', 'value'},\n"
+          "    'size': {'rule': 'collateral' | 'collateral_with_premium' | 'covered' | 'notional' | 'contracts', 'value'},\n"
           "    'roll': {'rule': 'at_expiry'} | {'rule': 'every', 'days'},\n"
           "    'half_spread_fraction' (no default), 'multiplier' (100), 'settlement' ('cash_am'),\n"
           "    'max_model_mark_age' (5), 'max_expiry_days', 'max_abs_log_moneyness', 'initial_equity'}.\n\n"
-          "Returns a dict: dates, equity, cash, options_value, collateral; journal (columnar: date,\n"
+          "Returns a dict: dates, equity, cash, options_value, collateral, underlying_value,\n"
+          "underlying_quantity; journal (columnar: date,\n"
           "expiry, type, strike, quantity, price, mid, cost, delta, event in opened, closed,\n"
-          "rejected_no_quote, settled); pnl_parts (premiums, settlements, interest, open_value, costs:\n"
-          "equity - initial equity = premiums + settlements + interest + open_value - costs); marks\n"
+          "rejected_no_quote, settled, underlying_traded, the last with type 'underlying' and expiry NaT);\n"
+          "pnl_parts (premiums, settlements, interest, open_value, underlying_moves, dividends, costs:\n"
+          "equity - initial equity = their sum, costs subtracted); marks\n"
           "(mid, model, oldest_model_mark, index, carried); parity_checks; unusable_days (columnar: date,\n"
           "expiry, reason in no_forward, no_quote, parity, forward_off_parity, no_close, action in\n"
           "marked_at_mid, marked_by_model, marked_on_index, mark_carried, opening_postponed,\n"

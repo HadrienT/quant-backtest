@@ -137,6 +137,11 @@ namespace quantBacktest
                 throw Error("the underlying needs one close per date");
             if (!u.cash_rate.empty() && u.cash_rate.size() != u.dates.size())
                 throw Error("the cash rate needs one value per date of the underlying");
+            if (!u.dividend.empty() && u.dividend.size() != u.dates.size())
+                throw Error("the dividend needs one value per date of the underlying");
+            for (Index t = 0; t < u.dividend.size(); ++t)
+                if (!(u.dividend[t] >= 0.0) || std::isinf(u.dividend[t]))
+                    throw Error("the dividend of the underlying on " + format_date(u.dates[t]) + " is not a number at least 0");
             for (Index t = 1; t < u.dates.size(); ++t)
                 if (u.dates[t] <= u.dates[t - 1])
                     throw Error("the dates of the underlying must be strictly increasing");
@@ -172,13 +177,20 @@ namespace quantBacktest
                 throw Error("the expiry rule needs a number of calendar days at least 0");
             if (!(spec.initial_equity > 0.0))
                 throw Error("the initial equity must be positive");
-            if (spec.side == OptionSide::Short && spec.is_call)
-                throw Error("a short call is refused: it would be uncovered, and covering it with the underlying (the "
-                            "buy-write) is not in this version (B18, lot 3)");
-            if (spec.size_rule == SizeRule::Collateral && !(spec.side == OptionSide::Short && !spec.is_call))
+            const bool shortCall = spec.side == OptionSide::Short && spec.is_call;
+            const bool shortPut = spec.side == OptionSide::Short && !spec.is_call;
+            if (shortCall && spec.size_rule != SizeRule::Covered)
+                throw Error("a short call is covered by the underlying: size it with the rule 'covered'");
+            if (spec.size_rule == SizeRule::Covered && !shortCall)
+                throw Error("covered sizing is for short calls only");
+            if (spec.size_rule == SizeRule::Covered && u.dividend.empty())
+                throw Error("a covered call holds the underlying: give its dividends, one value per date (zeros if it pays none)");
+            if ((spec.size_rule == SizeRule::Collateral || spec.size_rule == SizeRule::CollateralWithPremium) && !shortPut)
                 throw Error("collateral sizing is for short puts only");
             if (!(spec.size_value > 0.0))
                 throw Error("the size must be positive");
+            if ((spec.size_rule == SizeRule::CollateralWithPremium || spec.size_rule == SizeRule::Covered) && spec.size_value > 1.0)
+                throw Error("a written option is backed by at most 100% of equity");
             if (spec.size_rule == SizeRule::Contracts && spec.size_value != std::floor(spec.size_value))
                 throw Error("a number of contracts must be whole");
             if (spec.strike_rule == StrikeRule::Moneyness && !(spec.strike_value > 0.0))
@@ -221,12 +233,35 @@ namespace quantBacktest
                  std::to_string(spec.max_model_mark_age) + " trading days, a day without a close not counting";
             c += "; time to expiry in calendar days / 365; delta is dV/dS of the underlying close; implied volatilities by the "
                  "quantModeling library";
-            c += spec.size_rule == SizeRule::Collateral ? "; short puts sized so that strike x multiplier x contracts is at most " +
-                                                              number(100.0 * spec.size_value) + "% of equity"
-                 : spec.size_rule == SizeRule::Notional ? "; contracts sized so that close x multiplier x contracts is at most " +
-                                                              number(100.0 * spec.size_value) + "% of equity"
-                                                        : "; " + number(spec.size_value) + " contracts";
-            c += ", rounded down; a short put holds strike x multiplier x contracts of cash aside";
+            const std::string share = number(100.0 * spec.size_value) + "% of equity";
+            switch (spec.size_rule)
+            {
+                case SizeRule::Collateral:
+                    c += "; short puts sized so that strike x multiplier x contracts is at most " + share;
+                    break;
+                case SizeRule::CollateralWithPremium:
+                    c += "; short puts sized so that the strike discounted to the expiry x multiplier x contracts is at most " + share +
+                         " plus the premium received";
+                    break;
+                case SizeRule::Covered:
+                    c += "; short calls each covered by multiplier units of the underlying, sized so that (close - premium) x multiplier x "
+                         "contracts is at most " +
+                         share +
+                         "; the underlying is bought and sold at its close, at no cost, and its dividends are paid in cash on the ex-date and "
+                         "reinvested at the next renewal; it is kept while an opening waits, and a day without its close is an error";
+                    break;
+                case SizeRule::Notional:
+                    c += "; contracts sized so that close x multiplier x contracts is at most " + share;
+                    break;
+                case SizeRule::Contracts:
+                    c += "; " + number(spec.size_value) + " contracts";
+                    break;
+            }
+            c += ", rounded down";
+            if (spec.side == OptionSide::Short && !spec.is_call)
+                c += spec.size_rule == SizeRule::CollateralWithPremium
+                         ? "; a short put holds its strike discounted to the expiry x multiplier x contracts of cash at its opening"
+                         : "; a short put holds strike x multiplier x contracts of cash aside";
             c += spec.roll_rule == RollRule::AtExpiry ? "; held to expiry, renewed at the close of the day it settles"
                                                       : "; renewed every " + std::to_string(spec.roll_every) + " trading days";
             c += hasRate ? "; cash earns the simple rate given for each period" : "; cash earns no interest (no rate was given)";
@@ -268,6 +303,7 @@ namespace quantBacktest
                         cash_ += interest;
                         result_.interest += interest;
                     }
+                    holdUnderlying();
                     settle();
                     if (position_)
                         mark();
@@ -293,6 +329,8 @@ namespace quantBacktest
             OptionStrategyResult result_;
             std::optional<Position> position_;
             Real cash_ = 0.0;
+            // Units of the underlying held against the short calls.
+            Real units_ = 0.0;
             Index t_ = 0;
             // The day's data on the held contract cannot be trusted or checked: it
             // is not sold today.
@@ -371,6 +409,39 @@ namespace quantBacktest
             Real optionsValue() const
             {
                 return position_ ? position_->quantity * spec_.multiplier * position_->mark : 0.0;
+            }
+
+            Real underlyingValue() const { return units_ == 0.0 ? 0.0 : units_ * close(); }
+
+            // The day's price move and dividends of the underlying held since the
+            // previous close.
+            void holdUnderlying()
+            {
+                if (units_ == 0.0)
+                    return;
+                if (is_missing(close()))
+                    throw Error("the underlying held against the calls has no close on " + format_date(today()));
+                result_.underlying_moves += units_ * (close() - u_.close[t_ - 1]);
+                const Real paid = units_ * u_.dividend[t_];
+                cash_ += paid;
+                result_.dividends += paid;
+            }
+
+            void tradeUnderlying(Real target)
+            {
+                const Real traded = target - units_;
+                if (traded == 0.0)
+                    return;
+                cash_ -= traded * close();
+                units_ = target;
+                OptionJournalEntry line;
+                line.date = today();
+                line.strike = kNaN;
+                line.quantity = traded;
+                line.price = close();
+                line.mid = close();
+                line.event = OptionEvent::UnderlyingTraded;
+                result_.journal.push_back(line);
             }
 
             Real collateral() const
@@ -618,12 +689,31 @@ namespace quantBacktest
                 waited_ = 0;
                 const Contract &contract = choice.contract;
                 const Real delta = choice.delta;
-                const Real equity = cash_ + optionsValue();
+                const Real equity = cash_ + optionsValue() + underlyingValue();
+                // What a written option brings per unit: the quote of a contract
+                // chosen without an obstacle is usable.
+                const Quote quoted = *quote(contract);
+                const Real premium = quoted.mid() - spec_.half_spread_fraction * quoted.halfSpread();
+                // Cash that grows to the strike at the expiry, per unit.
+                Real reserve = contract.strike;
                 Real quantity = 0.0;
                 switch (spec_.size_rule)
                 {
                     case SizeRule::Collateral:
                         quantity = std::floor(spec_.size_value * equity / (contract.strike * spec_.multiplier));
+                        break;
+                    case SizeRule::CollateralWithPremium:
+                        reserve = contract.strike * choice.terms.discount;
+                        if (!(reserve > premium))
+                            throw Error("the premium of the " + describe(contract) + " on " + format_date(today()) +
+                                        " is not below its discounted strike: the puts cannot be sized");
+                        quantity = std::floor(spec_.size_value * equity / ((reserve - premium) * spec_.multiplier));
+                        break;
+                    case SizeRule::Covered:
+                        if (!(close() > premium))
+                            throw Error("the premium of the " + describe(contract) + " on " + format_date(today()) +
+                                        " is not below the close of the underlying: the calls cannot be covered");
+                        quantity = std::floor(spec_.size_value * equity / ((close() - premium) * spec_.multiplier));
                         break;
                     case SizeRule::Notional:
                         quantity = std::floor(spec_.size_value * equity / (close() * spec_.multiplier));
@@ -639,15 +729,17 @@ namespace quantBacktest
                     quantity = -quantity;
                 if (!fill(contract, quantity, delta, OptionEvent::Opened))
                     return; // tried again on the next close
-                const Real mid = quote(contract)->mid();
+                const Real mid = quoted.mid();
                 position_ = Position{contract, quantity, t_, impliedVol(contract, choice.terms, ttm(contract.expiry), mid), 0, 0, mid};
                 keepTerms(*position_, choice.terms);
-                const Real reserved = collateral();
+                if (spec_.size_rule == SizeRule::Covered)
+                    tradeUnderlying(-quantity * spec_.multiplier);
+                const Real reserved = collateral() * reserve / contract.strike;
                 if (cash_ < reserved - 1e-9 * reserved)
                     throw Error("the short " + describe(contract) + " opened on " + format_date(today()) + " needs " +
                                 number(reserved) + " of cash as collateral; the cash is " + number(cash_) +
                                 ", a shortfall of " + number(reserved - cash_));
-                if (cash_ < 0.0)
+                if (cash_ < -1e-9 * equity)
                     throw Error("the purchase of the " + describe(contract) + " on " + format_date(today()) +
                                 " costs more than the cash: a shortfall of " + number(-cash_));
             }
@@ -822,7 +914,9 @@ namespace quantBacktest
                 result_.dates.push_back(today());
                 result_.cash.push_back(cash_);
                 result_.options_value.push_back(optionsValue());
-                result_.equity.push_back(cash_ + optionsValue());
+                result_.underlying_value.push_back(underlyingValue());
+                result_.underlying_quantity.push_back(units_);
+                result_.equity.push_back(cash_ + optionsValue() + underlyingValue());
                 result_.collateral.push_back(collateral());
             }
         };
@@ -841,6 +935,8 @@ namespace quantBacktest
                 return "rejected_no_quote";
             case OptionEvent::Settled:
                 return "settled";
+            case OptionEvent::UnderlyingTraded:
+                return "underlying_traded";
         }
         return "unknown";
     }
