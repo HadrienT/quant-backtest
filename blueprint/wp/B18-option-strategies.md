@@ -262,21 +262,21 @@ kept as it was, and `collateral_with_premium` is the index's rule (equations 6 a
 
 ### 6.4 Measured on the real chains (2026-12-28)
 
-`scripts/cboe_benchmark.py` on the exports of the server: quotes of `method_version` 10 only, 182 roll
+`scripts/cboe_benchmark.py` on the exports of the server: quotes of `method_version` 10 only, 181 roll
 periods in 17 runs, 2010-02 to 2026-12, filled at the mid. A year, with 95 % bootstrap intervals:
 
 | | PUT | BXM |
 |---|---|---|
-| Tracking error, daily | 2.68 % [1.95, 3.38] | 2.03 % [1.57, 2.46] |
-| Tracking error, by roll period | 1.92 % [1.18, 2.71] | 1.38 % [1.05, 1.73] |
-| Mean difference, script less index | +0.24 % [−0.47, 0.94] | −0.18 % [−1.01, 0.56] |
-| Correlation, beta of the daily returns | 0.974, 0.956 | 0.986, 0.981 |
-| Root mean square difference, roll days | 39.6 bp | 26.3 bp |
-| Root mean square difference, other days | 15.1 bp | 11.8 bp |
-| 2020, script and index | −5.23 %, −1.75 % | −9.31 %, −4.50 % |
+| Tracking error, daily | 2.65 % [1.93, 3.38] | 1.91 % [1.55, 2.28] |
+| Tracking error, by roll period | 1.90 % [1.15, 2.70] | 1.32 % [1.02, 1.62] |
+| Mean difference, script less index | +0.32 % [−0.39, 1.02] | −0.06 % [−0.80, 0.63] |
+| Correlation, beta of the daily returns | 0.975, 0.959 | 0.988, 0.987 |
+| Root mean square difference, roll days | 39.7 bp | 26.3 bp |
+| Root mean square difference, other days | 14.8 bp | 10.9 bp |
+| 2020 (156 common days), script and index | −9.12 %, −6.80 % | −12.65 %, −9.52 % |
 
-These figures include one period that should not be there (2020-09-18 to 2020-11-20, below): **they
-are to be replaced by the next run**, which leaves it out.
+A first run held one more period, 2020-09-18 to 2020-11-20, a defect of the data found by reading its
+result (below). It gave 2.68 % and 2.03 % a day.
 
 **The roll day.** The index sells its option around noon, the script at the close, so on that day the
 index already carries half a delta that the script does not (PUT), or the script still holds the
@@ -284,7 +284,7 @@ whole underlying (BXM). The expected difference is about −0.5 and +0.5 times t
 since the sale. The data has no price at noon; on the move from the opening quotation to the close the
 measured slopes are −0.31 for PUT (standard error 0.06, R² 0.47) and +0.17 for BXM (0.03, R² 0.32).
 The sign is the expected one, and the timing explains a part of the roll days, not all of it. The
-roll days are 24 % and 18 % of the sum of squared daily differences: **most of the tracking error is
+roll days are 25 % and 21 % of the sum of squared daily differences: **most of the tracking error is
 on the other days, and its split is not measured** (a strike set at another hour, quotes of another
 hour, marks of the model).
 
@@ -294,16 +294,15 @@ the close, the largest such move of all roll days of 2010-2026. Script less inde
 strike set at the close, and its gain was capped sooner in the April rebound. An approximation from
 public data gives the same order. For PUT the two nearly cancel, so March 2020 weighs on the daily
 tracking error more than on the return of the year. Without 2020-02-22 to 2020-05-15 the daily
-tracking error is 2.48 % (PUT) and 1.91 % (BXM).
+tracking error is 2.44 % (PUT) and 1.77 % (BXM).
 
 **2020, autumn: a hole in the data.** Cboe's `SET` history has no value on 2020-10-16, so
-`refdata.final_settlements` has no row for that expiry. The export then took November as the front
+`refdata.final_settlements` has no row for that expiry (HadrienT/data-ingest#162). The export then took November as the front
 expiry from 2020-09-18, and the script held one option for two months while the index rolled in
-October. That period is −1.1 % (PUT) and −1.7 % (BXM). `segments` now leaves out a period longer than 40
+October. That period was −1.1 % (PUT) and −1.7 % (BXM). `segments` now leaves out a period longer than 40
 days and names it.
 
 ### 6.5 What remains
 
-The run without the autumn period, and the threshold of the acceptance criterion (section 4), a decision
-of the maintainer. It is taken with these results in view: it can guard against a regression, it does
+The threshold of the acceptance criterion (section 4), a decision of the maintainer. It is taken with these results in view: it can guard against a regression, it does
 not validate the engine. Only roll periods later than the choice can do that.
