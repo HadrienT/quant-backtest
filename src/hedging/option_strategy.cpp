@@ -76,7 +76,7 @@ namespace quantBacktest
             Real quantity = 0.0;
             Index opened = 0;
             // Last implied volatility read from a usable mid, and the number of
-            // trading days the mark has been taken from the model since.
+            // trading days since the last mark at a mid.
             Real implied = kNaN;
             Index model_age = 0;
             Real mark = kNaN;
@@ -135,9 +135,6 @@ namespace quantBacktest
                     throw Error("a strike of the chain is not positive, on " + format_date(chain.date[r]));
                 if (chain.expiry[r] < chain.date[r])
                     throw Error("a quote of the chain on " + format_date(chain.date[r]) + " is for an expiry already past");
-                if (!is_missing(chain.bid[r]) && !is_missing(chain.ask[r]) && chain.ask[r] < chain.bid[r])
-                    throw Error("a quote of the chain has its ask below its bid: " +
-                                describe({chain.expiry[r], chain.is_call[r] != 0, chain.strike[r]}) + " on " + format_date(chain.date[r]));
             }
 
             const Index m = terms.date.size();
@@ -195,9 +192,14 @@ namespace quantBacktest
             c += "; marks: the mid of a usable quote, otherwise Black-76 at the contract's last implied volatility with the "
                  "day's forward and discount, for at most " +
                  std::to_string(spec.max_model_mark_age) + " trading days";
+            c += "; a quote whose ask is below its bid is not usable";
+            c += "; put-call parity checked on every held or chosen strike, within the sum of the two half-spreads";
+            c += "; a day whose data cannot be used does not trade and is listed in the result: a quote beyond parity is not used, "
+                 "the mark then coming from the model; without forward and discount the mark is the mid, or the last mark when "
+                 "there is no usable quote either; an opening or a sale waits for the next close, an opening for at most " +
+                 std::to_string(spec.max_model_mark_age) + " trading days";
             c += "; time to expiry in calendar days / 365; delta is dV/dS of the underlying close; implied volatilities by the "
                  "quantModeling library";
-            c += "; put-call parity checked on every held or chosen strike, within the sum of the two half-spreads";
             c += spec.size_rule == SizeRule::Collateral ? "; short puts sized so that strike x multiplier x contracts is at most " +
                                                               number(100.0 * spec.size_value) + "% of equity"
                  : spec.size_rule == SizeRule::Notional ? "; contracts sized so that close x multiplier x contracts is at most " +
@@ -226,6 +228,9 @@ namespace quantBacktest
                 for (Index r = 0; r < settlements.expiry.size(); ++r)
                     settlements_[settlements.expiry[r]] = settlements.value[r];
                 indexChain();
+                for (Index r = 0; r < chain.date.size(); ++r)
+                    if (chain.ask[r] < chain.bid[r]) // false when one is missing
+                        ++result_.crossed_quotes;
                 result_.conventions = conventions(spec, !u.cash_rate.empty());
             }
 
@@ -268,6 +273,11 @@ namespace quantBacktest
             std::optional<Position> position_;
             Real cash_ = 0.0;
             Index t_ = 0;
+            // The day's data on the held contract cannot be trusted or checked: it
+            // is not sold today.
+            bool suspect_ = false;
+            // Trading days the opening has waited, the current one included.
+            Index waited_ = 0;
 
             Date today() const { return u_.dates[t_]; }
             Real close() const { return u_.close[t_]; }
@@ -303,12 +313,32 @@ namespace quantBacktest
                 return std::nullopt;
             }
 
-            Terms terms(Date expiry) const
+            std::optional<Terms> terms(Date expiry) const
             {
                 const auto it = terms_.find(pairKey(today(), expiry));
                 if (it == terms_.end() || !(it->second.forward > 0.0) || !(it->second.discount > 0.0))
-                    throw Error("no forward and discount for the expiry " + format_date(expiry) + " on " + format_date(today()));
+                    return std::nullopt;
                 return it->second;
+            }
+
+            // Why the day's data cannot be used, for one contract or for the
+            // opening of any.
+            struct Obstacle
+            {
+                UnusableReason reason;
+                Date expiry = 0; // 0 when no expiry is concerned
+                std::string detail;
+            };
+
+            Obstacle noTerms(Date expiry) const
+            {
+                return {UnusableReason::NoTerms, expiry,
+                        "no forward and discount for the expiry " + format_date(expiry) + " on " + format_date(today())};
+            }
+
+            void report(const Obstacle &o, UnusableAction action)
+            {
+                result_.unusable_days.push_back({today(), o.expiry, o.reason, action, o.detail});
             }
 
             Real optionsValue() const
@@ -357,47 +387,74 @@ namespace quantBacktest
             void mark()
             {
                 Position &p = *position_;
+                suspect_ = false;
                 const std::optional<Quote> q = quote(p.contract);
-                if (q && q->usable())
+                const std::optional<Terms> tm = terms(p.contract.expiry);
+                const bool quoted = q && q->usable();
+                std::optional<Obstacle> obstacle;
+                if (!tm)
+                    obstacle = noTerms(p.contract.expiry);
+                else if (quoted)
+                    obstacle = parityGap(p.contract, *tm);
+                suspect_ = obstacle.has_value();
+
+                if (quoted && (!obstacle || !tm))
                 {
                     p.mark = q->mid();
                     p.model_age = 0;
-                    const Real vol = impliedVol(p.contract, terms(p.contract.expiry), ttm(p.contract.expiry), p.mark);
-                    if (!is_missing(vol))
-                        p.implied = vol;
                     ++result_.mid_marks;
-                    checkParity(p.contract);
+                    if (tm)
+                    {
+                        const Real vol = impliedVol(p.contract, *tm, ttm(p.contract.expiry), p.mark);
+                        if (!is_missing(vol))
+                            p.implied = vol;
+                    }
+                    else
+                        report(*obstacle, UnusableAction::MarkedAtMid);
                     return;
                 }
-                if (is_missing(p.implied))
-                    throw Error("the held " + describe(p.contract) + " has no usable quote on " + format_date(today()) +
-                                " and no implied volatility was ever read for it: it cannot be marked");
+
                 ++p.model_age;
                 if (p.model_age > spec_.max_model_mark_age)
                     throw Error("the held " + describe(p.contract) + " has had no usable quote for " + std::to_string(p.model_age) +
                                 " trading days on " + format_date(today()) + ", more than the declared limit of " +
-                                std::to_string(spec_.max_model_mark_age));
-                p.mark = modelPrice(p.contract, terms(p.contract.expiry), ttm(p.contract.expiry), p.implied);
-                ++result_.model_marks;
+                                std::to_string(spec_.max_model_mark_age) + (obstacle ? "; that day: " + obstacle->detail : ""));
                 result_.oldest_model_mark = std::max(result_.oldest_model_mark, p.model_age);
+                if (tm && !is_missing(p.implied))
+                {
+                    p.mark = modelPrice(p.contract, *tm, ttm(p.contract.expiry), p.implied);
+                    ++result_.model_marks;
+                    if (obstacle)
+                        report(*obstacle, UnusableAction::MarkedByModel);
+                    return;
+                }
+                // Neither the quote nor the model: the last mark stands.
+                ++result_.carried_marks;
+                if (!obstacle)
+                    obstacle = Obstacle{UnusableReason::NoQuote, p.contract.expiry,
+                                        "the held " + describe(p.contract) + " has no usable quote on " + format_date(today()) +
+                                            " and no implied volatility was ever read for it"};
+                report(*obstacle, UnusableAction::MarkCarried);
             }
 
             // |C - P - D (F - K)| within the sum of the two half-spreads, when the
-            // call and the put of the strike both have a usable quote.
-            void checkParity(const Contract &c)
+            // call and the put of the strike both have a usable quote; the
+            // violation otherwise.
+            std::optional<Obstacle> parityGap(const Contract &c, const Terms &tm)
             {
                 const std::optional<Quote> call = quote({c.expiry, true, c.strike});
                 const std::optional<Quote> put = quote({c.expiry, false, c.strike});
                 if (!call || !put || !call->usable() || !put->usable())
-                    return;
-                const Terms tm = terms(c.expiry);
+                    return std::nullopt;
                 const Real gap = call->mid() - put->mid() - tm.discount * (tm.forward - c.strike);
                 const Real band = call->halfSpread() + put->halfSpread();
                 ++result_.parity_checks;
-                if (std::abs(gap) > band + 1e-9 * std::max(1.0, c.strike))
-                    throw Error("put-call parity fails on " + format_date(today()) + " at the strike " + number(c.strike) +
-                                " expiring " + format_date(c.expiry) + ": C - P - D(F - K) = " + number(gap) +
-                                ", beyond the sum of the half-spreads " + number(band) + "; the quotes are not repaired");
+                if (std::abs(gap) <= band + 1e-9 * std::max(1.0, c.strike))
+                    return std::nullopt;
+                return Obstacle{UnusableReason::ParityGap, c.expiry,
+                                "put-call parity fails on " + format_date(today()) + " at the strike " + number(c.strike) + " expiring " +
+                                    format_date(c.expiry) + ": C - P - D(F - K) = " + number(gap) +
+                                    ", beyond the sum of the half-spreads " + number(band)};
             }
 
             bool rollDue() const
@@ -436,13 +493,31 @@ namespace quantBacktest
                 if (position_)
                 {
                     const Position held = *position_;
+                    if (suspect_)
+                    {
+                        // Its reason is in the report of the day's mark.
+                        const UnusableDay marked = result_.unusable_days.back();
+                        report({marked.reason, marked.expiry, marked.detail}, UnusableAction::ClosingPostponed);
+                        return;
+                    }
                     if (!fill(held.contract, -held.quantity, kNaN, OptionEvent::Closed))
                         return; // still held: sold back on the next close with a usable quote
                     position_.reset();
                 }
-                if (is_missing(close()))
-                    return; // no close: no strike can be chosen today
-                const auto [contract, delta] = choose();
+                std::optional<Obstacle> obstacle;
+                const Choice choice = choose(obstacle);
+                if (obstacle)
+                {
+                    if (++waited_ > spec_.max_model_mark_age)
+                        throw Error("no position could be opened for " + std::to_string(waited_) + " trading days on " +
+                                    format_date(today()) + ", more than the declared limit of " +
+                                    std::to_string(spec_.max_model_mark_age) + "; that day: " + obstacle->detail);
+                    report(*obstacle, UnusableAction::OpeningPostponed);
+                    return; // tried again on the next close
+                }
+                waited_ = 0;
+                const Contract &contract = choice.contract;
+                const Real delta = choice.delta;
                 const Real equity = cash_ + optionsValue();
                 Real quantity = 0.0;
                 switch (spec_.size_rule)
@@ -465,7 +540,7 @@ namespace quantBacktest
                 if (!fill(contract, quantity, delta, OptionEvent::Opened))
                     return; // tried again on the next close
                 const Real mid = quote(contract)->mid();
-                position_ = Position{contract, quantity, t_, impliedVol(contract, terms(contract.expiry), ttm(contract.expiry), mid), 0, mid};
+                position_ = Position{contract, quantity, t_, impliedVol(contract, choice.terms, ttm(contract.expiry), mid), 0, mid};
                 const Real reserved = collateral();
                 if (cash_ < reserved - 1e-9 * reserved)
                     throw Error("the short " + describe(contract) + " opened on " + format_date(today()) + " needs " +
@@ -476,11 +551,26 @@ namespace quantBacktest
                                 " costs more than the cash: a shortfall of " + number(-cash_));
             }
 
-            // The contract the rules choose today, with its delta when it was
-            // computed.
-            std::pair<Contract, Real> choose()
+            // The contract the rules choose today, with the terms of its expiry and
+            // its delta when it was computed.
+            struct Choice
+            {
+                Contract contract;
+                Terms terms;
+                Real delta = kNaN;
+            };
+
+            // `obstacle` is set, and the choice empty, when the day's data gives
+            // nothing to choose from or cannot be trusted. A rule that cannot be
+            // met, or a band of the filtered chain too narrow for it, is an error.
+            Choice choose(std::optional<Obstacle> &obstacle)
             {
                 const Date day = today();
+                if (is_missing(close()))
+                {
+                    obstacle = Obstacle{UnusableReason::NoClose, 0, "no close of the underlying on " + format_date(day)};
+                    return {};
+                }
                 // The expiry: among those quoted today for the type, with at least one
                 // usable quote.
                 std::vector<Date> expiries;
@@ -490,8 +580,12 @@ namespace quantBacktest
                 std::sort(expiries.begin(), expiries.end());
                 expiries.erase(std::unique(expiries.begin(), expiries.end()), expiries.end());
                 if (expiries.empty())
-                    throw Error("no listed " + std::string(spec_.is_call ? "call" : "put") + " with a usable quote on " +
-                                format_date(day) + ": the expiry rule has nothing to choose from");
+                {
+                    obstacle = Obstacle{UnusableReason::NoQuote, 0,
+                                        "no listed " + std::string(spec_.is_call ? "call" : "put") + " with a usable quote on " +
+                                            format_date(day) + ": the expiry rule has nothing to choose from"};
+                    return {};
+                }
                 std::optional<Date> chosen;
                 const Real target = spec_.expiry_days;
                 if (spec_.expiry_rule == ExpiryRule::Nearest)
@@ -523,6 +617,13 @@ namespace quantBacktest
                         throw Error("no listed expiry later than " + number(target) + " days on " + format_date(day));
                 }
                 const Date expiry = *chosen;
+                const std::optional<Terms> found = terms(expiry);
+                if (!found)
+                {
+                    obstacle = noTerms(expiry);
+                    return {};
+                }
+                const Terms tm = *found;
 
                 struct Candidate
                 {
@@ -572,7 +673,6 @@ namespace quantBacktest
                         break;
                     case StrikeRule::Delta:
                     {
-                        const Terms tm = terms(expiry);
                         const Real tau = ttm(expiry);
                         Real best = std::numeric_limits<Real>::infinity();
                         for (Index i = 0; i < candidates.size(); ++i)
@@ -602,8 +702,8 @@ namespace quantBacktest
                 if (!is_missing(spec_.max_abs_log_moneyness) && (*pick == 0 || *pick + 1 == candidates.size()))
                     throw Error("the " + describe(contract) + " chosen on " + format_date(day) +
                                 " is at the edge of the strikes of the filtered chain: the right strike may have been left out");
-                checkParity(contract);
-                return {contract, deltaChosen};
+                obstacle = parityGap(contract, tm);
+                return {contract, tm, deltaChosen};
             }
 
             void record()
@@ -630,6 +730,40 @@ namespace quantBacktest
                 return "rejected_no_quote";
             case OptionEvent::Settled:
                 return "settled";
+        }
+        return "unknown";
+    }
+
+    std::string unusable_reason_name(UnusableReason reason)
+    {
+        switch (reason)
+        {
+            case UnusableReason::NoTerms:
+                return "no_forward";
+            case UnusableReason::NoQuote:
+                return "no_quote";
+            case UnusableReason::ParityGap:
+                return "parity";
+            case UnusableReason::NoClose:
+                return "no_close";
+        }
+        return "unknown";
+    }
+
+    std::string unusable_action_name(UnusableAction action)
+    {
+        switch (action)
+        {
+            case UnusableAction::MarkedAtMid:
+                return "marked_at_mid";
+            case UnusableAction::MarkedByModel:
+                return "marked_by_model";
+            case UnusableAction::MarkCarried:
+                return "mark_carried";
+            case UnusableAction::OpeningPostponed:
+                return "opening_postponed";
+            case UnusableAction::ClosingPostponed:
+                return "closing_postponed";
         }
         return "unknown";
     }

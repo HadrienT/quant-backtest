@@ -124,10 +124,10 @@ the right contract may lie outside what was passed.
 ### 5.5 Data checks (quality report)
 
 - **Put-call parity** on each strike where the book holds or selects a contract and both the call
-  and the put are usable: |C − P − D(F − K)| ≤ the sum of the two half-spreads. A violation is an
-  error that names the day and the strike; the run does not repair it.
-- A quote with ask < bid, a strike missing from the chain on a day the book holds it, an expiry
-  without its final settlement value: errors.
+  and the put are usable: |C − P − D(F − K)| ≤ the sum of the two half-spreads. A violation makes
+  the day unusable for that contract (§5.11); the run does not repair the quote.
+- A quote with ask < bid is not usable, and is counted. An expiry without its final settlement value
+  is an error.
 - Counts in the report: marks by source, model marks by age, fills refused for lack of a quote.
 
 ### 5.6 Script syntax (B11 grammar, new lines; delivered in lot 2)
@@ -210,3 +210,23 @@ vol is enough while the book holds a few liquid contracts) are out as well.
    in the knowledge base.
 3. Lots 1 to 4 cover European cash-settled index options only; ETFs come in lot 5.
 4. A model mark may be at most 5 trading days old by default; the limit is declared and printed.
+
+### 5.11 A day whose data cannot be used (ADR-031, proposed)
+
+Until ADR-031 any of these stopped the whole run, and a long window rarely reached its end. The run
+now goes on, trades nothing on that day, and lists it in `unusable_days` with the reason and what was
+done:
+
+| That day | Held contract | Opening or sale back |
+|---|---|---|
+| Put-call parity fails beyond the spreads | the quote is not used: marked by the model at the last implied volatility | waits for the next close |
+| No forward and discount for the expiry | marked at the mid if the quote is usable, otherwise the last mark is carried | waits for the next close |
+| No usable quote at all for the type, or no close of the underlying | as any missing quote: by the model | waits for the next close |
+
+- A mark taken from the model or carried is at most `max_model_mark_age` trading days old, and an
+  opening waits at most as many: beyond, the run stops with the reason of the last day.
+- The rules choose among the usable quotes of the day, as before. Once they have chosen, bad data on
+  that contract makes the opening wait; it never sends the run to another strike or expiry.
+- A run that reached its end before is unchanged, to the bit: only days that stopped it are concerned.
+- Still errors: a rule that nothing meets (the delta tolerance), a choice at the edge of the filtered
+  chain, a missing final settlement value, a shortfall of cash.

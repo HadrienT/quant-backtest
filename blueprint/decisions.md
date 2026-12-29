@@ -1619,3 +1619,36 @@ $E$ and $D$ once per date.
   second derivatives are read on these prices.
 - *The sum in `quantModeling`*: a better home if a second consumer appears. It would have needed two
   pull requests and a pin.
+
+## ADR-031 — A day whose data cannot be used does not stop an option backtest
+
+**Status.** Proposed (quant-modeling issue #1018). Changes `docs/contract.md`: `option_strategy` returns
+`unusable_days` and `crossed_quotes`, and raises on fewer inputs.
+
+**Context.** `run_option_strategy` stopped on the first missing forward, parity violation, day without
+quotes or crossed quote, the last one even on a contract the run never looks at. On real SPX chains, 9
+windows of two months out of 24 reached their end with OptionsDX and none of the three longer ones (one or
+two years). Work package B18 asked for a check that *fails the day*; the code failed the run.
+
+**Decision.** The day fails, not the run (table in B18, section 5.11).
+- **Nothing is traded on data that cannot be checked**: an opening or a sale back waits for the next close.
+- **A held contract is still marked**, by the first available of: its mid, unless parity rejects it; the
+  model at its last implied volatility; its last mark. This is Principle 3's non-tradable day: no
+  quote is repaired or interpolated.
+- **It is never silent.** `unusable_days` gives each date, its reason, what was done and the figures;
+  the conventions say so, and the contract asks a caller to show it.
+- **It is bounded** by the limit that existed for model marks, 5 trading days by default. Beyond, the run
+  stops.
+- **A run that reached its end is unchanged**, to the bit.
+
+**Consequences.** A monthly put-write that opens a day late holds a slightly different contract from that
+of the calendar. The equity of a day marked without its quote is an estimate; the settlement at expiry
+is not, so it corrects the marks before it.
+
+**Set aside.**
+- *List every unusable day in the error, for the user to choose a window*: a day matters only for what is
+  held or chosen on it, which the run alone knows, and the good windows would stay short.
+- *Keep the mid when parity fails*: the forward comes from the whole chain and the quote from one contract,
+  so the quote is the likelier to be wrong. The gap is in the report.
+- *Open on another strike or expiry*: it changes the strategy.
+- *A switch to stop on the first such day*: an empty `unusable_days` says the same.

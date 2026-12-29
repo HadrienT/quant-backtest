@@ -95,6 +95,29 @@ def test_a_put_write_adds_up_and_settles_each_expiry():
     assert result["dates"].dtype == np.dtype("datetime64[D]")
 
 
+def test_an_unusable_day_is_listed_and_does_not_stop_the_run():
+    underlying, chain, terms, settlements = _market()
+    clean = qb.option_strategy(underlying, chain, terms, settlements, spec=PUT_WRITE)
+    assert clean["unusable_days"]["date"].size == 0
+    assert clean["crossed_quotes"] == 0 and clean["marks"]["carried"] == 0
+
+    # No forward on the first day, and no close on the second.
+    lost = terms["date"] == START
+    terms["forward"] = np.where(lost, np.nan, terms["forward"])
+    underlying["close"] = underlying["close"].copy()
+    underlying["close"][1] = np.nan
+    result = qb.option_strategy(underlying, chain, terms, settlements, spec=PUT_WRITE)
+    days = result["unusable_days"]
+    np.testing.assert_array_equal(days["date"], underlying["dates"][:2])
+    assert days["date"].dtype == np.dtype("datetime64[D]")
+    assert days["reason"] == ["no_forward", "no_close"]
+    assert days["action"] == ["opening_postponed"] * 2
+    assert days["expiry"] == [result["journal"]["expiry"][0].astype(str), None]
+    assert "no forward and discount" in days["detail"][0]
+    assert result["journal"]["date"][0] == underlying["dates"][2]
+    assert "listed in the result" in result["conventions"]
+
+
 def test_the_fill_fraction_has_no_default():
     underlying, chain, terms, settlements = _market(10)
     spec = dict(PUT_WRITE)

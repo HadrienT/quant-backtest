@@ -158,8 +158,9 @@ namespace quantBacktest
         Real multiplier = 100.0;
         OptionSettlement settlement = OptionSettlement::CashAm;
 
-        /// Largest age, in trading days, of a mark taken from the model when
-        /// the quote is not usable (section 5.10, decision 4).
+        /// Largest age, in trading days, of a mark taken from the model, or
+        /// carried, when the quote is not usable (section 5.10, decision 4),
+        /// and the most trading days an opening waits for usable data.
         Index max_model_mark_age = 5;
 
         /// The band the caller kept when it filtered the chain, printed and
@@ -209,6 +210,46 @@ namespace quantBacktest
         Model,
     };
 
+    /// Why the data of a day cannot be used (section 5.11).
+    enum class UnusableReason
+    {
+        /// No forward and discount for the expiry.
+        NoTerms,
+        /// No usable quote to choose from, or to mark with.
+        NoQuote,
+        /// Put-call parity fails beyond the spreads.
+        ParityGap,
+        /// No close of the underlying.
+        NoClose,
+    };
+
+    /// What the run did that day instead.
+    enum class UnusableAction
+    {
+        /// The mid, whose parity could not be checked.
+        MarkedAtMid,
+        /// Black-76 at the last implied volatility: the quote was not used.
+        MarkedByModel,
+        /// The last mark, neither the quote nor the model being available.
+        MarkCarried,
+        /// Nothing was opened; tried again on the next close.
+        OpeningPostponed,
+        /// The held contract was not sold back; tried again on the next close.
+        ClosingPostponed,
+    };
+
+    /// A day that did not go by the rules because of its data. A day may have
+    /// two: the mark of what is held and the sale that waited.
+    struct UnusableDay
+    {
+        Date date = 0;
+        /// 0 when no expiry is concerned.
+        Date expiry = 0;
+        UnusableReason reason = UnusableReason::NoTerms;
+        UnusableAction action = UnusableAction::MarkedAtMid;
+        std::string detail;
+    };
+
     struct OptionStrategyResult
     {
         std::vector<Date> dates;
@@ -236,21 +277,33 @@ namespace quantBacktest
         Index mid_marks = 0;
         Index model_marks = 0;
         Index oldest_model_mark = 0;
+        /// Days the last mark was carried (`UnusableAction::MarkCarried`);
+        /// they count in the age of the oldest model mark.
+        Index carried_marks = 0;
         /// Put-call parity checks made on the held and chosen strikes.
         Index parity_checks = 0;
+
+        /// Every day whose data could not be used, in order.
+        std::vector<UnusableDay> unusable_days;
+        /// Quotes of the chain given whose ask is below the bid: not usable.
+        Index crossed_quotes = 0;
 
         std::string conventions;
     };
 
-    /// Throws `Error` on an inconsistent input or specification, on a
-    /// put-call parity violation of the day's quotes beyond their spreads, on
-    /// a model mark older than the limit, on a missing final settlement value,
-    /// and `Cancelled` if asked to stop. The run never repairs a quote.
+    /// A day whose data cannot be used does not stop the run: it is listed in
+    /// `unusable_days` with what was done, and nothing is traded on it (section
+    /// 5.11). Throws `Error` on an inconsistent input or specification, on a
+    /// mark or an opening that has waited longer than the limit, on a missing
+    /// final settlement value, and `Cancelled` if asked to stop. The run never
+    /// repairs a quote.
     OptionStrategyResult run_option_strategy(const OptionUnderlying &underlying, const OptionChain &chain,
                                              const ExpiryTerms &terms, const FinalSettlements &settlements,
                                              const OptionStrategySpec &spec, const RunControl &control = {});
 
     std::string option_event_name(OptionEvent event);
+    std::string unusable_reason_name(UnusableReason reason);
+    std::string unusable_action_name(UnusableAction action);
 
     /// The specification a checked script over options says (B18, lot 2): the
     /// side, the contract, the size, the roll and the fill. What the script
