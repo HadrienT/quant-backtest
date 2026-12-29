@@ -1657,7 +1657,7 @@ is not, so it corrects the marks before it.
   one contract, so the quote is the likelier to be wrong. The gap is in the report.
 - *Carry the last mark whenever the forward is missing too*: simpler, and it smooths a crash. On the stored
   SPX chains the equity of March 2020 was off by up to 9 % on such a day and the worst day of a put-write was -8.8 %
-  instead of -11.2 %; elsewhere the gap stayed under 1.3 %. The final return is the same.
+  instead of -11.1 %; elsewhere the gap stayed under 1.3 %. The final return is the same.
 - *Sell the held contract and wait in cash for the next one*: the book would leave the market on the days
   whose data is worst, which are not drawn at random.
 - *Open on another strike or expiry*: it changes the strategy.

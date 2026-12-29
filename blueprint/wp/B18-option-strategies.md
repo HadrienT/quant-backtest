@@ -227,7 +227,10 @@ and what was done:
 
 - **The last mark is carried only when nothing else is possible** (no close, or a volatility too old). It
   hides a crash until the quotes return: in the spring of 2020 a put-write showed a worst day of -8.8 %
-  that way, and -11.2 % on the index. The forward keeps its last ratio to the close and its last rate.
+  that way, and -11.1 % on the index. The forward keeps its last ratio to the close and its last rate.
+- A checked quote at or below the discounted intrinsic value, as deep in the money a few days before
+  expiry, gives no implied volatility: the last one is kept and its age starts again, as before. The price
+  then hardly depends on it.
 - The volatility behind a model mark and a mark that is carried are at most `max_model_mark_age` trading
   days old, and an opening or a renewal waits at most as many: beyond, the run stops with the reason of
   the last day. A day without a close does not count, as before.
