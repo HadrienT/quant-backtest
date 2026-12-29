@@ -22,6 +22,8 @@ the quoted spread costs.
 Nothing is repaired. A roll whose option has too few usable days is left out, and the run is cut
 there; a pair of quotes that breaks put-call parity beyond its spreads is withdrawn, so that the
 engine marks the position with its model; both are counted. Only aggregates are printed.
+
+The exit code is 1 when a daily tracking error at the mid is above its threshold, or not measured.
 """
 
 import argparse
@@ -54,6 +56,10 @@ INITIAL_EQUITY = 1e9
 LEAST_COVERAGE = 0.85
 # Third Fridays are 28 or 35 days apart, a day more or less around a holiday.
 LONGEST_PERIOD = np.timedelta64(40, "D")
+# Highest daily tracking error a year at the mid. Set by the maintainer on 2026-12-29 at the top of the
+# intervals measured on 2010-2026, with those results in view: a guard against a regression, not a
+# validation (blueprint/wp/B18-option-strategies.md, 6.5).
+MAX_TRACKING_ERROR = {"PUT": 0.034, "BXM": 0.023}
 REPLICATIONS, SEED = 2000, 1
 DAY = "M8[D]"
 COLUMNS = {
@@ -343,6 +349,17 @@ def line(label, t):
     )
 
 
+def within_threshold(name, error):
+    """Prints and returns whether the daily tracking error at the mid is within its threshold."""
+    limit = MAX_TRACKING_ERROR[name]
+    within = bool(error <= limit)
+    print(
+        f"  threshold on the daily tracking error at the mid, {100 * limit:.1f}%:"
+        f" {'within' if within else 'EXCEEDED'}"
+    )
+    return within
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("directory")
@@ -375,6 +392,7 @@ def main():
     if not runs:
         raise SystemExit("no roll period can be run")
 
+    passed = True
     for name in SCRIPTS:
         print(f"\n{name}: script less index, a year, with 95 % intervals")
         print(
@@ -388,12 +406,15 @@ def main():
                 print(f"  {fill}%: LEFT OUT, {message}")
             if len(r["mine"]) < 30 or len(r["cycle_mine"]) < 30:
                 print("  fewer than 30 common periods: nothing is measured")
+                passed = False
                 break
-            line(f"{fill}%, days", tracking(r["mine"], r["index"], 252.0))
+            daily = tracking(r["mine"], r["index"], 252.0)
+            line(f"{fill}%, days", daily)
             line(f"{fill}%, rolls", tracking(r["cycle_mine"], r["cycle_index"], 12.0))
             if fill == 0:
-                at_mid, at_mid_counts = r, counts
+                at_mid, at_mid_counts, error = r, counts, daily["error"][0]
         else:
+            passed = within_threshold(name, error) and passed
             c, r = at_mid_counts, at_mid
             gap = r["mine"] - r["index"]
             print(
@@ -414,7 +435,8 @@ def main():
                     f" periods: script {100 * (np.prod(1 + r['mine'][y]) - 1):7.2f}%, index"
                     f" {100 * (np.prod(1 + r['index'][y]) - 1):7.2f}%"
                 )
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | In progress: design accepted on 2026-12-21 (section 5); lots 1 and 2 delivered (`option_strategy()` from a specification or a script); lot 3 is written and compared with the indices on the real chains (§6.4), the threshold remains; lot 4 is to do (§5.8) |
+| **Status** | In progress: design accepted on 2026-12-21 (section 5); lots 1 and 2 delivered (`option_strategy()` from a specification or a script); lot 3 is written and compared with the indices on the real chains (§6.4), within the thresholds set on 2026-12-29 (§6.5); lot 4 is to do (§5.8) |
 | **Depends on** | B6 (delivered), B10 (expiries, multipliers); option chains in Postgres (`data-ingest`); references of AgenticEnv#118 |
 | **Decision** | [ADR-017](../decisions.md#adr-017--listed-option-strategies-live-in-hedging) |
 | **Continues** | #15 ("Hedging backtest: what B6 leaves out", historical surfaces) |
@@ -42,8 +42,8 @@ AgenticEnv#118; this work package cites them only once they are ingested.
 ## 4. Acceptance
 
 - **Benchmark replication**: the put-write script, on SPX monthlies with the Cboe rules, tracks the
-  PUT index over the overlapping period. The tracking error is reported; a threshold is set once it
-  has been measured.
+  PUT index over the overlapping period. The daily tracking error at the mid is at most 3.4 % a year for
+  PUT and 2.3 % for BXM (§6.5: set after the measurement, a regression guard).
 - **Put-call parity** on the marks of each day, within the quoted spreads (a data check that fails
   the day, never a silent repair).
 - **Delta-hedged P&L sign**: in the simulated world of B6, the sign of the P&L of a delta-hedged
@@ -302,7 +302,12 @@ expiry from 2020-09-18, and the script held one option for two months while the 
 October. That period was −1.1 % (PUT) and −1.7 % (BXM). `segments` now leaves out a period longer than 40
 days and names it.
 
-### 6.5 What remains
+### 6.5 The threshold (decided by the maintainer on 2026-12-29)
 
-The threshold of the acceptance criterion (section 4), a decision of the maintainer. It is taken with these results in view: it can guard against a regression, it does
-not validate the engine. Only roll periods later than the choice can do that.
+The daily tracking error at the mid is at most **3.4 % a year for PUT and 2.3 % for BXM**, the top of the
+intervals of §6.4 (3.38 % and 2.28 %, rounded up). `scripts/cboe_benchmark.py` prints whether each holds
+and exits with 1 when one does not.
+
+It was chosen with the results in view. It guards against a regression of the engine or of the data; it
+does not validate the engine. Only roll periods from 2027 on can do that, read apart from those used
+here.

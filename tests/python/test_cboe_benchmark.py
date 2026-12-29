@@ -230,3 +230,23 @@ def test_the_roll_day_difference_is_read_on_the_move_of_the_afternoon(capsys):
     printed = capsys.readouterr().out
     assert "slope -0.50" in printed and "R2 1.00" in printed
     assert printed.count("roll period +1.0") == 12
+
+
+@pytest.mark.parametrize("name, limit", [("PUT", 0.034), ("BXM", 0.023)])
+def test_a_tracking_error_above_its_threshold_is_said(capsys, name, limit):
+    assert bench.within_threshold(name, limit)
+    assert "within" in capsys.readouterr().out
+    assert not bench.within_threshold(name, limit + 1e-4)
+    assert "EXCEEDED" in capsys.readouterr().out
+    assert not bench.within_threshold(name, float("nan"))
+
+
+@pytest.mark.parametrize("limits, code", [(None, 0), ({"PUT": 1.0, "BXM": -1.0}, 1)])
+def test_the_exit_code_says_whether_the_thresholds_hold(
+    market, monkeypatch, limits, code
+):
+    monkeypatch.setattr("sys.argv", ["cboe_benchmark.py", "unused"])
+    monkeypatch.setattr(bench, "read", lambda _: copied(market))
+    if limits:
+        monkeypatch.setattr(bench, "MAX_TRACKING_ERROR", limits)
+    assert bench.main() == code
