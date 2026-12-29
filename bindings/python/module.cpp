@@ -2658,6 +2658,26 @@ namespace
         marks["mid"] = r.mid_marks;
         marks["model"] = r.model_marks;
         marks["oldest_model_mark"] = r.oldest_model_mark;
+        marks["index"] = r.index_marks;
+        marks["carried"] = r.carried_marks;
+
+        // Columnar, as the journal; the expiry is an ISO date, None when none is concerned.
+        std::vector<qb::Date> udate;
+        py::list uexpiry, ureason, uaction, udetail;
+        for (const auto &u : r.unusable_days)
+        {
+            udate.push_back(u.date);
+            uexpiry.append(u.expiry == 0 ? py::object(py::none()) : py::object(py::str(qb::format_date(u.expiry))));
+            ureason.append(qb::unusable_reason_name(u.reason));
+            uaction.append(qb::unusable_action_name(u.action));
+            udetail.append(u.detail);
+        }
+        py::dict unusable;
+        unusable["date"] = fromDates(udate);
+        unusable["expiry"] = uexpiry;
+        unusable["reason"] = ureason;
+        unusable["action"] = uaction;
+        unusable["detail"] = udetail;
 
         py::dict out;
         out["dates"] = fromDates(r.dates);
@@ -2669,6 +2689,8 @@ namespace
         out["pnl_parts"] = parts;
         out["marks"] = marks;
         out["parity_checks"] = r.parity_checks;
+        out["unusable_days"] = unusable;
+        out["crossed_quotes"] = r.crossed_quotes;
         out["conventions"] = r.conventions;
         return out;
     }
@@ -4749,7 +4771,12 @@ PYBIND11_MODULE(quantbacktest, m)
           "expiry, type, strike, quantity, price, mid, cost, delta, event in opened, closed,\n"
           "rejected_no_quote, settled); pnl_parts (premiums, settlements, interest, open_value, costs:\n"
           "equity - initial equity = premiums + settlements + interest + open_value - costs); marks\n"
-          "(mid, model, oldest_model_mark); parity_checks; conventions.");
+          "(mid, model, oldest_model_mark, index, carried); parity_checks; unusable_days (columnar: date,\n"
+          "expiry, reason in no_forward, no_quote, parity, forward_off_parity, no_close, action in\n"
+          "marked_at_mid, marked_by_model, marked_on_index, mark_carried, opening_postponed,\n"
+          "closing_postponed, detail):\n"
+          "the days whose data could not be used and what was done; crossed_quotes (ask below bid, not\n"
+          "usable); conventions.");
 
     m.def("hedging_backtest", &hedgingBacktest,
           py::arg("world"),
