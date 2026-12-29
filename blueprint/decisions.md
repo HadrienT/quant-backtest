@@ -1622,7 +1622,7 @@ $E$ and $D$ once per date.
 
 ## ADR-031 — A day whose data cannot be used does not stop an option backtest
 
-**Status.** Proposed (quant-modeling issue #1018). Changes `docs/contract.md`: `option_strategy` returns
+**Status.** Accepted by the maintainer (2026-12-29; quant-modeling issue #1018). Changes `docs/contract.md`: `option_strategy` returns
 `unusable_days` and `crossed_quotes`, and raises on fewer inputs.
 
 **Context.** `run_option_strategy` stopped on the first missing forward, parity violation, day without

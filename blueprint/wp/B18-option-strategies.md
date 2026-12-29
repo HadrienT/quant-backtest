@@ -211,7 +211,7 @@ vol is enough while the book holds a few liquid contracts) are out as well.
 3. Lots 1 to 4 cover European cash-settled index options only; ETFs come in lot 5.
 4. A model mark may be at most 5 trading days old by default; the limit is declared and printed.
 
-### 5.11 A day whose data cannot be used (ADR-031, proposed)
+### 5.11 A day whose data cannot be used (ADR-031)
 
 Until ADR-031 any of these stopped the whole run, and a long window rarely reached its end. The run
 now goes on, does not trade the contract concerned, and lists the day in `unusable_days` with the reason
