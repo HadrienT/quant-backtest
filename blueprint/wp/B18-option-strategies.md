@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | In progress: design accepted on 2026-12-21 (section 5); lots 1 and 2 delivered (`option_strategy()` from a specification or a script); lot 3 is written and tested on synthetic data (section 6), its run on the real chains and the threshold remain; lot 4 is to do (§5.8) |
+| **Status** | In progress: design accepted on 2026-12-21 (section 5); lots 1 and 2 delivered (`option_strategy()` from a specification or a script); lot 3 is written and compared with the indices on the real chains (§6.4), the threshold remains; lot 4 is to do (§5.8) |
 | **Depends on** | B6 (delivered), B10 (expiries, multipliers); option chains in Postgres (`data-ingest`); references of AgenticEnv#118 |
 | **Decision** | [ADR-017](../decisions.md#adr-017--listed-option-strategies-live-in-hedging) |
 | **Continues** | #15 ("Hedging backtest: what B6 leaves out", historical surfaces) |
@@ -260,8 +260,36 @@ kept as it was, and `collateral_with_premium` is the index's rule (equations 6 a
 - **ThetaData's quotes are of 17:15**, the index's marks of 16:00: noise that reverses the next day, in
   the daily tracking error and not in the one by roll period.
 
-### 6.4 What remains
+### 6.4 Measured on the real chains (2026-12-28)
 
-The run on the real chains, once `options.chain_history_iv_expiries` is recomputed; then the measured
-tracking error here, and the threshold of the acceptance criterion (section 4), a decision of the
-maintainer.
+`scripts/cboe_benchmark.py` on the exports of the server: quotes of `method_version` 10 only, 182 roll
+periods in 17 runs, 2010-02 to 2026-12, filled at the mid. A year, with 95 % bootstrap intervals:
+
+| | PUT | BXM |
+|---|---|---|
+| Tracking error, daily | 2.68 % [1.95, 3.38] | 2.03 % [1.57, 2.46] |
+| Tracking error, by roll period | 1.92 % [1.18, 2.71] | 1.38 % [1.05, 1.73] |
+| Mean difference, script less index | +0.24 % [−0.47, 0.94] | −0.18 % [−1.01, 0.56] |
+| Correlation, beta of the daily returns | 0.974, 0.956 | 0.986, 0.981 |
+| Root mean square difference, roll days | 39.6 bp | 26.3 bp |
+| Root mean square difference, other days | 15.1 bp | 11.8 bp |
+| 2020, script and index | −5.23 %, −1.75 % | −9.31 %, −4.50 % |
+
+**The roll day.** The index sells its option around noon, the script at the close, so on that day the
+index already carries half a delta that the script does not (PUT), or the script still holds the
+whole underlying (BXM). The expected difference is about −0.5 and +0.5 times the move of the S&P from
+the opening quotation to the close; the script prints the measured slope.
+
+**2020.** On the roll day of 2020-03-20 the S&P fell 5.46 % between the opening quotation and the
+close, the largest such move of all roll days of 2010-2026. The script then sold at a strike set at
+the low of the day, and its gain was capped during the April rebound that the index, with its higher
+strike, followed further. An approximation from public data (Cboe histories, Black-Scholes premium)
+accounts for roughly the whole gap of BXM and about half of that of PUT. **The other half of PUT is
+not explained**: it needs the lines by roll period that the script now prints, not yet run on the
+real chains.
+
+### 6.5 What remains
+
+The breakdown of 2020 above, and the threshold of the acceptance criterion (section 4), a decision of
+the maintainer. It is taken with these results in view: it can guard against a regression, it does
+not validate the engine. Only roll periods later than the choice can do that.

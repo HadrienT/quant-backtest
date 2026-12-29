@@ -126,8 +126,8 @@ options over a historical chain (marks at the mid or at the model, fills at a de
 the half-spread, collateral, cash settlement, parity checks); lot 2 gives the script lines
 (`underlying`, `options`, `size`, `hedge`, `costs fill`), which `run_strategy` refuses and
 `option_strategy(script=...)` runs; lot 3 (§6) adds the covered call (`size covered`) and the size rule of the
-Cboe PUT index, and `scripts/cboe_benchmark.py`, which measures both against PUT and BXM: its run on
-real chains is not done.
+Cboe PUT index, and `scripts/cboe_benchmark.py`, which measures both against PUT and BXM
+(results on the real chains: §6.4; the acceptance threshold is not set).
 
 The accounting engine can sell short (`allow_short`, with a provided borrow rate), round to whole
 lots (`whole_shares`) and charge a square-root market impact. **B17 is delivered** (ADR-021): with

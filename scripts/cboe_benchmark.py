@@ -183,7 +183,8 @@ def compare(tables, name, fill, days, runs, max_model_mark_age=5):
     level_dates = tables["indices"]["date"][np.isfinite(level)]
     level = level[np.isfinite(level)]
     out = {
-        k: [] for k in ("date", "mine", "index", "roll", "cycle_mine", "cycle_index")
+        k: []
+        for k in ("date", "mine", "index", "roll", "cycle", "cycle_mine", "cycle_index")
     }
     counts = {"model": 0, "mid": 0, "opened": 0, "farther strike": 0, "stopped": []}
     for run in runs:
@@ -241,6 +242,7 @@ def compare(tables, name, fill, days, runs, max_model_mark_age=5):
         ends = [min(e, len(d) - 1) for e in ends] + [len(d) - 1]
         for a, b in zip(ends[:-1], ends[1:]):
             if b > a:
+                out["cycle"].append(d[[a]])
                 out["cycle_mine"].append([mine[b] / mine[a] - 1.0])
                 out["cycle_index"].append([index[b] / index[a] - 1.0])
     return {k: np.concatenate(v) if v else np.array([]) for k, v in out.items()}, counts
@@ -273,6 +275,54 @@ def tracking(mine, index, per_year):
         "beta": covariance[0, 1] / covariance[1, 1],
         "observations": n,
     }
+
+
+def explain(r, tables):
+    """Where the difference comes from: the roll days against the move of the index between the
+    opening quotation and the close, and the year 2020 by roll period.
+
+    The index holds its new option from about noon of the roll day, the script from the close. Over
+    those hours the written put gains about half the move of the index and the written call loses
+    it: script less index then has a slope near -0.5 for PUT and +0.5 for BXM."""
+    gap = r["mine"] - r["index"]
+    market, settlements = tables["market"], tables["settlements"]
+    roll = r["roll"] & np.isin(r["date"], settlements["expiry"])
+    dates = r["date"][roll]
+    close = market["close"][np.searchsorted(market["date"], dates)]
+    soq = settlements["value"][np.searchsorted(settlements["expiry"], dates)]
+    move, y = close / soq - 1.0, gap[roll]
+    if move.std() > 0.0:
+        slope, constant = np.polyfit(move, y, 1)
+        left = y - constant - slope * move
+        centred = move - move.mean()
+        error = np.sqrt((centred**2 * left**2).sum()) / (centred**2).sum()
+        print(
+            f"  roll days, on the move from the opening quotation to the close: slope {slope:.2f}"
+            f" (White standard error {error:.2f}), R2 {1.0 - left.var() / y.var():.2f}, {len(y)} days"
+        )
+    print(
+        f"  share of the sum of squared daily differences: roll days {100 * (y**2).sum() / (gap**2).sum():.0f}%,"
+        f" the ten largest days {100 * np.sort(gap**2)[-10:].sum() / (gap**2).sum():.0f}%"
+    )
+    print(
+        "  2020, script less index, in % of the start of each roll period (its first day is not in it):"
+    )
+    cycle_gap = r["cycle_mine"] - r["cycle_index"]
+    for start, value in zip(r["cycle"], cycle_gap):
+        if start.astype("M8[Y]") == np.datetime64("2020"):
+            on_roll = gap[r["date"] == start]
+            day = f"{100 * on_roll[0]:+.1f}" if len(on_roll) else "none"
+            print(
+                f"    {start}: roll day {day}, close of that day to the next roll {100 * value:+.1f}"
+            )
+    spring = (r["date"] >= np.datetime64("2020-02-22")) & (
+        r["date"] <= np.datetime64("2020-05-15")
+    )
+    if spring.any():
+        line("0%, no spring", tracking(r["mine"][~spring], r["index"][~spring], 252.0))
+        print(
+            "    (daily, without 2020-02-22 to 2020-05-15: to show its weight, not a result)"
+        )
 
 
 def line(label, t):
@@ -339,6 +389,7 @@ def main():
                 f"    roll days {1e4 * np.sqrt(np.mean(gap[r['roll']] ** 2)):.1f} ({r['roll'].sum()}),"
                 f" other days {1e4 * np.sqrt(np.mean(gap[~r['roll']] ** 2)):.1f} ({(~r['roll']).sum()})"
             )
+            explain(r, tables)
             years = r["date"].astype("M8[Y]")
             for year in np.unique(years):
                 y = years == year

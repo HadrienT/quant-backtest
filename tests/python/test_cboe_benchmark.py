@@ -178,3 +178,38 @@ def test_a_run_the_engine_refuses_is_left_out_with_its_reason(market):
     r, counts = bench.compare(tables, "PUT", 0, days, runs, max_model_mark_age=10)
     assert counts["stopped"] == [] and counts["model"] > 5
     assert np.abs(r["mine"] - r["index"]).max() < 1e-5
+
+
+def test_the_roll_day_difference_is_read_on_the_move_of_the_afternoon(capsys):
+    rolls = third_fridays("2019-01", "2021-12")
+    dates = np.arange(rolls[0], rolls[-1], dtype="M8[D]")
+    dates = dates[np.is_busday(dates)]
+    rng = np.random.default_rng(5)
+    close = 3000.0 * np.exp(np.cumsum(0.01 * rng.standard_normal(len(dates))))
+    move = 0.01 * rng.standard_normal(len(rolls))
+    on_roll = np.searchsorted(dates, rolls[:-1])
+    index = 0.01 * rng.standard_normal(len(dates))
+    gap = 1e-5 * rng.standard_normal(len(dates))
+    gap[on_roll] -= 0.5 * move[:-1]
+    soq = np.append(close[on_roll] / (1.0 + move[:-1]), 3000.0)
+    tables = {
+        "market": np.array(
+            list(zip(dates, close, close, close)), dtype=bench.COLUMNS["market"]
+        ),
+        "settlements": np.array(
+            list(zip(rolls, soq)), dtype=bench.COLUMNS["settlements"]
+        ),
+    }
+    r = {
+        "date": dates,
+        "mine": index + gap,
+        "index": index,
+        "roll": np.isin(dates, rolls),
+        "cycle": rolls[:-1],
+        "cycle_mine": np.full(len(rolls) - 1, 0.02),
+        "cycle_index": np.full(len(rolls) - 1, 0.01),
+    }
+    bench.explain(r, tables)
+    printed = capsys.readouterr().out
+    assert "slope -0.50" in printed and "R2 1.00" in printed
+    assert printed.count("to the next roll +1.0") == 12
