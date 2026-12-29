@@ -275,21 +275,35 @@ periods in 17 runs, 2010-02 to 2026-12, filled at the mid. A year, with 95 % boo
 | Root mean square difference, other days | 15.1 bp | 11.8 bp |
 | 2020, script and index | −5.23 %, −1.75 % | −9.31 %, −4.50 % |
 
+These figures include one period that should not be there (2020-09-18 to 2020-11-20, below): **they
+are to be replaced by the next run**, which leaves it out.
+
 **The roll day.** The index sells its option around noon, the script at the close, so on that day the
 index already carries half a delta that the script does not (PUT), or the script still holds the
-whole underlying (BXM). The expected difference is about −0.5 and +0.5 times the move of the S&P from
-the opening quotation to the close; the script prints the measured slope.
+whole underlying (BXM). The expected difference is about −0.5 and +0.5 times the move of the S&P
+since the sale. The data has no price at noon; on the move from the opening quotation to the close the
+measured slopes are −0.31 for PUT (standard error 0.06, R² 0.47) and +0.17 for BXM (0.03, R² 0.32).
+The sign is the expected one, and the timing explains a part of the roll days, not all of it. The
+roll days are 24 % and 18 % of the sum of squared daily differences: **most of the tracking error is
+on the other days, and its split is not measured** (a strike set at another hour, quotes of another
+hour, marks of the model).
 
-**2020.** On the roll day of 2020-03-20 the S&P fell 5.46 % between the opening quotation and the
-close, the largest such move of all roll days of 2010-2026. The script then sold at a strike set at
-the low of the day, and its gain was capped during the April rebound that the index, with its higher
-strike, followed further. An approximation from public data (Cboe histories, Black-Scholes premium)
-accounts for roughly the whole gap of BXM and about half of that of PUT. **The other half of PUT is
-not explained**: it needs the lines by roll period that the script now prints, not yet run on the
-real chains.
+**2020, spring.** On the roll day of 2020-03-20 the S&P fell 5.46 % between the opening quotation and
+the close, the largest such move of all roll days of 2010-2026. Script less index was +2.8 % (PUT) and
+−1.4 % (BXM) that day, then −4.3 % and −2.4 % to the close of the next roll day: the script had sold at a
+strike set at the close, and its gain was capped sooner in the April rebound. An approximation from
+public data gives the same order. For PUT the two nearly cancel, so March 2020 weighs on the daily
+tracking error more than on the return of the year. Without 2020-02-22 to 2020-05-15 the daily
+tracking error is 2.48 % (PUT) and 1.91 % (BXM).
+
+**2020, autumn: a hole in the data.** Cboe's `SET` history has no value on 2020-10-16, so
+`refdata.final_settlements` has no row for that expiry. The export then took November as the front
+expiry from 2020-09-18, and the script held one option for two months while the index rolled in
+October. That period is −1.1 % (PUT) and −1.7 % (BXM). `segments` now leaves out a period longer than 40
+days and names it.
 
 ### 6.5 What remains
 
-The breakdown of 2020 above, and the threshold of the acceptance criterion (section 4), a decision of
-the maintainer. It is taken with these results in view: it can guard against a regression, it does
+The run without the autumn period, and the threshold of the acceptance criterion (section 4), a decision
+of the maintainer. It is taken with these results in view: it can guard against a regression, it does
 not validate the engine. Only roll periods later than the choice can do that.

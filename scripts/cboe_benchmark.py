@@ -52,6 +52,8 @@ FILLS = (0, 50, 100)
 INITIAL_EQUITY = 1e9
 # A roll period needs its first day and this share of its sessions.
 LEAST_COVERAGE = 0.85
+# Third Fridays are 28 or 35 days apart, a day more or less around a holiday.
+LONGEST_PERIOD = np.timedelta64(40, "D")
 REPLICATIONS, SEED = 2000, 1
 DAY = "M8[D]"
 COLUMNS = {
@@ -148,7 +150,11 @@ def withdraw(chain, terms):
 
 def segments(tables):
     """The runs: lists of consecutive roll periods whose option is quoted, each as (first day, end),
-    the end being the last expiry, not included. Also the roll days left out."""
+    the end being the last expiry, not included. Also the roll days left out.
+
+    Two settlements further apart than LONGEST_PERIOD hide a monthly expiry whose settlement value is
+    missing. The index rolls there and the script would hold one option for two months: the period is
+    left out."""
     market, terms = tables["market"], tables["terms"]
     expiries = tables["settlements"]["expiry"]
     quoted = np.isin(terms["date"], tables["chain"]["date"])
@@ -164,7 +170,8 @@ def segments(tables):
             continue
         sessions = ((market["date"] >= start) & (market["date"] < end)).sum()
         held = ((days >= start) & (days < end)).sum()
-        if start not in days or held < LEAST_COVERAGE * sessions:
+        hidden = end - start > LONGEST_PERIOD
+        if hidden or start not in days or held < LEAST_COVERAGE * sessions:
             missing.append(start)
         elif runs and runs[-1][-1][1] == start:
             runs[-1].append((start, end))
@@ -283,7 +290,10 @@ def explain(r, tables):
 
     The index holds its new option from about noon of the roll day, the script from the close. Over
     those hours the written put gains about half the move of the index and the written call loses
-    it: script less index then has a slope near -0.5 for PUT and +0.5 for BXM."""
+    it, so script less index has a slope near -0.5 for PUT and +0.5 for BXM on the move since the
+    sale. The data has no price at noon. On the move since the opening quotation, which counts hours
+    where neither holds an option, the slope is smaller: only its sign is known in advance.
+    """
     gap = r["mine"] - r["index"]
     market, settlements = tables["market"], tables["settlements"]
     roll = r["roll"] & np.isin(r["date"], settlements["expiry"])
@@ -305,16 +315,14 @@ def explain(r, tables):
         f" the ten largest days {100 * np.sort(gap**2)[-10:].sum() / (gap**2).sum():.0f}%"
     )
     print(
-        "  2020, script less index, in % of the start of each roll period (its first day is not in it):"
+        "  2020, script less index, in %: the roll day, then its close to the close of the next roll day (included):"
     )
     cycle_gap = r["cycle_mine"] - r["cycle_index"]
     for start, value in zip(r["cycle"], cycle_gap):
         if start.astype("M8[Y]") == np.datetime64("2020"):
             on_roll = gap[r["date"] == start]
             day = f"{100 * on_roll[0]:+.1f}" if len(on_roll) else "none"
-            print(
-                f"    {start}: roll day {day}, close of that day to the next roll {100 * value:+.1f}"
-            )
+            print(f"    {start}: roll day {day}, roll period {100 * value:+.1f}")
     spring = (r["date"] >= np.datetime64("2020-02-22")) & (
         r["date"] <= np.datetime64("2020-05-15")
     )
@@ -356,6 +364,14 @@ def main():
     for run in runs:
         print(f"  {run[0][0]} to {run[-1][1]}, {len(run)}")
     print("roll days left out: " + (", ".join(map(str, missing)) or "none"))
+    expiries = tables["settlements"]["expiry"]
+    hidden = [
+        d for d in missing if d in expiries[:-1][np.diff(expiries) > LONGEST_PERIOD]
+    ]
+    print(
+        "  of which followed by a month without a settlement value: "
+        + (", ".join(map(str, hidden)) or "none")
+    )
     if not runs:
         raise SystemExit("no roll period can be run")
 

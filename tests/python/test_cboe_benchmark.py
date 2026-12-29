@@ -156,6 +156,23 @@ def test_what_the_data_lacks_is_left_out_and_counted(market):
     assert np.abs(r["mine"] - r["index"]).max() < 1e-5
 
 
+def test_a_month_without_a_settlement_is_not_run_as_one_long_period(market):
+    tables = copied(market)
+    settlements = tables["settlements"]
+    lost, before, after = (settlements["expiry"][k] for k in (10, 9, 11))
+    tables["settlements"] = np.delete(settlements, 10)
+    # As the export does: the front expiry is then the next one whose settlement is known.
+    for name in ("chain", "terms"):
+        rows = tables[name]["expiry"] == lost
+        tables[name]["expiry"][rows] = after
+    _, runs, missing = bench.segments(tables)
+    assert missing == [before]
+    assert [(run[0][0], run[-1][1]) for run in runs] == [
+        (settlements["expiry"][0], before),
+        (after, settlements["expiry"][-1]),
+    ]
+
+
 def test_rounded_levels_do_not_add_dividends():
     rng = np.random.default_rng(0)
     close = 4000.0 * np.exp(np.cumsum(0.01 * rng.standard_normal(2000)))
@@ -212,4 +229,4 @@ def test_the_roll_day_difference_is_read_on_the_move_of_the_afternoon(capsys):
     bench.explain(r, tables)
     printed = capsys.readouterr().out
     assert "slope -0.50" in printed and "R2 1.00" in printed
-    assert printed.count("to the next roll +1.0") == 12
+    assert printed.count("roll period +1.0") == 12
