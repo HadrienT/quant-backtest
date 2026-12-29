@@ -1619,3 +1619,46 @@ $E$ and $D$ once per date.
   second derivatives are read on these prices.
 - *The sum in `quantModeling`*: a better home if a second consumer appears. It would have needed two
   pull requests and a pin.
+
+## ADR-031 — A day whose data cannot be used does not stop an option backtest
+
+**Status.** Accepted by the maintainer (2026-12-29; quant-modeling issue #1018). Changes `docs/contract.md`: `option_strategy` returns
+`unusable_days` and `crossed_quotes`, and raises on fewer inputs.
+
+**Context.** `run_option_strategy` stopped on the first missing forward, parity violation, day without
+quotes or crossed quote, the last one even on a contract the run never looks at. On real SPX chains, 9
+windows of two months out of 24 reached their end with OptionsDX and none of the three longer ones (one or
+two years). Work package B18 asked for a check that *fails the day*; the code failed the run.
+
+**Decision.** The day fails, not the run (table in B18, section 5.11).
+- **Nothing is traded on data that cannot be checked**: an opening waits for the next close, and so does a
+  renewal, with both its legs.
+- **A held contract is still marked**, by the first available of: its mid, unless parity rejects it; the
+  model at its last implied volatility, on a forward that follows the close of the index when the day has
+  none; its last mark. This is Principle 3's non-tradable day: no
+  quote is repaired or interpolated.
+- **When parity fails on most strikes of the expiry, the forward is the suspect**, not the quote: the mark
+  is the mid. The model on a wrong forward would move the equity for nothing.
+- **A crossed quote that the rules choose makes the opening wait**; it does not send it to another contract.
+- **It is never silent.** `unusable_days` gives each date, its reason, what was done and the figures;
+  the conventions say so, and the contract asks a caller to show it.
+- **It is bounded** by the limit that existed for model marks, 5 trading days by default. Beyond, the run
+  stops.
+- **A run that reached its end keeps its equity and journal**, to the bit.
+
+**Consequences.** A monthly put-write that opens a day late holds a slightly different contract from that
+of the calendar. The equity of a day marked without its quote is an estimate; the settlement at expiry
+is not, so it corrects the marks before it.
+
+**Set aside.**
+- *List every unusable day in the error, for the user to choose a window*: a day matters only for what is
+  held or chosen on it, which the run alone knows, and the good windows would stay short.
+- *Keep the mid when parity fails on one strike*: the forward comes from the whole chain and the quote from
+  one contract, so the quote is the likelier to be wrong. The gap is in the report.
+- *Carry the last mark whenever the forward is missing too*: simpler, and it smooths a crash. On the stored
+  SPX chains the equity of March 2020 was off by up to 9 % on such a day and the worst day of a put-write was -8.8 %
+  instead of -11.1 %; elsewhere the gap stayed under 1.3 %. The final return is the same.
+- *Sell the held contract and wait in cash for the next one*: the book would leave the market on the days
+  whose data is worst, which are not drawn at random.
+- *Open on another strike or expiry*: it changes the strategy.
+- *A switch to stop on the first such day*: an empty `unusable_days` says the same.

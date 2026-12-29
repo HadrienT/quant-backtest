@@ -27,6 +27,7 @@ The exit code is 1 when a daily tracking error at the mid is above its threshold
 """
 
 import argparse
+import collections
 import pathlib
 
 import numpy as np
@@ -199,7 +200,15 @@ def compare(tables, name, fill, days, runs, max_model_mark_age=5):
         k: []
         for k in ("date", "mine", "index", "roll", "cycle", "cycle_mine", "cycle_index")
     }
-    counts = {"model": 0, "mid": 0, "opened": 0, "farther strike": 0, "stopped": []}
+    unusable = collections.Counter()
+    counts = {
+        "unusable": unusable,
+        "model": 0,
+        "mid": 0,
+        "opened": 0,
+        "farther strike": 0,
+        "stopped": [],
+    }
     for run in runs:
         dates = days[(days >= run[0][0]) & (days < run[-1][1])]
         rows = np.searchsorted(market["date"], dates)
@@ -229,6 +238,8 @@ def compare(tables, name, fill, days, runs, max_model_mark_age=5):
             continue
         counts["model"] += result["marks"]["model"]
         counts["mid"] += result["marks"]["mid"]
+        listed_days = result["unusable_days"]
+        unusable.update(zip(listed_days["reason"], listed_days["action"]))
         journal = result["journal"]
         for k in np.flatnonzero(np.array(journal["event"]) == "opened"):
             counts["opened"] += 1
@@ -420,6 +431,16 @@ def main():
             print(
                 f"  at the mid: {c['opened']} options sold, {c['farther strike']} not at the nearest listed strike;"
                 f" marks: {c['mid']} at the mid, {c['model']} by the model"
+            )
+            print(
+                "  days whose data could not be used, and what the engine did: "
+                + (
+                    ", ".join(
+                        f"{reason} {action} {n}"
+                        for (reason, action), n in sorted(c["unusable"].items())
+                    )
+                    or "none"
+                )
             )
             print("  root mean square of the daily difference, in basis points:")
             print(

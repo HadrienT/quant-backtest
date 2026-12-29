@@ -243,10 +243,11 @@ def test_a_tracking_error_above_its_threshold_is_said(capsys, name, limit):
 
 @pytest.mark.parametrize("limits, code", [(None, 0), ({"PUT": 1.0, "BXM": -1.0}, 1)])
 def test_the_exit_code_says_whether_the_thresholds_hold(
-    market, monkeypatch, limits, code
+    market, monkeypatch, capsys, limits, code
 ):
     monkeypatch.setattr("sys.argv", ["cboe_benchmark.py", "unused"])
     monkeypatch.setattr(bench, "read", lambda _: copied(market))
     if limits:
         monkeypatch.setattr(bench, "MAX_TRACKING_ERROR", limits)
     assert bench.main() == code
+    assert "what the engine did: none" in capsys.readouterr().out

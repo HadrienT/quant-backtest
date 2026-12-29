@@ -124,10 +124,10 @@ the right contract may lie outside what was passed.
 ### 5.5 Data checks (quality report)
 
 - **Put-call parity** on each strike where the book holds or selects a contract and both the call
-  and the put are usable: |C − P − D(F − K)| ≤ the sum of the two half-spreads. A violation is an
-  error that names the day and the strike; the run does not repair it.
-- A quote with ask < bid, a strike missing from the chain on a day the book holds it, an expiry
-  without its final settlement value: errors.
+  and the put are usable: |C − P − D(F − K)| ≤ the sum of the two half-spreads. A violation makes
+  the day unusable for that contract (§5.11); the run does not repair the quote.
+- A quote with ask < bid is not usable, and is counted. An expiry without its final settlement value
+  is an error.
 - Counts in the report: marks by source, model marks by age, fills refused for lack of a quote.
 
 ### 5.6 Script syntax (B11 grammar, new lines; delivered in lot 2)
@@ -212,6 +212,42 @@ vol is enough while the book holds a few liquid contracts) are out as well.
 3. Lots 1 to 4 cover European cash-settled index options only; ETFs come in lot 5.
 4. A model mark may be at most 5 trading days old by default; the limit is declared and printed.
 
+### 5.11 A day whose data cannot be used (ADR-031)
+
+Until ADR-031 any of these stopped the whole run, and a long window rarely reached its end. The run
+now goes on, does not trade the contract concerned, and lists the day in `unusable_days` with the reason
+and what was done:
+
+| That day | Held contract | Opening or sale back |
+|---|---|---|
+| Put-call parity fails beyond the spreads for the contract (`parity`) | the quote is not used: marked by the model at the last implied volatility | waits for the next close |
+| It fails on more than half of the strikes of the expiry that can be checked (`forward_off_parity`) | the forward is the suspect: marked at the mid | waits for the next close |
+| No forward and discount for the expiry (`no_forward`) | marked at the mid if the quote is usable, otherwise by the model on a forward that follows the close of the index (`marked_on_index`) | waits for the next close |
+| No usable quote (`no_quote`): of the held contract, at all for the type, or the one the rules choose is crossed | by the model | an opening waits; a sale is refused and journaled |
+| No close of the underlying (`no_close`) | as on any day | a sale goes on; an opening waits |
+
+- **The last mark is carried only when nothing else is possible** (no close, or a volatility too old). It
+  hides a crash until the quotes return: in the spring of 2020 a put-write showed a worst day of -8.8 %
+  that way, and -11.1 % on the index. The forward keeps its last ratio to the close and its last rate.
+- A checked quote at or below the discounted intrinsic value, as deep in the money a few days before
+  expiry, gives no implied volatility: the last one is kept and its age starts again, as before. The price
+  then hardly depends on it.
+- The volatility behind a model mark and a mark that is carried are at most `max_model_mark_age` trading
+  days old, and an opening or a renewal waits at most as many: beyond, the run stops with the reason of
+  the last day. A day without a close does not count, as before.
+- **A renewal is one decision.** The held contract is sold only on a day that also gives the next one:
+  otherwise both legs wait, and the book stays exposed rather than going to cash. A day without a close
+  is the exception, unchanged.
+- The rules choose among the usable quotes of the day, as before, and the crossed ones, so that a crossed
+  quote makes the opening wait rather than sending the run silently to another strike or expiry. A strike
+  that has no quote at all, or no bid, is not a candidate, as before.
+- A run that reached its end before keeps its equity and its journal, to the bit: only days that stopped
+  it are concerned. It now also lists the days it was marked by the model or had no close.
+- **A covered call** (section 6) keeps its underlying while an opening waits. The underlying has no other
+  value than its close, so a day without one still stops the run while it is held.
+- Still errors: a rule that nothing meets (the delta tolerance), a choice at the edge of the filtered
+  chain, a missing final settlement value, a shortfall of cash.
+
 ## 6. Lot 3: put-write and buy-write against PUT and BXM
 
 ### 6.1 The rules of the indices, read in the methodologies
@@ -256,7 +292,7 @@ kept as it was, and `collateral_with_premium` is the index's rule (equations 6 a
   2010-2023 (data-ingest, `chain_history_optionsdx.py`). Their roll periods are left out and the run
   is cut there, never filled.
 - **Quotes that break parity** beyond their spreads are withdrawn before the run, by the script and not
-  by the engine, and counted: the position is then marked by the model, within its age limit.
+  by the engine (which would do the same since ADR-031), and counted: the position is then marked by the model, within its age limit.
 - **ThetaData's quotes are of 17:15**, the index's marks of 16:00: noise that reverses the next day, in
   the daily tracking error and not in the one by roll period.
 
