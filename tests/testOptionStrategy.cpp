@@ -300,6 +300,31 @@ namespace
                 m.tforward[r] = m.tdiscount[r] = std::nan("");
     }
 
+    // Moves the forward of an expiry off every one of its quotes.
+    void shiftForward(SyntheticChain &m, Date expiry, std::set<Date> on)
+    {
+        for (std::size_t r = 0; r < m.tdate.size(); ++r)
+            if (m.texpiry[r] == expiry && on.contains(m.tdate[r]))
+                m.tforward[r] *= 0.8;
+    }
+
+    void swapQuotes(SyntheticChain &m, Date expiry, bool call, Real strike, Date on)
+    {
+        for (std::size_t r = 0; r < m.qdate.size(); ++r)
+            if (m.qdate[r] == on && m.qexpiry[r] == expiry && m.qstrike[r] == strike && (m.qcall[r] == 1) == call)
+                std::swap(m.qbid[r], m.qask[r]);
+    }
+
+    OptionStrategySpec rollEveryTen()
+    {
+        OptionStrategySpec spec = putWrite();
+        spec.roll_rule = RollRule::EveryTradingDays;
+        spec.roll_every = 10;
+        spec.expiry_rule = ExpiryRule::Nearest;
+        spec.expiry_days = 40.0;
+        return spec;
+    }
+
     void expectParts(const OptionStrategyResult &r)
     {
         const Real parts = r.premiums + r.settlements + r.interest + r.open_value - r.costs;
@@ -392,7 +417,8 @@ TEST(OptionStrategy, ACarriedMarkHasTheAgeLimitOfAModelMark)
 TEST(OptionStrategy, AnOpeningWaitsForUsableData)
 {
     // One case per obstacle, each on the first day of the run.
-    for (UnusableReason reason : {UnusableReason::NoTerms, UnusableReason::NoQuote, UnusableReason::ParityGap, UnusableReason::NoClose})
+    for (UnusableReason reason : {UnusableReason::NoTerms, UnusableReason::NoQuote, UnusableReason::ParityGap,
+                                  UnusableReason::BadForward, UnusableReason::NoClose})
     {
         SyntheticChain m = makeChain();
         const auto first = entries(runOn(m, putWrite()), OptionEvent::Opened).front();
@@ -408,6 +434,9 @@ TEST(OptionStrategy, AnOpeningWaitsForUsableData)
                 break;
             case UnusableReason::ParityGap:
                 breakParity(m, first.expiry, first.strike, {kStart});
+                break;
+            case UnusableReason::BadForward:
+                shiftForward(m, first.expiry, {kStart});
                 break;
             case UnusableReason::NoClose:
                 m.close[0] = std::nan("");
@@ -486,6 +515,101 @@ TEST(OptionStrategy, ACrossedQuoteIsNotUsableAndIsCounted)
     EXPECT_EQ(r.model_marks, 1u);
     EXPECT_NEAR(r.options_value[5], clean.options_value[5], 1e-6 * std::abs(clean.options_value[5]));
     EXPECT_DOUBLE_EQ(r.equity.back(), clean.equity.back());
+    // The held one is listed; the other is only counted.
+    ASSERT_EQ(r.unusable_days.size(), 1u);
+    EXPECT_EQ(r.unusable_days[0].date, kStart + 5);
+    EXPECT_EQ(r.unusable_days[0].action, UnusableAction::MarkedByModel);
+    EXPECT_NE(r.unusable_days[0].detail.find("a crossed quote"), std::string::npos) << r.unusable_days[0].detail;
+}
+
+TEST(OptionStrategy, ACrossedQuoteDoesNotSendTheOpeningToAnotherContract)
+{
+    const auto first = entries(runOn(makeChain(), putWrite()), OptionEvent::Opened).front();
+    SyntheticChain m = makeChain();
+    swapQuotes(m, first.expiry, false, first.strike, kStart);
+    const OptionStrategyResult r = runOn(m, putWrite());
+    ASSERT_EQ(r.unusable_days.size(), 1u);
+    EXPECT_EQ(r.unusable_days[0].reason, UnusableReason::NoQuote);
+    EXPECT_EQ(r.unusable_days[0].action, UnusableAction::OpeningPostponed);
+    EXPECT_EQ(entries(r, OptionEvent::Opened).front().date, kStart + 1);
+}
+
+TEST(OptionStrategy, AForwardOffMostStrikesIsTheSuspectNotTheQuote)
+{
+    const OptionStrategyResult clean = runOn(makeChain(), putWrite());
+    SyntheticChain m = makeChain();
+    shiftForward(m, entries(clean, OptionEvent::Opened).front().expiry, {kStart + 5});
+    const OptionStrategyResult r = runOn(m, putWrite());
+    ASSERT_EQ(r.unusable_days.size(), 1u);
+    EXPECT_EQ(r.unusable_days[0].reason, UnusableReason::BadForward);
+    EXPECT_EQ(r.unusable_days[0].action, UnusableAction::MarkedAtMid);
+    for (std::size_t t = 0; t < r.equity.size(); ++t)
+        EXPECT_DOUBLE_EQ(r.equity[t], clean.equity[t]);
+}
+
+TEST(OptionStrategy, MissingClosesDoNotCountInTheWait)
+{
+    // A run without any close for longer than the limit has always gone on.
+    SyntheticChain m = makeChain();
+    for (int t = 0; t < 7; ++t)
+        m.close[t] = std::nan("");
+    const OptionStrategyResult r = runOn(m, putWrite());
+    EXPECT_EQ(r.unusable_days.size(), 7u);
+    EXPECT_EQ(entries(r, OptionEvent::Opened).front().date, kStart + 7);
+}
+
+TEST(OptionStrategy, ARenewalWaitsWithBothItsLegsAndWithinTheLimit)
+{
+    const OptionStrategySpec spec = rollEveryTen();
+    const OptionStrategyResult clean = runOn(makeChain(), spec);
+    const auto opened = entries(clean, OptionEvent::Opened);
+    ASSERT_GT(opened.size(), 1u);
+    ASSERT_EQ(opened[1].date, kStart + 10);
+
+    // The next contract has no forward: the held one is not sold either.
+    ASSERT_NE(opened[0].expiry, opened[1].expiry);
+    SyntheticChain next = makeChain();
+    dropTerms(next, opened[1].expiry, {kStart + 10});
+    const OptionStrategyResult r = runOn(next, spec);
+    EXPECT_EQ(entries(r, OptionEvent::Closed).front().date, kStart + 11);
+    EXPECT_EQ(entries(r, OptionEvent::Opened)[1].date, kStart + 11);
+    ASSERT_EQ(r.unusable_days.size(), 1u);
+    EXPECT_EQ(r.unusable_days[0].action, UnusableAction::ClosingPostponed);
+    expectParts(r);
+
+    // The held one has quotes but no forward: it cannot wait to its expiry.
+    std::set<Date> days;
+    for (int t = 5; t <= 15; ++t)
+        days.insert(kStart + t);
+    SyntheticChain held = makeChain();
+    dropTerms(held, opened[0].expiry, days);
+    try
+    {
+        runOn(held, spec);
+        FAIL() << "a renewal that waits beyond the limit must stop the run";
+    }
+    catch (const Error &e)
+    {
+        EXPECT_NE(std::string(e.what()).find("could not be renewed for 6 trading days"), std::string::npos) << e.what();
+    }
+}
+
+TEST(OptionStrategy, AVolatilityOlderThanTheLimitGivesNoMark)
+{
+    // Marked at the mid without a forward for ten days, then without a quote: the
+    // volatility is that of the day before, the last mark is yesterday's.
+    const auto first = entries(runOn(makeChain(), putWrite()), OptionEvent::Opened).front();
+    std::set<Date> days;
+    for (int t = 5; t < 15; ++t)
+        days.insert(kStart + t);
+    SyntheticChain m = makeChain();
+    dropTerms(m, first.expiry, days);
+    m.drop(first.expiry, false, first.strike, {kStart + 15});
+    const OptionStrategyResult r = runOn(m, putWrite());
+    EXPECT_EQ(r.model_marks, 0u);
+    EXPECT_EQ(r.carried_marks, 1u);
+    EXPECT_EQ(r.oldest_model_mark, 1u);
+    EXPECT_EQ(r.unusable_days.back().action, UnusableAction::MarkCarried);
 }
 
 TEST(OptionStrategy, RollingEveryNDaysSellsBackFirst)

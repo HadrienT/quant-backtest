@@ -115,7 +115,7 @@ def test_an_unusable_day_is_listed_and_does_not_stop_the_run():
     assert days["expiry"] == [result["journal"]["expiry"][0].astype(str), None]
     assert "no forward and discount" in days["detail"][0]
     assert result["journal"]["date"][0] == underlying["dates"][2]
-    assert "listed in the result" in result["conventions"]
+    assert "lists every day whose data could not be used" in result["conventions"]
 
 
 def test_the_fill_fraction_has_no_default():

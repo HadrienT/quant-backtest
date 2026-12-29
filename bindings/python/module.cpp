@@ -4771,10 +4771,10 @@ PYBIND11_MODULE(quantbacktest, m)
           "rejected_no_quote, settled); pnl_parts (premiums, settlements, interest, open_value, costs:\n"
           "equity - initial equity = premiums + settlements + interest + open_value - costs); marks\n"
           "(mid, model, oldest_model_mark, carried); parity_checks; unusable_days (columnar: date,\n"
-          "expiry, reason in no_forward, no_quote, parity, no_close, action in marked_at_mid,\n"
-          "marked_by_model, mark_carried, opening_postponed, closing_postponed, detail): the days whose\n"
-          "data could not be used and what was done, nothing being traded on them; crossed_quotes (ask\n"
-          "below bid, not usable); conventions.");
+          "expiry, reason in no_forward, no_quote, parity, forward_off_parity, no_close, action in\n"
+          "marked_at_mid, marked_by_model, mark_carried, opening_postponed, closing_postponed, detail):\n"
+          "the days whose data could not be used and what was done; crossed_quotes (ask below bid, not\n"
+          "usable); conventions.");
 
     m.def("hedging_backtest", &hedgingBacktest,
           py::arg("world"),

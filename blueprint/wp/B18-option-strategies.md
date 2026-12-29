@@ -214,19 +214,27 @@ vol is enough while the book holds a few liquid contracts) are out as well.
 ### 5.11 A day whose data cannot be used (ADR-031, proposed)
 
 Until ADR-031 any of these stopped the whole run, and a long window rarely reached its end. The run
-now goes on, trades nothing on that day, and lists it in `unusable_days` with the reason and what was
-done:
+now goes on, does not trade the contract concerned, and lists the day in `unusable_days` with the reason
+and what was done:
 
 | That day | Held contract | Opening or sale back |
 |---|---|---|
-| Put-call parity fails beyond the spreads | the quote is not used: marked by the model at the last implied volatility | waits for the next close |
-| No forward and discount for the expiry | marked at the mid if the quote is usable, otherwise the last mark is carried | waits for the next close |
-| No usable quote at all for the type, or no close of the underlying | as any missing quote: by the model | waits for the next close |
+| Put-call parity fails beyond the spreads for the contract (`parity`) | the quote is not used: marked by the model at the last implied volatility | waits for the next close |
+| It fails on more than half of the strikes of the expiry that can be checked (`forward_off_parity`) | the forward is the suspect: marked at the mid | waits for the next close |
+| No forward and discount for the expiry (`no_forward`) | marked at the mid if the quote is usable, otherwise the last mark is carried | waits for the next close |
+| No usable quote (`no_quote`): of the held contract, at all for the type, or the one the rules choose is crossed | by the model, otherwise the last mark is carried | an opening waits; a sale is refused and journaled |
+| No close of the underlying (`no_close`) | as on any day | a sale goes on; an opening waits |
 
-- A mark taken from the model or carried is at most `max_model_mark_age` trading days old, and an
-  opening waits at most as many: beyond, the run stops with the reason of the last day.
-- The rules choose among the usable quotes of the day, as before. Once they have chosen, bad data on
-  that contract makes the opening wait; it never sends the run to another strike or expiry.
-- A run that reached its end before is unchanged, to the bit: only days that stopped it are concerned.
+- The volatility behind a model mark and a mark that is carried are at most `max_model_mark_age` trading
+  days old, and an opening or a renewal waits at most as many: beyond, the run stops with the reason of
+  the last day. A day without a close does not count, as before.
+- **A renewal is one decision.** The held contract is sold only on a day that also gives the next one:
+  otherwise both legs wait, and the book stays exposed rather than going to cash. A day without a close
+  is the exception, unchanged.
+- The rules choose among the usable quotes of the day, as before, and the crossed ones, so that a crossed
+  quote makes the opening wait rather than sending the run silently to another strike or expiry. A strike
+  that has no quote at all, or no bid, is not a candidate, as before.
+- A run that reached its end before keeps its equity and its journal, to the bit: only days that stopped
+  it are concerned. It now also lists the days it was marked by the model or had no close.
 - Still errors: a rule that nothing meets (the delta tolerance), a choice at the edge of the filtered
   chain, a missing final settlement value, a shortfall of cash.

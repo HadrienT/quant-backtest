@@ -160,7 +160,8 @@ namespace quantBacktest
 
         /// Largest age, in trading days, of a mark taken from the model, or
         /// carried, when the quote is not usable (section 5.10, decision 4),
-        /// and the most trading days an opening waits for usable data.
+        /// and the most trading days an opening or a renewal waits for
+        /// usable data.
         Index max_model_mark_age = 5;
 
         /// The band the caller kept when it filtered the chain, printed and
@@ -217,8 +218,10 @@ namespace quantBacktest
         NoTerms,
         /// No usable quote to choose from, or to mark with.
         NoQuote,
-        /// Put-call parity fails beyond the spreads.
+        /// Put-call parity fails beyond the spreads for the contract.
         ParityGap,
+        /// It fails on most strikes of the expiry: the forward is the suspect.
+        BadForward,
         /// No close of the underlying.
         NoClose,
     };
@@ -226,15 +229,16 @@ namespace quantBacktest
     /// What the run did that day instead.
     enum class UnusableAction
     {
-        /// The mid, whose parity could not be checked.
+        /// The mid: there is no forward to check it, or not one to trust.
         MarkedAtMid,
-        /// Black-76 at the last implied volatility: the quote was not used.
+        /// Black-76 at the last implied volatility: no quote, or not used.
         MarkedByModel,
         /// The last mark, neither the quote nor the model being available.
         MarkCarried,
         /// Nothing was opened; tried again on the next close.
         OpeningPostponed,
-        /// The held contract was not sold back; tried again on the next close.
+        /// The held contract was not renewed; both legs are tried again on the
+        /// next close.
         ClosingPostponed,
     };
 
@@ -292,9 +296,9 @@ namespace quantBacktest
     };
 
     /// A day whose data cannot be used does not stop the run: it is listed in
-    /// `unusable_days` with what was done, and nothing is traded on it (section
-    /// 5.11). Throws `Error` on an inconsistent input or specification, on a
-    /// mark or an opening that has waited longer than the limit, on a missing
+    /// `unusable_days` with what was done, and the contract concerned is not
+    /// traded on it (section 5.11). Throws `Error` on an inconsistent input or specification, on a
+    /// mark, an opening or a renewal that has waited longer than the limit, on a missing
     /// final settlement value, and `Cancelled` if asked to stop. The run never
     /// repairs a quote.
     OptionStrategyResult run_option_strategy(const OptionUnderlying &underlying, const OptionChain &chain,
