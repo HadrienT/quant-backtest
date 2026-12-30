@@ -146,6 +146,11 @@ namespace quantBacktest::script
     inline constexpr std::size_t kMaxScriptBytes = 1 << 16;
     inline constexpr std::size_t kMaxDepth = 64;
 
+    /// The deepest evaluation of a signal or a score, in nested expressions,
+    /// counted through the declarations it refers to: they are evaluated one
+    /// inside the other, on the stack.
+    inline constexpr std::size_t kMaxEvaluationDepth = 512;
+
     /// Parses the text of a script (section 3 of
     /// blueprint/wp/B11-strategy-language.md). Never throws on any input.
     ParseResult parse(std::string_view text);

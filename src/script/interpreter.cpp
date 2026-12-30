@@ -291,30 +291,37 @@ namespace quantBacktest::script
             return n.kind == Node::Kind::Call && (n.text == "beta" || n.text == "shrunk_beta" || n.text == "residual_volatility");
         }
 
-        // The names of the factors a node reads, through the signals it names.
-        void factorsRead(const Node &node, const Program &program, const std::string &op, std::set<std::string> &names)
+        // The names of the factors a node reads, through the signals it names,
+        // each of them read once.
+        void factorsRead(const Node &node, const Program &program, const std::string &op, std::set<std::string> &names, std::set<std::string> &visited)
         {
             if (node.kind == Node::Kind::String && (op == "factor" || op == "residual_volatility"))
             {
                 names.insert(node.text);
             }
-            if (node.kind == Node::Kind::Reference)
+            if (node.kind == Node::Kind::Reference && visited.insert(node.text).second)
             {
-                factorsRead(declaredIn(program, node.text), program, "", names);
+                factorsRead(declaredIn(program, node.text), program, "", names, visited);
             }
             if (node.expansion)
             {
-                factorsRead(*node.expansion, program, "", names);
+                factorsRead(*node.expansion, program, "", names, visited);
                 return;
             }
             for (const auto &[name, value] : node.arguments)
             {
-                factorsRead(value, program, node.kind == Node::Kind::Call ? node.text : op, names);
+                factorsRead(value, program, node.kind == Node::Kind::Call ? node.text : op, names, visited);
             }
             for (const Node &item : node.items)
             {
-                factorsRead(item, program, op, names);
+                factorsRead(item, program, op, names, visited);
             }
+        }
+
+        void factorsRead(const Node &node, const Program &program, const std::string &op, std::set<std::string> &names)
+        {
+            std::set<std::string> visited;
+            factorsRead(node, program, op, names, visited);
         }
 
         // The betas of a beta neutrality or of betting against beta, or null.
@@ -487,7 +494,14 @@ namespace quantBacktest::script
                 const Index day = static_cast<Index>(s);
                 if (node.kind == Node::Kind::Reference)
                 {
-                    return reach(declared(node.text), s);
+                    const auto key = std::make_pair(node.text, s);
+                    if (const auto found = reach_.find(key); found != reach_.end())
+                    {
+                        return found->second;
+                    }
+                    const std::int64_t earliest = reach(declared(node.text), s);
+                    reach_.emplace(key, earliest);
+                    return earliest;
                 }
                 if (node.expansion)
                 {
@@ -1221,6 +1235,13 @@ namespace quantBacktest::script
                     {
                         return x.type == Type::Series ? scalar(kNaN) : out;
                     }
+                    // An average inside an average is read once per day, not
+                    // once per day of each window around it.
+                    const auto key = std::make_tuple(&n, s, known);
+                    if (const auto found = averages_.find(key); found != averages_.end())
+                    {
+                        return found->second;
+                    }
                     const auto at = [&](Index k)
                     { return eval(x, k, x.type == Type::Series ? known : k); };
                     Value sum = at(static_cast<Index>(first));
@@ -1239,6 +1260,7 @@ namespace quantBacktest::script
                     {
                         v /= count;
                     }
+                    averages_.emplace(key, sum);
                     return sum;
                 }
                 if (op == "lag")
@@ -1560,6 +1582,8 @@ namespace quantBacktest::script
             // A factor has availability dates.
             bool dated_ = false;
             std::map<std::tuple<std::string, Index, Index>, Value> memo_;
+            std::map<std::tuple<const Node *, Index, Index>, Value> averages_;
+            std::map<std::pair<std::string, std::int64_t>, std::int64_t> reach_;
             std::vector<Real> r_;
         };
 

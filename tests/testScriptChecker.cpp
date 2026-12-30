@@ -686,6 +686,35 @@ namespace quantBacktest::script
         EXPECT_EQ(describe_need({{12, 5}}), "12 months and 5 trading days of data");
     }
 
+    TEST(ScriptChecker, WalksEachDeclarationOnce)
+    {
+        // Every signal reads the one before it twice: the work grows with the
+        // number of declarations, not with the number of paths through them.
+        std::string text = kHead + "signal s0 = total_return()\n";
+        for (int k = 1; k <= 100; ++k)
+        {
+            const std::string before = "s" + std::to_string(k - 1);
+            text += "signal s" + std::to_string(k) + " = lag(" + before + ", 1d) + lag(" + before + ", 1d)\n";
+        }
+        const Program p = programOf(text + "portfolio equal_weight(where=top(s100, 10%), window=21d)\n");
+        ASSERT_EQ(p.signals.size(), 101u);
+        EXPECT_EQ(describe(lookback_of(p.signals.back().expression, p)), "101 trading days");
+        EXPECT_EQ(describe(p.warm_up), "101 trading days");
+    }
+
+    TEST(ScriptChecker, RefusesAChainOfSignalsThatIsTooDeep)
+    {
+        std::string text = kHead + "signal s0 = total_return()\n";
+        for (int k = 1; k <= 1000; ++k)
+        {
+            text += "signal s" + std::to_string(k) + " = -s" + std::to_string(k - 1) + "\n";
+        }
+        const std::string errors = errorsOf(text + "portfolio equal_weight(where=top(s1000, 10%), window=21d)\n");
+        EXPECT_NE(errors.find("goes through too many other signals"), std::string::npos) << errors;
+        // Reported where the limit is met, not again by what refers to it.
+        EXPECT_EQ(errors.find("goes through"), errors.rfind("goes through")) << errors;
+    }
+
     TEST(ScriptChecker, EveryOperatorHasDefaultsThatCheck)
     {
         // Each default of the catalogue is written in the language and goes
