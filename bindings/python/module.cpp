@@ -3565,12 +3565,19 @@ namespace
         return out;
     }
 
+    // Reads no Python object, so the other threads run meanwhile.
+    qs::Validation validated(const std::string &script, const qs::CheckOptions &options)
+    {
+        const py::gil_scoped_release release;
+        return qs::validate(script, options);
+    }
+
     py::dict validateStrategy(const std::string &script, bool allowShort, bool allowBorrowing)
     {
         qs::CheckOptions options;
         options.allow_short = allowShort;
         options.allow_borrowing = allowBorrowing;
-        const qs::Validation v = qs::validate(script, options);
+        const qs::Validation v = validated(script, options);
         py::dict out;
         out["ok"] = v.ok;
         out["errors"] = toErrors(v.errors);
@@ -3595,7 +3602,7 @@ namespace
 #ifdef QB_HAS_HEDGING
     quantBacktest::script::Program checkedOptionScript(const std::string &script)
     {
-        qs::Validation v = qs::validate(script, {});
+        qs::Validation v = validated(script, {});
         if (!v.ok)
         {
             refuse(v.errors);
@@ -3613,7 +3620,7 @@ namespace
         qs::CheckOptions options;
         options.allow_short = allowShort;
         options.allow_borrowing = allowBorrowing;
-        const qs::Validation v = qs::validate(script, options);
+        const qs::Validation v = validated(script, options);
         if (!v.ok)
         {
             refuse(v.errors);
@@ -3915,7 +3922,7 @@ namespace
         qs::CheckOptions options;
         options.allow_short = allowShort;
         options.allow_borrowing = allowBorrowing;
-        qs::Validation v = qs::validate(script, options);
+        qs::Validation v = validated(script, options);
         if (!v.ok)
         {
             refuse(v.errors);

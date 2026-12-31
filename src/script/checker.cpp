@@ -258,21 +258,29 @@ namespace quantBacktest::script
             return {Lookback{}};
         }
 
-        Paths walk(const Node &node, const Program &program)
+        // The paths of the signals and scores already walked, by name: a
+        // declaration is walked once, however many others refer to it.
+        using Walked = std::map<std::string, Paths, std::less<>>;
+
+        Paths walk(const Node &node, const Program &program, Walked &walked)
         {
             if (node.expansion)
             {
-                return walk(*node.expansion, program);
+                return walk(*node.expansion, program, walked);
             }
             if (node.kind == Node::Kind::Reference)
             {
+                if (const auto known = walked.find(node.text); known != walked.end())
+                {
+                    return known->second;
+                }
                 for (const std::vector<Declared> *table : {&program.signals, &program.scores})
                 {
                     for (const Declared &d : *table)
                     {
                         if (d.name == node.text)
                         {
-                            return walk(d.expression, program);
+                            return walked.emplace(d.name, walk(d.expression, program, walked)).first->second;
                         }
                     }
                 }
@@ -281,11 +289,11 @@ namespace quantBacktest::script
             Paths children{Lookback{}};
             for (const auto &[name, value] : node.arguments)
             {
-                add(children, walk(value, program));
+                add(children, walk(value, program, walked));
             }
             for (const Node &item : node.items)
             {
-                add(children, walk(item, program));
+                add(children, walk(item, program, walked));
             }
             // A time series of an expression reads that expression in the
             // past: the lookbacks add up. Anything else reads its arguments
@@ -304,6 +312,31 @@ namespace quantBacktest::script
             }
             add(children, own(node));
             return children;
+        }
+
+        // How deep the evaluation of a node goes, through the signals and the
+        // scores it names, whose own depths are given.
+        std::size_t depthOf(const Node &node, const std::map<std::string, std::size_t> &declared)
+        {
+            std::size_t deepest = 0;
+            if (node.kind == Node::Kind::Reference)
+            {
+                const auto found = declared.find(node.text);
+                deepest = found == declared.end() ? 0 : found->second;
+            }
+            if (node.expansion)
+            {
+                deepest = std::max(deepest, depthOf(*node.expansion, declared));
+            }
+            for (const auto &[name, value] : node.arguments)
+            {
+                deepest = std::max(deepest, depthOf(value, declared));
+            }
+            for (const Node &item : node.items)
+            {
+                deepest = std::max(deepest, depthOf(item, declared));
+            }
+            return deepest + 1;
         }
 
         bool sameText(const std::vector<std::string> &values, const std::string &name)
@@ -546,7 +579,8 @@ namespace quantBacktest::script
                     // which the unscaled portfolio is measured: every path of
                     // the target comes before it, the betas of a neutrality
                     // included.
-                    Paths warm = walk(program.portfolio, program);
+                    Walked walked;
+                    Paths warm = walk(program.portfolio, program, walked);
                     Paths measured{Lookback{}};
                     for (const Node &o : program.overlays)
                     {
@@ -556,7 +590,7 @@ namespace quantBacktest::script
                         }
                         else
                         {
-                            add(warm, walk(o, program));
+                            add(warm, walk(o, program, walked));
                         }
                     }
                     warm = plus(warm, measured);
@@ -610,6 +644,15 @@ namespace quantBacktest::script
                     symbols_[d.name] = {Type::Cross, d.name_at, score, true, true};
                     return;
                 }
+                const std::size_t depth = depthOf(*e, depths_);
+                if (depth > kMaxEvaluationDepth)
+                {
+                    error(d.name_at, "'" + d.name + "' goes through too many other signals: at most " + std::to_string(kMaxEvaluationDepth) +
+                                         " levels, one inside the other");
+                    symbols_[d.name] = {Type::Cross, d.name_at, score, true, true};
+                    return;
+                }
+                depths_[d.name] = depth;
                 symbols_[d.name] = {e->type, d.name_at, score, false};
                 (score ? program.scores : program.signals).push_back({d.name, d.name_at, std::move(*e)});
             }
@@ -1966,6 +2009,7 @@ namespace quantBacktest::script
 
             CheckOptions options_;
             std::map<std::string, Symbol> symbols_;
+            std::map<std::string, std::size_t> depths_;
             std::vector<Diagnostic> errors_;
         };
 
@@ -1973,7 +2017,8 @@ namespace quantBacktest::script
 
     Lookback lookback_of(const Node &node, const Program &program)
     {
-        return bound(walk(node, program));
+        Walked walked;
+        return bound(walk(node, program, walked));
     }
 
     CheckResult check(const Script &script, const CheckOptions &options)

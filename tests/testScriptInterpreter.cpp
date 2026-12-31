@@ -590,6 +590,49 @@ namespace quantBacktest::script
         }
     }
 
+    TEST(ScriptInterpreter, NestedAndSharedExpressionsAreReadOncePerDay)
+    {
+        const testing::SyntheticMarket m = testing::makeMarket(200, 6, 11);
+        const Tables t = makeTables(m, 12);
+        const std::string head = "strategy \"t\"\nuniverse all\nschedule rebalance monthly\n";
+        const std::string tail = "portfolio long_short(a, long=top 50%, window=21d)\n";
+
+        // An average of averages is, bit for bit, the one written level by
+        // level, and costs one window per day and level: read once per path,
+        // this one would take 20^6 evaluations.
+        constexpr int kLevels = 6;
+        std::string nested = "total_return()";
+        std::string named = head + "signal s0 = total_return()\n";
+        for (int k = 1; k <= kLevels; ++k)
+        {
+            nested = "moving_average(" + nested + ", 20d)";
+            named += "signal " + (k == kLevels ? std::string("a") : "s" + std::to_string(k)) + " = moving_average(s" + std::to_string(k - 1) + ", 20d)\n";
+        }
+        const std::vector<Real> values = valuesAt(compiled(scriptFor({nested.c_str(), Type::Cross})), m, t, 199, Type::Cross);
+        EXPECT_FALSE(std::isnan(values[0]));
+        EXPECT_TRUE(identical(values, valuesAt(compiled(named + tail), m, t, 199, Type::Cross)));
+
+        // Signals that each read the one before it twice: 2^60 paths, 61
+        // declarations. The value is 2^60 times the first, and the earliest day
+        // read is the same as with one path.
+        std::string doubled = head + "signal s0 = total_return()\n";
+        for (int k = 1; k <= 60; ++k)
+        {
+            const std::string before = "s" + std::to_string(k - 1);
+            doubled += "signal " + (k == 60 ? std::string("a") : "s" + std::to_string(k)) + " = lag(" + before + ", 1d) + lag(" + before + ", 1d)\n";
+        }
+        const Program p = compiled(doubled + tail);
+        const std::vector<Real> first = valuesAt(compiled(scriptFor({"lag(total_return(), 60d)", Type::Cross})), m, t, 199, Type::Cross);
+        const std::vector<Real> last = valuesAt(p, m, t, 199, Type::Cross);
+        for (Index i = 0; i < m.assets; ++i)
+        {
+            EXPECT_EQ(last[i], std::ldexp(first[i], 60));
+        }
+        const MarketData data = m.data();
+        const EventIndex events(data);
+        EXPECT_EQ(reach(p, "a", MarketView(data, events, 199), t.data()), 199 - 61);
+    }
+
     TEST(ScriptInterpreter, FundamentalsAreReadAsOfTheirFilingDate)
     {
         testing::SyntheticMarket m = testing::makeMarket(30, 2, 1);
