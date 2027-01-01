@@ -550,11 +550,12 @@ namespace quantBacktest
                 const Terms tm = day ? *day : Terms{p.carry * close(), std::exp(-p.rate * tau)};
                 const Contract twin{c.expiry, false, c.strike};
                 const std::optional<Quote> q = quote(twin);
-                // Without a quote, the model at the last volatility of the call;
-                // without one, nothing: the writer's worst case.
-                const Real put = q && q->usable()        ? q->mid()
-                                 : is_missing(p.implied) ? 0.0
-                                                         : modelPrice(twin, tm, tau, p.implied);
+                // Without a usable quote (a bid of 0, common against a call deep in
+                // the money), the put counts for nothing: the writer's worst case. The
+                // implied volatility of the call would not do: an American call that
+                // trades near S - K before a dividend gives parity back, and the put
+                // would then offset the dividend it is weighed against.
+                const Real put = q && q->usable() ? q->mid() : 0.0;
                 if (dividend > put + c.strike * (1.0 - tm.discount))
                     deliver(payoff, OptionEvent::AssignedEarly);
             }

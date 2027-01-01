@@ -1721,7 +1721,8 @@ whether the holder exercises before it.
   cash settlement on the close, which a test checks.
 - **Before an ex-date**, on the last close before it, the call is assigned when the dividend is worth more
   than what the holder gives up: D > P + K (1 - DF), with P the mid of the put of the same strike and DF the
-  discount factor to the expiry. The next call is written on the following close, so the shares do not
+  discount factor to the expiry. A put without a usable quote counts for nothing, which is the writer's worst
+  case: the implied volatility of the call would only give parity back. The next call is written on the following close, so the shares do not
   collect that dividend.
 - **Put-call parity becomes two bounds**, S - PV(D) - K <= C - P <= S - K DF. A quote is suspect when it is
   outside them by more than the two half-spreads.

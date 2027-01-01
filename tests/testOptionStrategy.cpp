@@ -948,10 +948,14 @@ TEST(OptionStrategy, ACallIsAssignedBeforeADividendWorthMoreThanItsTimeValue)
     EXPECT_NEAR(r.equity.back() - spec.initial_equity,
                 r.premiums + r.settlements + r.interest + r.open_value + r.underlying_moves + r.dividends - r.costs, 1e-6);
 
-    // Without the put's quote, the model gives it.
+    // Without the put's quote, it counts for nothing: only the interest on the
+    // strike is left against the dividend.
     m.drop(first.expiry, false, first.strike, {m.dates[t]});
+    const Real interest = first.strike * (1.0 - discount);
+    ASSERT_LT(interest * 1.01, threshold * 0.99);
+    m.dividend[t + 1] = interest * 1.01;
     EXPECT_EQ(entries(runOn(m, spec), OptionEvent::AssignedEarly).size(), 1u);
-    m.dividend[t + 1] = threshold * 0.99;
+    m.dividend[t + 1] = interest * 0.99;
     EXPECT_TRUE(entries(runOn(m, spec), OptionEvent::AssignedEarly).empty());
 
     // Out of the money, or European: never.
@@ -962,6 +966,40 @@ TEST(OptionStrategy, ACallIsAssignedBeforeADividendWorthMoreThanItsTimeValue)
     EXPECT_TRUE(entries(runOn(m, high), OptionEvent::AssignedEarly).empty());
     spec.settlement = OptionSettlement::CashPm;
     EXPECT_TRUE(entries(runOn(m, spec), OptionEvent::AssignedEarly).empty());
+}
+
+// A call deep in the money the day before an ex-date trades near S - K, above
+// its European value on the forward net of the dividend, and its put has no
+// bid. It is assigned, whether the put is bid at a cent or at nothing.
+TEST(OptionStrategy, ADeepCallIsAssignedWhetherOrNotItsPutHasABid)
+{
+    SyntheticChain m = makeChain();
+    m.dividend.assign(m.dates.size(), 0.0);
+    OptionStrategySpec spec = buyWrite();
+    spec.settlement = OptionSettlement::Physical;
+    spec.strike_rule = StrikeRule::Moneyness;
+    spec.strike_value = 0.8;
+    const auto first = entries(runOn(m, spec), OptionEvent::Opened).front();
+    const std::size_t t = 14;
+    const Real dividend = 0.01 * m.close[t];
+    m.dividend[t + 1] = dividend;
+    const Real intrinsic = m.close[t] - first.strike;
+    for (std::size_t r = 0; r < m.tdate.size(); ++r)
+        if (m.texpiry[r] == first.expiry && m.tdate[r] <= m.dates[t])
+            m.tforward[r] -= dividend / m.tdiscount[r];
+    for (const Real bid : {0.01, 0.0})
+    {
+        SCOPED_TRACE(bid);
+        for (std::size_t r = 0; r < m.qdate.size(); ++r)
+            if (m.qexpiry[r] == first.expiry && m.qstrike[r] == first.strike && m.qdate[r] == m.dates[t])
+            {
+                m.qbid[r] = m.qcall[r] ? intrinsic + 0.01 : bid;
+                m.qask[r] = m.qcall[r] ? intrinsic + 0.03 : 0.02;
+            }
+        const auto early = entries(runOn(m, spec), OptionEvent::AssignedEarly);
+        ASSERT_EQ(early.size(), 1u);
+        EXPECT_EQ(early[0].date, m.dates[t]);
+    }
 }
 
 // An American put is worth more than parity says: that is not a bad quote.
