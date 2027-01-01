@@ -1744,6 +1744,11 @@ tables are a fixed cost (1.4 s of one thread by default, 9 s in the steep world)
 paths.
 
 **Limits.**
+- Gass et al. (read in the preprint arXiv 1505.04648v2, July 2016) prove that the interpolation converges
+  exponentially in the degree on one rectangle, where the price extends analytically around it (Theorem 2.2);
+  their affine case asks for a decay of the characteristic function (Corollary 3.9), and their Heston model
+  satisfies the Feller condition (4.18). The cuts, the stop on the last coefficients, the bands that start at
+  no variance and the worlds far from the Feller condition are not in the paper: the tests support them.
 - The last coefficients estimate the error of a table and do not bound it. The tests hold a table to 1e-8
   for a strike of 100 against the series, which is what the series is held to.
 - An option with almost no time value turns a price into an implied volatility with a large factor: that is
