@@ -1698,3 +1698,46 @@ did not answer: what to charge a client for the risk that the hedge leaves, and 
 - *Charging λ times the standard deviation*: the same difficulty with λ, and it treats gains as losses.
 - *Rebalancing bands* instead of dates (Whalley and Wilmott 1997): cheaper for a given risk, and a change
   of strategy, not of the way it is read.
+
+## ADR-034 — Covered calls on a stock: American options settled by delivery
+
+**Status.** Proposed (2027-01-01), for a covered call on a stock asked for on the backtest page of
+`quant-modeling`. Changes `docs/contract.md`: `option_strategy` takes the settlement `physical`, and its
+journal has the events `assigned` and `assigned_early`. Nothing changes for `cash_am` and `cash_pm`. It
+delivers the covered-call part of lot 5 of B18 (§5.8), whose open question was the rule of early assignment.
+
+**Context.** Every listed option on a stock or an ETF is American and settled by delivery. The engine ran
+European, cash-settled index options only, so the most common option strategy of a private investor (hold a
+stock, write a call on it each month) could not be run. Two things are missing: what happens at expiry, and
+whether the holder exercises before it.
+
+**Decision.**
+- **Written calls covered by the shares, nothing else.** A long option, or a written put, needs an exercise
+  policy or an early-exercise premium at each mark. A written call on a held stock needs neither: the writer
+  decides nothing, and the holder has a reason to exercise early only right before an ex-dividend date
+  (Merton 1973).
+- **At expiry**, a call in the money at the close is assigned: the shares leave at the strike. The next call
+  is written at the same close, as for the index, which buys the shares back. In cash, this is exactly the
+  cash settlement on the close, which a test checks.
+- **Before an ex-date**, on the last close before it, the call is assigned when the dividend is worth more
+  than what the holder gives up: D > P + K (1 - DF), with P the mid of the put of the same strike and DF the
+  discount factor to the expiry. The next call is written on the following close, so the shares do not
+  collect that dividend.
+- **Put-call parity becomes two bounds**, S - PV(D) - K <= C - P <= S - K DF. A quote is suspect when it is
+  outside them by more than the two half-spreads.
+
+**Limits.**
+- The rule is the best choice of the holder. Some holders do not exercise, and the writer then keeps the
+  dividend: the run is the writer's worst case on that point.
+- Only the next dividend before the expiry is weighed.
+- The implied volatilities and the marks of a day without a quote come from Black-76 on the forward, and ignore the
+  early-exercise premium, which for a call exists only when a dividend falls before the expiry.
+- A split changes the terms of a contract: the caller must not give a window that holds one.
+- Shares are bought and delivered without commission or spread, as on the index.
+
+**Set aside.**
+- *Treat the option as European and settled in cash*: simpler, and it gives the writer dividends that the
+  holder of an in-the-money call takes.
+- *A binomial tree at each mark*: needed for puts and long calls. It belongs with the lot that opens them.
+- *Random assignment in proportion to the open interest*: the Options Clearing Corporation does assign at
+  random, but the share of holders who forget to exercise would be one more number to assume.

@@ -16,7 +16,8 @@ namespace quantBacktest
 
     // A strategy on listed options over historical chains (B18, lot 1;
     // blueprint/wp/B18-option-strategies.md, sections 5 and 6, and ADR-017).
-    // One root of European, cash-settled index options is traded at the close:
+    // One root of European, cash-settled index options, or of American options
+    // on a stock or an ETF (calls written on shares held; ADR-034), is traded at the close:
     // contracts are chosen by a declared rule, filled at a declared fraction of
     // the quoted half-spread, held in whole contracts times the multiplier,
     // marked every day and settled in cash at expiry. Only this module
@@ -26,10 +27,15 @@ namespace quantBacktest
     /// How an expiry pays: from the final settlement value of the expiry
     /// (the special opening quotation, SET, of the AM-settled SPX monthlies),
     /// or from the close of the underlying on the expiry date (PM-settled).
+    /// `Physical`: American options on a stock or an ETF, settled by delivery of
+    /// the shares (ADR-034). A call in the money at the close of its expiry is
+    /// exercised, and one may be exercised on the last close before an ex-date.
+    /// Only written calls covered by the shares run.
     enum class OptionSettlement
     {
         CashAm,
         CashPm,
+        Physical,
     };
 
     /// The quotes of one root, columnar, one row per (date, contract), in the
@@ -198,17 +204,24 @@ namespace quantBacktest
         Closed,
         /// Not filled: the contract had no usable quote at the close.
         RejectedNoQuote,
-        /// Expired and settled in cash.
+        /// Expired and settled in cash, or expired worthless.
         Settled,
-        /// Units of the underlying bought or sold at its close, to cover calls.
+        /// Units of the underlying bought or sold at its close, to cover calls,
+        /// or delivered at the strike of the calls assigned that day.
         UnderlyingTraded,
+        /// `OptionSettlement::Physical`: exercised at expiry, the shares delivered
+        /// at the strike.
+        Assigned,
+        /// The same before expiry, on the last close before an ex-date.
+        AssignedEarly,
     };
 
     struct OptionJournalEntry
     {
         Date date = 0;
         /// The contract; meaningless on an `UnderlyingTraded` line, whose
-        /// quantity is in units of the underlying and whose price is the close.
+        /// quantity is in units of the underlying and whose price is the close, or the
+        /// strike for shares delivered.
         Date expiry = 0;
         bool is_call = false;
         Real strike = 0.0;

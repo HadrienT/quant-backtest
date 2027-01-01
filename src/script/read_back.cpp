@@ -742,7 +742,7 @@ namespace quantBacktest::script
             std::vector<std::string> optionLines(const OptionLines &o, std::vector<std::string> lines)
             {
                 lines.push_back("Underlying: the listed options of the root \"" + o.underlying +
-                                "\", European and settled in cash at expiry, held in whole contracts.");
+                                "\", held in whole contracts; the run says how they are exercised and settled.");
                 const Node &c = o.contract;
                 const std::string contract = c.text == "straddle" ? "a straddle (a put and a call of the same expiry and strike)" : "a " + c.text;
                 const std::string days = plain(c.argument("days").number) + " calendar day" + (c.argument("days").number == 1.0 ? "" : "s");
@@ -809,7 +809,8 @@ namespace quantBacktest::script
                 {
                     if (cost.text == "fill")
                     {
-                        lines.push_back("Fills at the close: the mid plus " + w(cost, "half_spread") +
+                        // Always in percent: "50 bp of the half-spread" reads as a cost of 50 bp.
+                        lines.push_back("Fills at the close: the mid plus " + plain(100.0 * cost.argument("half_spread").number) + "%" +
                                         " of the quoted half-spread on a purchase, minus it on a sale; no fill without a usable quote.");
                     }
                 }
