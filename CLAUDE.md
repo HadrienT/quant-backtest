@@ -129,7 +129,9 @@ the half-spread, collateral, cash settlement, parity checks); lot 2 gives the sc
 (`underlying`, `options`, `size`, `hedge`, `costs fill`), which `run_strategy` refuses and
 `option_strategy(script=...)` runs; lot 3 (§6) adds the covered call (`size covered`) and the size rule of the
 Cboe PUT index, and `scripts/cboe_benchmark.py`, which measures both against PUT and BXM
-(results on the real chains: §6.4; thresholds on the tracking error, a regression guard: §6.5).
+(results on the real chains: §6.4; thresholds on the tracking error, a regression guard: §6.5); the first part
+of lot 5 (§7, ADR-034, proposed) runs covered calls on a stock or an ETF: settlement `physical`, shares delivered at the
+strike, early assignment before a dividend worth more than the time value.
 
 The accounting engine can sell short (`allow_short`, with a provided borrow rate), round to whole
 lots (`whole_shares`) and charge a square-root market impact. **B17 is delivered** (ADR-021): with

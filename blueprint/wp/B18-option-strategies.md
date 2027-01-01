@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | In progress: design accepted on 2026-12-21 (section 5); lots 1 and 2 delivered (`option_strategy()` from a specification or a script); lot 3 is written and compared with the indices on the real chains (§6.4), within the thresholds set on 2026-12-29 (§6.5); lot 4 is to do (§5.8) |
+| **Status** | In progress: design accepted on 2026-12-21 (section 5); lots 1 and 2 delivered (`option_strategy()` from a specification or a script); lot 3 is written and compared with the indices on the real chains (§6.4), within the thresholds set on 2026-12-29 (§6.5); lot 4 is to do (§5.8); of lot 5, covered calls on a stock or an ETF are delivered (§7, ADR-034) |
 | **Depends on** | B6 (delivered), B10 (expiries, multipliers); option chains in Postgres (`data-ingest`); references of AgenticEnv#118 |
 | **Decision** | [ADR-017](../decisions.md#adr-017--listed-option-strategies-live-in-hedging) |
 | **Continues** | #15 ("Hedging backtest: what B6 leaves out", historical surfaces) |
@@ -191,7 +191,7 @@ violations, refused fills.
 | 2 | Script lines of §5.6, checker, read back, catalogue, golden report | lot 1 |
 | 3 | Put-write and buy-write against PUT and BXM: tracking error measured, then a threshold set | data-ingest#51 part 2 (forwards), PUT and BXM levels (data-ingest#110), the Cboe methodologies and Whaley (2002) in the knowledge base (AgenticEnv#118) |
 | 4 | Delta-hedged options, straddles; the sign test in the simulated world of B6; the real-data figure in the report | lot 2; data-ingest#51 part 2; Coval & Shumway (2001) in the knowledge base for the zero-beta straddle |
-| 5 | ETF options: American exercise, physical delivery, the declared assignment rule | lot 4; a decision on early assignment |
+| 5 | ETF and stock options: American exercise, physical delivery, the declared assignment rule (covered calls delivered: §7) | lot 4; a decision on early assignment |
 
 quant-modeling then reads the chain, the forwards and the settlements for the API (an issue there
 after lot 2).
@@ -209,7 +209,7 @@ vol is enough while the book holds a few liquid contracts) are out as well.
 1. ADR-017 is accepted with the split of §5.2 (core parses, `hedging/` executes).
 2. The fill fraction has no default: the script declares it, while Muravyev & Pearson (2020) is not
    in the knowledge base.
-3. Lots 1 to 4 cover European cash-settled index options only; ETFs come in lot 5.
+3. Lots 1 to 4 cover European cash-settled index options only; ETFs come in lot 5 (opened to covered calls on 2027-01-01: §7).
 4. A model mark may be at most 5 trading days old by default; the limit is declared and printed.
 
 ### 5.11 A day whose data cannot be used (ADR-031)
@@ -347,3 +347,16 @@ and exits with 1 when one does not.
 It was chosen with the results in view. It guards against a regression of the engine or of the data; it
 does not validate the engine. Only roll periods from 2027 on can do that, read apart from those used
 here.
+
+## 7. Lot 5, first part: covered calls on a stock or an ETF (ADR-034)
+
+`facts={"settlement": "physical"}` says that the options are American and settled by delivery. A script does
+not change: `underlying MSFT`, `options short call(...)`, `size covered(100%)`. Anything but a covered short
+call is refused. The rules of assignment, the parity bounds and the limits are in ADR-034.
+
+What is tested: delivering the shares and buying them back at the same close is a cash settlement, to the
+cent; a call is assigned before a dividend worth more than its time value, and not before a smaller one;
+American quotes are held against the two parity bounds; a put or a long call is refused.
+
+**Left for the rest of lot 5**: written puts (assignment before expiry, the shares then held), long options
+(an exercise policy), and the early-exercise premium in the marks.

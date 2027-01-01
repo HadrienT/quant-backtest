@@ -2454,7 +2454,7 @@ namespace
     //        "strike": {"rule": "atm" | "atm_below" | "atm_above" | "moneyness" | "delta", "value", "within"},
     //        "size": {"rule": "collateral" | "notional" | "contracts", "value"},
     //        "roll": {"rule": "at_expiry"} | {"rule": "every", "days"},
-    //        "half_spread_fraction", "multiplier", "settlement": "cash_am" | "cash_pm",
+    //        "half_spread_fraction", "multiplier", "settlement": "cash_am" | "cash_pm" | "physical",
     //        "max_model_mark_age", "max_expiry_days", "max_abs_log_moneyness", "initial_equity", "name"}
     qb::OptionStrategySpec optionSpec(const py::dict &spec)
     {
@@ -2511,7 +2511,7 @@ namespace
         if (spec.contains("settlement"))
         {
             s.settlement = choose<qb::OptionSettlement>(text(spec, "settlement", "spec"), "settlement",
-                                                        {{"cash_am", qb::OptionSettlement::CashAm}, {"cash_pm", qb::OptionSettlement::CashPm}});
+                                                        {{"cash_am", qb::OptionSettlement::CashAm}, {"cash_pm", qb::OptionSettlement::CashPm}, {"physical", qb::OptionSettlement::Physical}});
         }
         if (spec.contains("max_model_mark_age"))
         {
@@ -2553,7 +2553,7 @@ namespace
         if (facts.contains("settlement"))
         {
             s.settlement = choose<qb::OptionSettlement>(text(facts, "settlement", "facts"), "settlement",
-                                                        {{"cash_am", qb::OptionSettlement::CashAm}, {"cash_pm", qb::OptionSettlement::CashPm}});
+                                                        {{"cash_am", qb::OptionSettlement::CashAm}, {"cash_pm", qb::OptionSettlement::CashPm}, {"physical", qb::OptionSettlement::Physical}});
         }
         if (facts.contains("max_model_mark_age"))
         {
@@ -4885,7 +4885,8 @@ PYBIND11_MODULE(quantbacktest, m)
           py::kw_only(),
           py::arg("spec") = py::none(), py::arg("script") = py::none(), py::arg("facts") = py::none(),
           py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
-          "A strategy on one root of European, cash-settled index options (B18).\n\n"
+          "A strategy on one root of European, cash-settled index options, or of calls written on a\n"
+          "stock or an ETF held (facts settlement='physical': American, settled by delivery) (B18).\n\n"
           "Give either `script`, a strategy script over options (underlying, schedule roll ...,\n"
           "options long|short put|call(...), size ..., costs fill(...)), with `facts` for what the\n"
           "data says (multiplier, settlement, max_model_mark_age, max_expiry_days,\n"
