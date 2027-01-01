@@ -882,6 +882,163 @@ TEST(OptionStrategy, ARollBeforeExpiryKeepsTheCallsCovered)
     EXPECT_DOUBLE_EQ(r.underlying_quantity.back(), -entries(r, OptionEvent::Opened).back().quantity * spec.multiplier);
 }
 
+// Calls on a stock (ADR-034). Delivering the shares at K and buying as many back
+// at the same close S costs S - K a share: what the cash settlement pays.
+TEST(OptionStrategy, SharesDeliveredAtTheStrikeAndBoughtBackAreACashSettlement)
+{
+    SyntheticChain m = makeChain();
+    m.dividend.assign(m.dates.size(), 0.0);
+    OptionStrategySpec cash = buyWrite();
+    cash.settlement = OptionSettlement::CashPm;
+    OptionStrategySpec delivery = buyWrite();
+    delivery.settlement = OptionSettlement::Physical;
+    const OptionStrategyResult a = runOn(m, cash);
+    const OptionStrategyResult b = runOn(m, delivery);
+    for (std::size_t t = 0; t < a.dates.size(); ++t)
+        EXPECT_NEAR(a.equity[t], b.equity[t], 1e-6);
+    const auto assigned = entries(b, OptionEvent::Assigned);
+    ASSERT_FALSE(assigned.empty());
+    EXPECT_EQ(assigned.size() + entries(b, OptionEvent::Settled).size(), entries(a, OptionEvent::Settled).size());
+    for (const auto &e : entries(b, OptionEvent::Settled))
+        EXPECT_EQ(e.price, 0.0); // the others expire worthless
+    for (std::size_t i = 0; i < b.journal.size(); ++i)
+        if (b.journal[i].event == OptionEvent::Assigned)
+        {
+            const OptionJournalEntry &out = b.journal.at(i + 1);
+            EXPECT_EQ(out.event, OptionEvent::UnderlyingTraded);
+            EXPECT_EQ(out.quantity, b.journal[i].quantity * delivery.multiplier);
+            EXPECT_EQ(out.price, b.journal[i].strike);
+        }
+    EXPECT_NE(b.conventions.find("settled by delivery of the shares"), std::string::npos);
+}
+
+// The rule at its threshold: D > P + K (1 - DF), P the put of the strike.
+TEST(OptionStrategy, ACallIsAssignedBeforeADividendWorthMoreThanItsTimeValue)
+{
+    SyntheticChain m = makeChain();
+    m.dividend.assign(m.dates.size(), 0.0);
+    OptionStrategySpec spec = buyWrite();
+    spec.settlement = OptionSettlement::Physical;
+    const auto first = entries(runOn(m, spec), OptionEvent::Opened).front();
+    const std::size_t t = 14; // the spot is near its high, the call well in the money
+    ASSERT_GT(m.close[t], first.strike);
+    const Real ttm = (first.expiry - m.dates[t]) / 365.0;
+    const Real discount = std::exp(-kRate * ttm);
+    const Real call = quantModeling::black76_call_price(m.close[t] / discount, first.strike, ttm, kVol, discount);
+    const Real threshold = call - (m.close[t] - first.strike); // P + K (1 - DF), by parity
+
+    m.dividend[t + 1] = threshold * 0.99;
+    const OptionStrategyResult kept = runOn(m, spec);
+    EXPECT_TRUE(entries(kept, OptionEvent::AssignedEarly).empty());
+    EXPECT_GT(kept.dividends, 0.0);
+
+    m.dividend[t + 1] = threshold * 1.01;
+    const OptionStrategyResult r = runOn(m, spec);
+    const auto early = entries(r, OptionEvent::AssignedEarly);
+    ASSERT_EQ(early.size(), 1u);
+    EXPECT_EQ(early[0].date, m.dates[t]);
+    EXPECT_DOUBLE_EQ(early[0].price, m.close[t] - first.strike);
+    // The shares are gone before the ex-date, so is the dividend; the next
+    // call is written on the following close.
+    EXPECT_EQ(r.underlying_quantity[t], 0.0);
+    EXPECT_EQ(r.options_value[t], 0.0);
+    EXPECT_EQ(r.dividends, 0.0);
+    EXPECT_EQ(entries(r, OptionEvent::Opened).at(1).date, m.dates[t + 1]);
+    EXPECT_GT(r.underlying_quantity[t + 1], 0.0);
+    EXPECT_NEAR(r.equity.back() - spec.initial_equity,
+                r.premiums + r.settlements + r.interest + r.open_value + r.underlying_moves + r.dividends - r.costs, 1e-6);
+
+    // Without the put's quote, it counts for nothing: only the interest on the
+    // strike is left against the dividend.
+    m.drop(first.expiry, false, first.strike, {m.dates[t]});
+    const Real interest = first.strike * (1.0 - discount);
+    ASSERT_LT(interest * 1.01, threshold * 0.99);
+    m.dividend[t + 1] = interest * 1.01;
+    EXPECT_EQ(entries(runOn(m, spec), OptionEvent::AssignedEarly).size(), 1u);
+    m.dividend[t + 1] = interest * 0.99;
+    EXPECT_TRUE(entries(runOn(m, spec), OptionEvent::AssignedEarly).empty());
+
+    // Out of the money, or European: never.
+    m.dividend[t + 1] = 50.0;
+    OptionStrategySpec high = spec;
+    high.strike_rule = StrikeRule::Moneyness;
+    high.strike_value = 1.25;
+    EXPECT_TRUE(entries(runOn(m, high), OptionEvent::AssignedEarly).empty());
+    spec.settlement = OptionSettlement::CashPm;
+    EXPECT_TRUE(entries(runOn(m, spec), OptionEvent::AssignedEarly).empty());
+}
+
+// A call deep in the money the day before an ex-date trades near S - K, above
+// its European value on the forward net of the dividend, and its put has no
+// bid. It is assigned, whether the put is bid at a cent or at nothing.
+TEST(OptionStrategy, ADeepCallIsAssignedWhetherOrNotItsPutHasABid)
+{
+    SyntheticChain m = makeChain();
+    m.dividend.assign(m.dates.size(), 0.0);
+    OptionStrategySpec spec = buyWrite();
+    spec.settlement = OptionSettlement::Physical;
+    spec.strike_rule = StrikeRule::Moneyness;
+    spec.strike_value = 0.8;
+    const auto first = entries(runOn(m, spec), OptionEvent::Opened).front();
+    const std::size_t t = 14;
+    const Real dividend = 0.01 * m.close[t];
+    m.dividend[t + 1] = dividend;
+    const Real intrinsic = m.close[t] - first.strike;
+    for (std::size_t r = 0; r < m.tdate.size(); ++r)
+        if (m.texpiry[r] == first.expiry && m.tdate[r] <= m.dates[t])
+            m.tforward[r] -= dividend / m.tdiscount[r];
+    for (const Real bid : {0.01, 0.0})
+    {
+        SCOPED_TRACE(bid);
+        for (std::size_t r = 0; r < m.qdate.size(); ++r)
+            if (m.qexpiry[r] == first.expiry && m.qstrike[r] == first.strike && m.qdate[r] == m.dates[t])
+            {
+                m.qbid[r] = m.qcall[r] ? intrinsic + 0.01 : bid;
+                m.qask[r] = m.qcall[r] ? intrinsic + 0.03 : 0.02;
+            }
+        const auto early = entries(runOn(m, spec), OptionEvent::AssignedEarly);
+        ASSERT_EQ(early.size(), 1u);
+        EXPECT_EQ(early[0].date, m.dates[t]);
+    }
+}
+
+// An American put is worth more than parity says: that is not a bad quote.
+TEST(OptionStrategy, AmericanQuotesAreHeldAgainstTheTwoBoundsOfParity)
+{
+    SyntheticChain m = makeChain(20);
+    OptionStrategySpec spec = buyWrite();
+    const auto first = entries(runOn(m, spec), OptionEvent::Opened).front();
+    auto raisePut = [&](SyntheticChain chain, Real by)
+    {
+        for (std::size_t r = 0; r < chain.qdate.size(); ++r)
+            if (chain.qexpiry[r] == first.expiry && chain.qcall[r] == 0 && chain.qstrike[r] == first.strike && chain.qdate[r] == m.dates[3])
+            {
+                chain.qbid[r] = 0.5 * (chain.qbid[r] + chain.qask[r]) + by - 1e-3;
+                chain.qask[r] = chain.qbid[r] + 2e-3;
+            }
+            else if (chain.qexpiry[r] == first.expiry && chain.qcall[r] == 1 && chain.qstrike[r] == first.strike && chain.qdate[r] == m.dates[3])
+            {
+                chain.qbid[r] = 0.5 * (chain.qbid[r] + chain.qask[r]) - 1e-3;
+                chain.qask[r] = chain.qbid[r] + 2e-3;
+            }
+        return chain;
+    };
+    const Real width = first.strike * (1.0 - std::exp(-kRate * (first.expiry - m.dates[3]) / 365.0));
+    EXPECT_EQ(runOn(raisePut(m, 0.9 * width), spec).unusable_days.size(), 1u);
+    spec.settlement = OptionSettlement::Physical;
+    EXPECT_TRUE(runOn(raisePut(m, 0.9 * width), spec).unusable_days.empty());
+    const OptionStrategyResult beyond = runOn(raisePut(m, 1.2 * width), spec);
+    ASSERT_EQ(beyond.unusable_days.size(), 1u);
+    EXPECT_EQ(beyond.unusable_days[0].reason, UnusableReason::ParityGap);
+}
+
+TEST(OptionStrategy, DeliveryRunsForCoveredCallsOnly)
+{
+    OptionStrategySpec put = putWrite();
+    put.settlement = OptionSettlement::Physical;
+    EXPECT_THROW(runOn(makeChain(10), put), Error);
+}
+
 TEST(OptionStrategy, AScriptSaysTheSameSpecificationAsTheCode)
 {
     const std::string text = "strategy \"put-write\"\n"

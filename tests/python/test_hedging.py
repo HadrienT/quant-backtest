@@ -545,3 +545,74 @@ def test_a_wrong_side_grid_or_tail_is_refused_by_name(change, message):
             seed=3,
             **change,
         )
+
+
+BATCH = dict(
+    strike=100.0, maturity=0.5, paths=300, seed=7, side="seller", cost_rate=5e-4
+)
+
+
+def assert_same_run(together, alone, tolerance=1e-6):
+    assert set(together) == set(alone)
+    np.testing.assert_allclose(together["pnl"], alone["pnl"], rtol=0, atol=tolerance)
+    for key in ("mean", "standard_deviation", "costs"):
+        assert together[key]["value"] == pytest.approx(
+            alone[key]["value"], abs=tolerance
+        )
+        assert together[key]["convention"] == alone[key]["convention"]
+
+
+def test_hedges_run_together_are_those_run_alone():
+    option = {
+        "hedging_options": [{"strike": 100.0, "maturity": 1.0, "is_call": True}],
+        "neutralize": ["vega"],
+        "max_option_position": 5.0,
+        "option_cost_rate": 0.005,
+    }
+    runs = [
+        {"hedge": "black_scholes_fixed", "hedge_volatility": 0.2, "rebalances": 20},
+        {"hedge": "true_model", "rebalances": 20},
+        {"hedge": "black_scholes_implied", "rebalances": 20, **option},
+        {"hedge": "black_scholes_implied", "rebalances": 5},
+        {"hedge": "black_scholes_implied", "rebalances": 40},
+    ]
+    together = qb.hedging_backtests(HESTON, runs=runs, path_steps=40, **BATCH)
+    assert set(together) == {"results", "coefficients"}
+    assert together["coefficients"] is None
+    for run, result in zip(runs, together["results"], strict=True):
+        assert_same_run(
+            result, qb.hedging_backtest(HESTON, path_steps=40, **BATCH, **run)
+        )
+
+
+def test_a_batch_estimates_the_minimum_variance_delta():
+    run = {"hedge": "minimum_variance", "rebalances": 20}
+    together = qb.hedging_backtests(
+        HESTON, runs=[run], fit={"seed": 1000, "rebalances": 20}, **BATCH
+    )
+    alone = qb.fit_minimum_variance_delta(
+        HESTON, strike=100.0, maturity=0.5, rebalances=20, paths=300, seed=1000
+    )
+    assert together["coefficients"] == pytest.approx(alone, abs=1e-7)
+    assert_same_run(
+        together["results"][0],
+        qb.hedging_backtest(HESTON, coefficients=alone, **BATCH, **run),
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"runs": []}, "run"),
+        ({"runs": [{"rebalances": 20}]}, "hedge"),
+        ({"runs": [{"hedge": "true_model"}]}, "rebalances"),
+        ({"runs": [{"hedge": "true_model", "rebalances": 20, "sed": 1}]}, "sed"),
+        ({"runs": [{"hedge": "minimum_variance", "rebalances": 20}]}, "coefficients"),
+        ({"fit": {"seed": 1}}, "rebalances"),
+        ({"fit": {"seed": 7, "rebalances": 20}}, "seed"),
+    ],
+)
+def test_an_incomplete_batch_is_refused_by_name(change, message):
+    arguments = {"runs": [{"hedge": "true_model", "rebalances": 20}], **BATCH, **change}
+    with pytest.raises((ValueError, TypeError), match=message):
+        qb.hedging_backtests(HESTON, **arguments)

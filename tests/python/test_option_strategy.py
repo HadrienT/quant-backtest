@@ -249,6 +249,31 @@ def test_a_covered_call_adds_up_with_its_underlying_and_dividends():
     np.testing.assert_array_equal(by_spec["equity"], result["equity"])
 
 
+def test_calls_on_a_stock_are_assigned_and_the_shares_delivered():
+    underlying, chain, terms, _ = _market()
+    underlying["dividend"] = np.zeros(len(underlying["dates"]))
+    result = qb.option_strategy(
+        underlying,
+        chain,
+        terms,
+        script=BUY_WRITE_SCRIPT,
+        facts={"settlement": "physical"},
+    )
+    journal = result["journal"]
+    assert "settled by delivery of the shares" in result["conventions"]
+    at = journal["event"].index("assigned")
+    assert journal["event"][at + 1] == "underlying_traded"
+    assert journal["price"][at + 1] == journal["strike"][at]
+    with pytest.raises(qb.Error, match="covered by the shares only"):
+        qb.option_strategy(
+            underlying,
+            chain,
+            terms,
+            script=PUT_WRITE_SCRIPT,
+            facts={"settlement": "physical"},
+        )
+
+
 def test_the_script_tools_read_a_script_over_options():
     checked = qb.validate_strategy(PUT_WRITE_SCRIPT)
     assert checked["ok"], checked

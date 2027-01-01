@@ -183,6 +183,9 @@ namespace quantBacktest
                 throw Error("a short call is covered by the underlying: size it with the rule 'covered'");
             if (spec.size_rule == SizeRule::Covered && !shortCall)
                 throw Error("covered sizing is for short calls only");
+            if (spec.settlement == OptionSettlement::Physical && !shortCall)
+                throw Error("options settled by delivery run for written calls covered by the shares only: early exercise is not "
+                            "modelled for the others");
             if (spec.size_rule == SizeRule::Covered && u.dividend.empty())
                 throw Error("a covered call holds the underlying: give its dividends, one value per date (zeros if it pays none)");
             if ((spec.size_rule == SizeRule::Collateral || spec.size_rule == SizeRule::CollateralWithPremium) && !shortPut)
@@ -214,9 +217,19 @@ namespace quantBacktest
 
         std::string conventions(const OptionStrategySpec &spec, bool hasRate)
         {
-            std::string c = "options: European, settled in cash at expiry from ";
-            c += spec.settlement == OptionSettlement::CashAm ? "the final settlement value of the expiry (AM)"
-                                                             : "the close of the underlying on the expiry date (PM)";
+            const bool physical = spec.settlement == OptionSettlement::Physical;
+            std::string c;
+            if (physical)
+                c = "options: American, settled by delivery of the shares; a call in the money at the close of its expiry is assigned, its "
+                    "shares leaving at the strike; before expiry, a call is assigned on the last close before an ex-date when the "
+                    "dividend is worth more than the put of the same strike plus the interest on the strike to the expiry "
+                    "(its holder's best choice, not what every holder does), and the next call is then written on the following close";
+            else
+            {
+                c = "options: European, settled in cash at expiry from ";
+                c += spec.settlement == OptionSettlement::CashAm ? "the final settlement value of the expiry (AM)"
+                                                                 : "the close of the underlying on the expiry date (PM)";
+            }
             c += "; multiplier " + number(spec.multiplier);
             c += "; decision and fills at the close, at the mid plus " + number(100.0 * spec.half_spread_fraction) +
                  "% of the quoted half-spread on a purchase, minus it on a sale; no fill without a usable quote (bid > 0, ask >= bid)";
@@ -224,7 +237,10 @@ namespace quantBacktest
                  "day's forward and discount, that volatility being at most " +
                  std::to_string(spec.max_model_mark_age) + " trading days old";
             c += "; a quote whose ask is below its bid is not usable";
-            c += "; put-call parity checked on every held or chosen strike, within the sum of the two half-spreads";
+            c += physical ? "; put-call parity checked on every held or chosen strike as the two bounds it gives American options, S - PV(D) - K "
+                            "<= C - P <= S - K DF, beyond the sum of the two half-spreads; implied volatilities and model marks ignore early "
+                            "exercise"
+                          : "; put-call parity checked on every held or chosen strike, within the sum of the two half-spreads";
             c += "; the run lists every day whose data could not be used: a quote beyond parity gives way to the model, unless "
                  "parity fails on most strikes of the expiry, the forward being then the suspect; the mark is the mid without a "
                  "forward to check it, and without a quote either the model at the last implied volatility, on a forward that follows the close of the index, or "
@@ -308,6 +324,7 @@ namespace quantBacktest
                     if (position_)
                         mark();
                     trade();
+                    assignBeforeDividend();
                     record();
                     control_.report(static_cast<double>(t + 1) / static_cast<double>(u_.dates.size()));
                 }
@@ -474,12 +491,73 @@ namespace quantBacktest
                     level = close();
                 }
                 const Real payoff = c.is_call ? std::max(level - c.strike, 0.0) : std::max(c.strike - level, 0.0);
+                if (spec_.settlement == OptionSettlement::Physical && payoff > 0.0)
+                {
+                    deliver(payoff, OptionEvent::Assigned);
+                    return;
+                }
                 const Real flow = position_->quantity * spec_.multiplier * payoff;
                 cash_ += flow;
                 result_.settlements += flow;
                 result_.journal.push_back({today(), c.expiry, c.is_call, c.strike, position_->quantity, payoff, payoff, 0.0, kNaN,
                                            OptionEvent::Settled});
                 position_.reset();
+            }
+
+            // The written calls are exercised: the shares that cover them leave at the
+            // strike. Against the close that is `payoff` a share, the cost booked in
+            // `settlements`.
+            void deliver(Real payoff, OptionEvent event)
+            {
+                const Contract c = position_->contract;
+                const Real calls = position_->quantity;
+                const Real shares = calls * spec_.multiplier; // negative: out of the book
+                result_.settlements += shares * payoff;
+                result_.journal.push_back({today(), c.expiry, c.is_call, c.strike, calls, payoff, payoff, 0.0, kNaN, event});
+                OptionJournalEntry line;
+                line.date = today();
+                line.strike = kNaN;
+                line.quantity = shares;
+                line.price = c.strike;
+                line.mid = close();
+                line.event = OptionEvent::UnderlyingTraded;
+                result_.journal.push_back(line);
+                units_ += shares;
+                cash_ -= shares * c.strike;
+                position_.reset();
+            }
+
+            // The holder of an American call only ever gains by exercising it right
+            // before an ex-date (Merton 1973, "Theory of rational option pricing").
+            // Exercised on the last close before it, the call gives S - K; kept, it is
+            // worth a European call on S - D, which put-call parity writes
+            // P + (S - D) - K DF. So it is exercised when D > P + K (1 - DF), P the put of
+            // the same strike at its mid. A later dividend before the expiry is not
+            // counted. The dividend of the next date is known that day: it is
+            // declared weeks ahead.
+            void assignBeforeDividend()
+            {
+                if (spec_.settlement != OptionSettlement::Physical || !position_ || t_ + 1 >= u_.dates.size())
+                    return;
+                const Position &p = *position_;
+                const Contract &c = p.contract;
+                const Real dividend = u_.dividend[t_ + 1];
+                const Real payoff = close() - c.strike;
+                if (!(dividend > 0.0) || !(payoff > 0.0))
+                    return;
+                const Real tau = ttm(c.expiry);
+                const std::optional<Terms> day = terms(c.expiry);
+                const Terms tm = day ? *day : Terms{p.carry * close(), std::exp(-p.rate * tau)};
+                const Contract twin{c.expiry, false, c.strike};
+                const std::optional<Quote> q = quote(twin);
+                // Without a usable quote (a bid of 0, common against a call deep in
+                // the money), the put counts for nothing: the writer's worst case. The
+                // implied volatility of the call would not do: an American call that
+                // trades near S - K before a dividend gives parity back, and the put
+                // would then offset the dividend it is weighed against.
+                const Real put = q && q->usable() ? q->mid() : 0.0;
+                if (dividend > put + c.strike * (1.0 - tm.discount))
+                    deliver(payoff, OptionEvent::AssignedEarly);
             }
 
             void keepTerms(Position &p, const Terms &tm) const
@@ -567,7 +645,7 @@ namespace quantBacktest
                 const std::optional<Quote> put = quote({c.expiry, false, c.strike});
                 if (!call || !put || !call->usable() || !put->usable())
                     return std::nullopt;
-                const Real gap = call->mid() - put->mid() - tm.discount * (tm.forward - c.strike);
+                const Real gap = parityDistance(*call, *put, c.strike, tm);
                 const Real band = call->halfSpread() + put->halfSpread();
                 ++result_.parity_checks;
                 if (withinParity(*call, *put, c.strike, tm))
@@ -576,15 +654,31 @@ namespace quantBacktest
                 const bool forward = 2 * failed > checked && checked > 1;
                 return Obstacle{forward ? UnusableReason::BadForward : UnusableReason::ParityGap, c.expiry,
                                 "put-call parity fails on " + format_date(today()) + " at the strike " + number(c.strike) + " expiring " +
-                                    format_date(c.expiry) + ": C - P - D(F - K) = " + number(gap) +
+                                    format_date(c.expiry) + (spec_.settlement == OptionSettlement::Physical ? ": C - P is out of its American bounds by " : ": C - P - D(F - K) = ") + number(gap) +
                                     ", beyond the sum of the half-spreads " + number(band) + "; it fails on " + std::to_string(failed) +
                                     " of the " + std::to_string(checked) + " strikes of the expiry that can be checked" +
                                     (forward ? ": the forward is the suspect, not the quote" : "")};
             }
 
-            static bool withinParity(const Quote &call, const Quote &put, Real strike, const Terms &tm)
+            // C - P - D (F - K) for European options. For American ones parity is
+            // two bounds, S - PV(D) - K <= C - P <= S - K DF, with S - PV(D) = D F (Hull,
+            // "Options, Futures, and Other Derivatives", put-call parity of
+            // American options with dividends): the signed distance to the nearest
+            // one, 0 between them.
+            Real parityDistance(const Quote &call, const Quote &put, Real strike, const Terms &tm) const
             {
-                const Real gap = call.mid() - put.mid() - tm.discount * (tm.forward - strike);
+                const Real spread = call.mid() - put.mid();
+                if (spec_.settlement != OptionSettlement::Physical)
+                    return spread - tm.discount * (tm.forward - strike);
+                const Real low = tm.discount * tm.forward - strike;
+                // Without a close, the European value stands for the upper bound: it is lower.
+                const Real high = std::max(low, (is_missing(close()) ? tm.discount * tm.forward : close()) - strike * tm.discount);
+                return spread < low ? spread - low : std::max(spread - high, 0.0);
+            }
+
+            bool withinParity(const Quote &call, const Quote &put, Real strike, const Terms &tm) const
+            {
+                const Real gap = parityDistance(call, put, strike, tm);
                 return std::abs(gap) <= call.halfSpread() + put.halfSpread() + 1e-9 * std::max(1.0, strike);
             }
 
@@ -937,6 +1031,10 @@ namespace quantBacktest
                 return "settled";
             case OptionEvent::UnderlyingTraded:
                 return "underlying_traded";
+            case OptionEvent::Assigned:
+                return "assigned";
+            case OptionEvent::AssignedEarly:
+                return "assigned_early";
         }
         return "unknown";
     }

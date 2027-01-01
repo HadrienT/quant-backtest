@@ -38,7 +38,7 @@ Modules present: `core/`, `data/`, `quality/`, `costs/`, `engine/`, `metrics/`, 
   `optimal_block_length()` and `newey_west_lag()`;
 - `walk_forward()`, `combinatorial_purged_cv()`, `deflated_sharpe()`, `backtest_overfitting()`, on a
   table of returns with one column per configuration tried;
-- `hedging_backtest()`, `hedging_buckets()`, `fit_minimum_variance_delta()`;
+- `hedging_backtest()`, `hedging_backtests()` (several hedges on the same paths, ADR-033), `hedging_buckets()`, `fit_minimum_variance_delta()`;
 - `var_backtest()`, `pla_test()`, `desk_backtest()`;
 - `factor_risk_model()`, `factor_risk_backtest()`, `bias_statistic()`, a factor risk model of equities
   and its test, and `strategy_factor_risk()`, the ex-ante risk of the book of a run, which
@@ -120,7 +120,8 @@ never rolled). The world may jump (Merton, Bates), the hedger may recalibrate a 
 each date (`shortest_quoted_maturity` is required with jumps), and `hedging_buckets()` gives the error
 of one interval by moneyness and time left (ADR-028, proposed). `side`, `path_steps` and `margins` give the
 seller's P&L, several rebalancing frequencies on the same paths and the margin to charge for the risk left
-(ADR-032, proposed). The version on historical surfaces awaits data (issue #15). **B18 is in progress** (ADR-017,
+(ADR-032, proposed). Prices are read on Chebyshev tables (ADR-033, proposed; `scripts/hedging_page_speed.py`
+times the page's requests). The version on historical surfaces awaits data (issue #15). **B18 is in progress** (ADR-017,
 [`blueprint/wp/B18-option-strategies.md`](blueprint/wp/B18-option-strategies.md) §5): lot 1 gives
 `option_strategy()` in `hedging/`, an option book on one root of European, cash-settled index
 options over a historical chain (marks at the mid or at the model, fills at a declared fraction of
@@ -128,7 +129,9 @@ the half-spread, collateral, cash settlement, parity checks); lot 2 gives the sc
 (`underlying`, `options`, `size`, `hedge`, `costs fill`), which `run_strategy` refuses and
 `option_strategy(script=...)` runs; lot 3 (§6) adds the covered call (`size covered`) and the size rule of the
 Cboe PUT index, and `scripts/cboe_benchmark.py`, which measures both against PUT and BXM
-(results on the real chains: §6.4; thresholds on the tracking error, a regression guard: §6.5).
+(results on the real chains: §6.4; thresholds on the tracking error, a regression guard: §6.5); the first part
+of lot 5 (§7, ADR-034, proposed) runs covered calls on a stock or an ETF: settlement `physical`, shares delivered at the
+strike, early assignment before a dividend worth more than the time value.
 
 The accounting engine can sell short (`allow_short`, with a provided borrow rate), round to whole
 lots (`whole_shares`) and charge a square-root market impact. **B17 is delivered** (ADR-021): with
