@@ -75,6 +75,7 @@ namespace quantBacktest
         {
             Real forward = kNaN;
             Real discount = kNaN;
+            Real parity_forward = kNaN;
         };
 
         struct Position
@@ -162,7 +163,8 @@ namespace quantBacktest
             }
 
             const Index m = terms.date.size();
-            if (terms.expiry.size() != m || terms.forward.size() != m || terms.discount.size() != m)
+            if (terms.expiry.size() != m || terms.forward.size() != m || terms.discount.size() != m ||
+                (!terms.parity_forward.empty() && terms.parity_forward.size() != m))
                 throw Error("the expiry terms need the same number of rows in every column");
             if (settlements.value.size() != settlements.expiry.size())
                 throw Error("the final settlements need one value per expiry");
@@ -238,7 +240,7 @@ namespace quantBacktest
                  std::to_string(spec.max_model_mark_age) + " trading days old";
             c += "; a quote whose ask is below its bid is not usable";
             c += physical ? "; put-call parity checked on every held or chosen strike as the two bounds it gives American options, S - PV(D) - K "
-                            "<= C - P <= S - K DF, beyond the sum of the two half-spreads; implied volatilities and model marks ignore early "
+                            "<= C - P <= S - K DF, S the spot the options of the expiry imply when it is given, else the close, beyond the sum of the two half-spreads; implied volatilities and model marks ignore early "
                             "exercise"
                           : "; put-call parity checked on every held or chosen strike, within the sum of the two half-spreads";
             c += "; the run lists every day whose data could not be used: a quote beyond parity gives way to the model, unless "
@@ -296,7 +298,8 @@ namespace quantBacktest
                 : u_(u), chain_(chain), spec_(spec), control_(control)
             {
                 for (Index r = 0; r < terms.date.size(); ++r)
-                    terms_[pairKey(terms.date[r], terms.expiry[r])] = {terms.forward[r], terms.discount[r]};
+                    terms_[pairKey(terms.date[r], terms.expiry[r])] = {terms.forward[r], terms.discount[r],
+                                                                       terms.parity_forward.empty() ? kNaN : terms.parity_forward[r]};
                 for (Index r = 0; r < settlements.expiry.size(); ++r)
                     settlements_[settlements.expiry[r]] = settlements.value[r];
                 indexChain();
@@ -664,15 +667,18 @@ namespace quantBacktest
             // two bounds, S - PV(D) - K <= C - P <= S - K DF, with S - PV(D) = D F (Hull,
             // "Options, Futures, and Other Derivatives", put-call parity of
             // American options with dividends): the signed distance to the nearest
-            // one, 0 between them.
+            // one, 0 between them. S is the spot when the options were quoted,
+            // which their own forward gives: on an ETF the move since the close
+            // is often wider than the two half-spreads.
             Real parityDistance(const Quote &call, const Quote &put, Real strike, const Terms &tm) const
             {
                 const Real spread = call.mid() - put.mid();
                 if (spec_.settlement != OptionSettlement::Physical)
                     return spread - tm.discount * (tm.forward - strike);
-                const Real low = tm.discount * tm.forward - strike;
+                const Real moved = tm.parity_forward > 0.0 ? tm.discount * (tm.parity_forward - tm.forward) : 0.0;
+                const Real low = tm.discount * tm.forward + moved - strike;
                 // Without a close, the European value stands for the upper bound: it is lower.
-                const Real high = std::max(low, (is_missing(close()) ? tm.discount * tm.forward : close()) - strike * tm.discount);
+                const Real high = std::max(low, (is_missing(close()) ? tm.discount * tm.forward : close()) + moved - strike * tm.discount);
                 return spread < low ? spread - low : std::max(spread - high, 0.0);
             }
 

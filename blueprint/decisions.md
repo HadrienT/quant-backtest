@@ -1792,6 +1792,13 @@ whether the holder exercises before it.
   collect that dividend.
 - **Put-call parity becomes two bounds**, S - PV(D) - K <= C - P <= S - K DF. A quote is suspect when it is
   outside them by more than the two half-spreads.
+- **S in the bounds is the spot when the options were quoted** (amended 2027-01-01), which the forward
+  implied by the quotes of the expiry gives (`parity_forward` of data-ingest); without it, the close. The
+  quotes are not of the moment of the close, and the spreads of an ETF are of a few cents: on a covered call on
+  SPY from June 2022 to May 2024, the strike held broke the bounds at the close on 104 of 497 days, and on none
+  at the options' spot. A good quote was then replaced by the model, and five monthly sales waited a day. A
+  quote still has to agree with the others of its expiry, which is what parity checks on the index. The marks, the
+  implied volatilities and the deltas keep the forward at the close.
 
 **Limits.**
 - The rule is the best choice of the holder. Some holders do not exercise, and the writer then keeps the

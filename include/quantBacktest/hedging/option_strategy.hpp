@@ -61,6 +61,12 @@ namespace quantBacktest
         std::span<const Date> expiry;
         std::span<const Real> forward;
         std::span<const Real> discount;
+        /// American options only, or empty: the forward the quotes of the
+        /// expiry imply near the money (`parity_forward` of the same table).
+        /// `forward` rests on the close, and the quotes are of another moment
+        /// of the day: parity is checked at the spot this one implies. NaN:
+        /// at the close.
+        std::span<const Real> parity_forward = {};
     };
 
     /// The final settlement value of each expiry (`refdata.final_settlements`),
