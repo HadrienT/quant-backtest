@@ -395,6 +395,16 @@ namespace quantBacktest
                 throw Error("the confidence level must be strictly between 0 and 1");
             }
 
+            if (config.path_steps % config.rebalances != 0)
+            {
+                throw Error("the paths are drawn on a multiple of the rebalancing dates; 'path_steps' is " + std::to_string(config.path_steps) +
+                            " and 'rebalances' is " + std::to_string(config.rebalances));
+            }
+            if (!(config.loss_probability > 0.0 && config.loss_probability < 1.0))
+            {
+                throw Error("the loss probability of the margins must be strictly between 0 and 1");
+            }
+
             const Index needed = neutralGreeks(config.neutralize);
             if (config.hedging_options.size() != needed)
             {
@@ -610,6 +620,15 @@ namespace quantBacktest
             Real unexplainedSquares = 0.0;
             Real changeSquares = 0.0;
 
+            // The same positions, held the other way.
+            void reverse()
+            {
+                for (Real *term : {&delta, &gamma, &theta, &vega, &unexplained})
+                {
+                    *term = -*term;
+                }
+            }
+
             // One interval: the change of value, and what the Greeks of the
             // previous date say of it.
             void add(Real change, Real deltaTerm, Real gammaTerm, Real thetaTerm, Real vegaTerm)
@@ -642,6 +661,7 @@ namespace quantBacktest
             Index repriced = 0;
             Real shareCosts = 0.0;
             Real optionCosts = 0.0;
+            Real costs = 0.0; // both, carried to the maturity
             Real largestQuantity = 0.0;
             Real largestNetGamma = 0.0;
             Real largestNetVega = 0.0;
@@ -674,7 +694,14 @@ namespace quantBacktest
             return j.intensity * (after - value.price - value.delta * spot * mean);
         }
 
-        // Years to maturity on date k of a run.
+        // Steps of the path in one interval of the hedge.
+        Index drawsOf(const HedgingConfig &config)
+        {
+            return config.path_steps == 0 ? 1 : config.path_steps / config.rebalances;
+        }
+
+        // Years to maturity on step k of a path, dt being the step of the path:
+        // runs at several frequencies on one grid give a date the same bits.
         Real timeToMaturity(const HedgedOption &option, Index k, Real dt)
         {
             return option.maturity - static_cast<Real>(k) * dt;
@@ -683,9 +710,11 @@ namespace quantBacktest
         // The prices of the world on the dates of a run, for its options.
         SharedSmile smilesOf(const HedgingConfig &config)
         {
-            const Real dt = config.option.maturity / static_cast<Real>(config.rebalances);
+            const Index draws = drawsOf(config);
+            const Index grid = config.rebalances * draws;
+            const Real dt = config.option.maturity / static_cast<Real>(grid);
             std::vector<Real> maturities;
-            for (Index k = 0; k <= config.rebalances; ++k)
+            for (Index k = 0; k <= grid; k += draws)
             {
                 maturities.push_back(timeToMaturity(config.option, k, dt));
                 for (const HedgedOption &hedging : config.hedging_options)
@@ -707,6 +736,10 @@ namespace quantBacktest
 
             const Index steps = config.rebalances;
             const Real dt = option.maturity / static_cast<Real>(steps);
+            const Index draws = drawsOf(config);
+            const Real drawn = option.maturity / static_cast<Real>(steps * draws);
+            const auto left = [&](const HedgedOption &o, Index k)
+            { return timeToMaturity(o, k * draws, drawn); };
             const Real growth = std::exp(world.rate * dt);
             const Real carry = std::expm1(world.dividend_yield * dt);
 
@@ -742,14 +775,14 @@ namespace quantBacktest
                         hedging[i].price = std::max(o.is_call ? spot - o.strike : o.strike - spot, 0.0);
                         continue;
                     }
-                    hedging[i] = readOption(config, hedgeMarkets[i], o, false, spot, variance, timeToMaturity(o, k, dt), hedging[i].volatility);
+                    hedging[i] = readOption(config, hedgeMarkets[i], o, false, spot, variance, left(o, k), hedging[i].volatility);
                 }
             };
             // Reads the market on date k: marks the option, and sets the
             // quantities to hold until the next date.
             const auto calibrate = [&](Index k)
             {
-                view = readOption(config, market, option, fixed, spot, variance, timeToMaturity(option, k, dt), view.volatility, "the option");
+                view = readOption(config, market, option, fixed, spot, variance, left(option, k), view.volatility, "the option");
                 out.uncalibrated += view.calibrated ? 0 : 1;
                 if (std::isfinite(view.repricing))
                 {
@@ -798,6 +831,7 @@ namespace quantBacktest
             const Real firstCost = config.cost_rate * std::abs(hedge) * spot;
             Real cash = -premium + hedge * spot - firstCost;
             out.shareCosts += firstCost;
+            Real paid = firstCost; // on the current date
             // Sells `quantity` of hedging option i at the world's price, or buys
             // if it is negative.
             const auto sell = [&](Index i, Real quantity, bool costs)
@@ -805,6 +839,7 @@ namespace quantBacktest
                 const Real cost = costs ? config.option_cost_rate * std::abs(quantity) * hedging[i].price : 0.0;
                 cash += quantity * hedging[i].price - cost;
                 out.optionCosts += cost;
+                paid += cost;
             };
             for (Index i = 0; i < hedges; ++i)
             {
@@ -819,12 +854,17 @@ namespace quantBacktest
                 value -= sold[i] * hedging[i].price;
             }
             Real previousError = 0.0;
+            out.costs = paid;
+            // The path is that of the buyer. The seller holds the opposite and
+            // pays the same costs: with G the gains and C the costs, -G - C is
+            // minus the buyer's G - C, less twice C.
+            const bool seller = config.side == HedgingSide::Seller;
 
             std::vector<OptionView> hedgingBefore;
             std::vector<Real> soldBefore;
             for (Index k = 1; k <= steps; ++k)
             {
-                const Real ttmBefore = timeToMaturity(option, k - 1, dt);
+                const Real ttmBefore = left(option, k - 1);
                 const Real spotBefore = spot;
                 const Real varianceBefore = variance;
                 const OptionView before = view;
@@ -845,7 +885,11 @@ namespace quantBacktest
                     }
                 }
 
-                advance(world, random, dt, spot, variance);
+                paid = 0.0;
+                for (Index draw = 0; draw < draws; ++draw)
+                {
+                    advance(world, random, drawn, spot, variance);
+                }
                 // Financing of the cash, and the dividends owed on the shares sold.
                 cash = cash * growth - hedgeBefore * spot * carry;
                 if (k < steps)
@@ -855,6 +899,7 @@ namespace quantBacktest
                     const Real cost = config.cost_rate * std::abs(traded) * spot;
                     cash += traded * spot - cost;
                     out.shareCosts += cost;
+                    paid += cost;
                     for (Index i = 0; i < hedges; ++i)
                     {
                         sell(i, sold[i] - soldBefore[i], true);
@@ -866,6 +911,7 @@ namespace quantBacktest
                     const Real cost = config.cost_rate * std::abs(hedgeBefore) * spot;
                     cash -= cost;
                     out.shareCosts += cost;
+                    paid += cost;
                     hedge = 0.0;
                     cash -= hedgeBefore * spot; // the shares sold are bought back
                     readHedging(k);
@@ -910,7 +956,9 @@ namespace quantBacktest
                 {
                     newValue -= sold[i] * hedging[i].price;
                 }
-                const Real error = newValue - value * growth;
+                const Real gain = newValue - value * growth;
+                const Real error = seller ? -gain - 2.0 * paid : gain;
+                out.costs = out.costs * growth + paid;
                 out.errorSquares += error * error;
                 out.errorProducts += k > 1 ? error * previousError : 0.0;
                 previousError = error;
@@ -922,6 +970,16 @@ namespace quantBacktest
                 value = newValue;
             }
             out.pnl = value;
+            if (seller)
+            {
+                out.pnl = -value - 2.0 * out.costs;
+                out.gammaIntegral = -out.gammaIntegral;
+                out.hedging.reverse();
+                for (Real &quantity : out.initialQuantities)
+                {
+                    quantity = -quantity;
+                }
+            }
             return out;
         }
 
@@ -975,12 +1033,65 @@ namespace quantBacktest
             return out;
         }
 
-        Real quantile(std::vector<Real> &sorted, Real p)
+        Real quantile(const std::vector<Real> &sorted, Real p)
         {
             const Real position = p * static_cast<Real>(sorted.size() - 1);
             const Index below = static_cast<Index>(std::floor(position));
             const Index above = std::min(below + 1, sorted.size() - 1);
             return sorted[below] + (position - static_cast<Real>(below)) * (sorted[above] - sorted[below]);
+        }
+
+        // The margins on the sorted P&L at maturity. `discount`: to inception.
+        HedgingMargins marginsOf(const std::vector<Real> &sorted, const Estimate &mean, Real discount, Real tail, Real confidence, bool seller)
+        {
+            const Real n = static_cast<Real>(sorted.size());
+            const Real z = normal_quantile(0.5 + 0.5 * confidence);
+            const std::string what = std::string("in currency at inception, for one option, to ") + (seller ? "add to the price of an option sold" : "take off the price of an option bought") +
+                                     " and hedged, placed at the risk-free rate";
+            std::ostringstream level;
+            level << 100.0 * tail << " %";
+
+            HedgingMargins out;
+            out.break_even = mean;
+            out.break_even.value = -discount * mean.value;
+            out.break_even.standard_error = discount * mean.standard_error;
+            out.break_even.lower = -discount * mean.upper;
+            out.break_even.upper = -discount * mean.lower;
+            out.break_even.convention = "margin that brings the mean P&L to zero, " + what;
+
+            // Ranks of the order statistics that bracket the quantile: the
+            // number of paths below it is binomial, normal for many paths
+            // (David and Nagaraja, "Order Statistics", 3rd ed., 2003, section 7.1).
+            const Real spread = z * std::sqrt(n * tail * (1.0 - tail));
+            const auto at = [&](Real rank)
+            { return sorted[static_cast<Index>(std::clamp(rank, 1.0, n)) - 1]; };
+            Estimate &quantileMargin = out.loss_probability;
+            const Real threshold = quantile(sorted, tail);
+            quantileMargin.value = -discount * threshold;
+            quantileMargin.lower = -discount * at(std::ceil(n * tail + spread) + 1.0);
+            quantileMargin.upper = -discount * at(std::floor(n * tail - spread));
+            quantileMargin.standard_error = (quantileMargin.upper - quantileMargin.lower) / (2.0 * z);
+            quantileMargin.confidence = confidence;
+            quantileMargin.method = "quantile of the simulated P&L, interval of the order statistics";
+            quantileMargin.convention = "margin that leaves a loss on " + level.str() + " of the paths, " + what;
+
+            const Index worst = std::max<Index>(1, static_cast<Index>(std::ceil(n * tail)));
+            const std::vector<Real> losses(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(worst));
+            const Real average = quantBacktest::mean(losses);
+            const Real deviation = worst > 1 ? standard_deviation(losses) : 0.0;
+            // Variance of a tail mean whose threshold is estimated too: Manistre
+            // and Hancock, "Variance of the CTE Estimator", North American
+            // Actuarial Journal 9(2), 2005.
+            const Real error = std::sqrt((deviation * deviation + (1.0 - tail) * (threshold - average) * (threshold - average)) / static_cast<Real>(worst));
+            Estimate &shortfall = out.expected_shortfall;
+            shortfall.value = -discount * average;
+            shortfall.standard_error = discount * error;
+            shortfall.lower = shortfall.value - z * shortfall.standard_error;
+            shortfall.upper = shortfall.value + z * shortfall.standard_error;
+            shortfall.confidence = confidence;
+            shortfall.method = "mean of the worst simulated P&L, asymptotic standard error, normal interval";
+            shortfall.convention = "margin that brings the mean of the worst " + level.str() + " of the paths to zero, " + what;
+            return out;
         }
 
         const char *hedgeName(HedgeKind hedge)
@@ -1044,6 +1155,7 @@ namespace quantBacktest
         HedgingResult out;
         out.pnl.resize(config.paths);
         std::vector<Real> integral(config.paths);
+        std::vector<Real> costs(config.paths);
         Real errorProducts = 0.0;
         Real errorSquares = 0.0;
         for (Index p = 0; p < config.paths; ++p)
@@ -1051,6 +1163,7 @@ namespace quantBacktest
             const PathResult &path = paths[p];
             out.pnl[p] = path.pnl;
             integral[p] = path.gammaIntegral;
+            costs[p] = path.costs;
             errorProducts += path.errorProducts;
             errorSquares += path.errorSquares;
             out.uncalibrated_steps += path.uncalibrated;
@@ -1072,10 +1185,15 @@ namespace quantBacktest
                                     { return market.observe(world.spot, variance0, config.option.maturity).price; });
         out.discretisation_noise = std::sqrt(std::numbers::pi / 4.0) * inception.vega * volatility0 / std::sqrt(static_cast<Real>(config.rebalances));
 
+        out.inception_volatility = volatility0;
+        out.inception_vega = inception.vega;
+
         const bool withOptions = !config.hedging_options.empty();
-        const std::string unit = std::string("in currency, at maturity, for one option bought and delta-hedged") +
+        const bool seller = config.side == HedgingSide::Seller;
+        const std::string unit = std::string("in currency, at maturity, for one option ") + (seller ? "sold" : "bought") + " and delta-hedged" +
                                  (withOptions ? std::string(", ") + neutralName(config.neutralize) + " neutralised with options" : "");
         out.mean = meanEstimate(out.pnl, config.confidence, "mean of the P&L " + unit);
+        out.costs = meanEstimate(costs, config.confidence, "costs of all the trades, carried to maturity at the risk-free rate, " + unit);
 
         const Real n = static_cast<Real>(config.paths);
         const Real deviation = standard_deviation(out.pnl);
@@ -1097,12 +1215,13 @@ namespace quantBacktest
         out.quantile_05 = quantile(sorted, 0.05);
         out.quantile_95 = quantile(sorted, 0.95);
         out.quantile_99 = quantile(sorted, 0.99);
+        out.margins = marginsOf(sorted, out.mean, std::exp(-world.rate * config.option.maturity), config.loss_probability, config.confidence, seller);
         out.step_error_autocorrelation = errorSquares > 0.0 ? errorProducts / errorSquares : 0.0;
 
         if (config.hedge == HedgeKind::BlackScholesFixed)
         {
             out.gamma_integral = meanEstimate(integral, config.confidence,
-                                              std::string("mean of the sum of e^{r(T-t)} (1/2) gamma S^2 (realised variance - hedging variance) dt ") +
+                                              std::string(seller ? "minus the " : "") + "mean of the sum of e^{r(T-t)} (1/2) gamma S^2 (realised variance - hedging variance) dt " +
                                                   (world.jumps.intensity > 0.0 ? "plus the expected gain on the jumps, " : "") + unit);
         }
         if (config.hedge == HedgeKind::LocalVolatility)
@@ -1181,6 +1300,10 @@ namespace quantBacktest
         if (!base.hedging_options.empty() || base.neutralize != NeutralGreeks::None)
         {
             throw Error("the table by bucket hedges with the underlying only: it takes no hedging options");
+        }
+        if (base.path_steps != 0)
+        {
+            throw Error("the table by bucket draws its paths on the rebalancing dates: it takes no 'path_steps'");
         }
         if (!(std::isfinite(config.dates_per_year) && config.dates_per_year > 0.0))
         {
@@ -1303,7 +1426,8 @@ namespace quantBacktest
             e.upper = value + z * error;
             e.confidence = base.confidence;
             e.method = std::string(what) + " over the intervals of the bucket, standard error clustered by path, normal interval";
-            e.convention = "hedging error of one interval, in currency, for one option bought and delta-hedged, in excess of the risk-free rate";
+            e.convention = std::string("hedging error of one interval, in currency, for one option ") + (base.side == HedgingSide::Seller ? "sold" : "bought") +
+                           " and delta-hedged, in excess of the risk-free rate";
             return e;
         };
         for (Index cell = 0; cell < cells.size(); ++cell)
@@ -1390,6 +1514,7 @@ namespace quantBacktest
         observed.max_option_position = 0.0;
         observed.option_cost_rate = 0.0;
         observed.shortest_quoted_maturity = 0.0;
+        observed.path_steps = 0;
         validate(observed);
 
         // Normal equations of the regression, one accumulator per path.

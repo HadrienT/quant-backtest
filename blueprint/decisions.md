@@ -1662,3 +1662,39 @@ is not, so it corrects the marks before it.
   whose data is worst, which are not drawn at random.
 - *Open on another strike or expiry*: it changes the strategy.
 - *A switch to stop on the first such day*: an empty `unusable_days` says the same.
+
+## ADR-032 — Who holds the option, what to charge for the risk left, and one market for every frequency
+
+**Status.** Proposed (2027-01-01), for the hedging page of `quant-modeling`. Changes `docs/contract.md`:
+`hedging_backtest` takes `side`, `path_steps` and `loss_probability`, and returns `costs`, `margins`,
+`inception_volatility` and `inception_vega`. Defaults leave every existing figure unchanged, to the bit.
+
+**Context.** A hedging backtest gives the P&L of an option bought. A desk reads it to decide two things it
+did not answer: what to charge a client for the risk that the hedge leaves, and how often to rebalance.
+
+**Decision.**
+- **The seller is the opposite position, with the same costs**: gains G and costs C give G − C to the buyer
+  and −G − C to the seller. One simulation of the buyer gives both; only the costs of each path are
+  recorded in addition.
+- **Three margins, all read on the simulated P&L**, in currency at inception: the mean P&L at zero; a loss
+  with a chosen probability; the mean of the worst outcomes at zero (expected shortfall, Artzner, Delbaen,
+  Eber and Heath 1999). The first is the cost of hedging alone: in a Black-Scholes world it is checked
+  against Leland (1985), to which the first and last trades are added.
+  The other two are the cushion that Derman and Kamal (1999, last section) ask the seller to keep above
+  the fair price for the replication error. Artzner et al. (1999) was not reread: it is not in the base.
+- **The paths can be drawn on a finer grid than the rebalancing dates.** Derman and Kamal (1999) give the
+  risk in 1/√N, Leland the cost in √N: the best frequency is where the margin is lowest. Comparing
+  frequencies on different draws would add their noise to a difference that is small near the optimum.
+
+**Limits.**
+- The margin is that of one option hedged alone. A book nets its risks and costs, so this is an upper
+  bound for a desk that has others.
+- It holds in the simulated world that was chosen, and the world prices its own risks without a premium.
+- The expected shortfall at 5 % of 5,000 paths rests on 250 of them: its interval says so.
+
+**Set aside.**
+- *A margin by utility indifference* (Hodges and Neuberger 1989; Davis, Panas and Zariphopoulou 1993): it
+  gives the optimal band together with the price, but needs a risk aversion that nobody can state.
+- *Charging λ times the standard deviation*: the same difficulty with λ, and it treats gains as losses.
+- *Rebalancing bands* instead of dates (Whalley and Wilmott 1997): cheaper for a given risk, and a change
+  of strategy, not of the way it is read.

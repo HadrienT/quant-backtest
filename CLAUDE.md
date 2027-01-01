@@ -118,8 +118,9 @@ underlying and, since issue #15, one or two options that neutralise the gamma, t
 (ADR-023, proposed: they trade at the world's price, never expire before the hedged option and are
 never rolled). The world may jump (Merton, Bates), the hedger may recalibrate a local volatility on
 each date (`shortest_quoted_maturity` is required with jumps), and `hedging_buckets()` gives the error
-of one interval by moneyness and time left (ADR-028, proposed); the version on historical surfaces
-awaits data (issue #15). **B18 is in progress** (ADR-017,
+of one interval by moneyness and time left (ADR-028, proposed). `side`, `path_steps` and `margins` give the
+seller's P&L, several rebalancing frequencies on the same paths and the margin to charge for the risk left
+(ADR-032, proposed). The version on historical surfaces awaits data (issue #15). **B18 is in progress** (ADR-017,
 [`blueprint/wp/B18-option-strategies.md`](blueprint/wp/B18-option-strategies.md) §5): lot 1 gives
 `option_strategy()` in `hedging/`, an option book on one root of European, cash-settled index
 options over a historical chain (marks at the mid or at the model, fills at a declared fraction of

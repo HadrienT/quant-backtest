@@ -496,3 +496,52 @@ def test_a_bucket_without_paths_has_no_figure():
 def test_hedging_buckets_refuses_by_name(change, message):
     with pytest.raises(qb.Error, match=message):
         qb.hedging_buckets(HESTON, **{**BUCKETS, **change})
+
+
+def test_the_seller_reads_the_margin_to_ask():
+    common = dict(
+        strike=100.0,
+        maturity=0.25,
+        hedge="black_scholes_implied",
+        rebalances=10,
+        paths=500,
+        seed=3,
+        cost_rate=0.001,
+        path_steps=20,
+        loss_probability=0.1,
+    )
+    buyer = qb.hedging_backtest(MERTON, **common)
+    seller = qb.hedging_backtest(MERTON, side="seller", **common)
+    costs = seller["costs"]["value"]
+    np.testing.assert_allclose(
+        np.mean(buyer["pnl"]) + np.mean(seller["pnl"]), -2 * costs
+    )
+    assert seller["inception_vega"] > 0 and seller["inception_volatility"] > 0
+    margins = seller["margins"]
+    assert set(margins) == {"break_even", "loss_probability", "expected_shortfall"}
+    for margin in margins.values():
+        assert margin["lower"] < margin["value"] < margin["upper"]
+        assert "sold" in margin["convention"]
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ({"side": "dealer"}, "side"),
+        ({"path_steps": 15}, "path_steps"),
+        ({"path_steps": 0}, "path_steps"),
+        ({"loss_probability": 1.0}, "loss probability"),
+    ],
+)
+def test_a_wrong_side_grid_or_tail_is_refused_by_name(change, message):
+    with pytest.raises(qb.Error, match=message):
+        qb.hedging_backtest(
+            MERTON,
+            strike=100.0,
+            maturity=0.25,
+            hedge="black_scholes_implied",
+            rebalances=10,
+            paths=10,
+            seed=3,
+            **change,
+        )

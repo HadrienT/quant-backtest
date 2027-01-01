@@ -67,7 +67,8 @@ namespace quantBacktest
         HestonParameters heston;
         /// None by default. The volatility of the world is that of the diffusion.
         JumpParameters jumps;
-        /// Simulation steps inside each hedging interval, for Heston.
+        /// Simulation steps inside each step of the path, for Heston: each
+        /// hedging interval, unless `HedgingConfig::path_steps` is given.
         Index substeps = 8;
     };
 
@@ -144,10 +145,19 @@ namespace quantBacktest
         GammaVega,
     };
 
+    /// Who holds the position. Both hedge the same way, with opposite trades,
+    /// and both pay the costs: without costs, one's P&L is minus the other's.
+    enum class HedgingSide
+    {
+        Buyer,
+        Seller,
+    };
+
     struct HedgingConfig
     {
         SimulatedWorld world;
         HedgedOption option;
+        HedgingSide side = HedgingSide::Buyer;
         HedgeKind hedge = HedgeKind::BlackScholesImplied;
         /// For BlackScholesFixed only.
         Real hedge_volatility = 0.0;
@@ -168,6 +178,11 @@ namespace quantBacktest
         /// Number of rebalancings over the life of the option, equally
         /// spaced: 252 a year is daily.
         Index rebalances = 0;
+        /// Dates the paths are drawn on, a multiple of `rebalances`; 0: the
+        /// rebalancing dates. Runs with the same seed, paths and `path_steps`
+        /// see the same market whatever their `rebalances`, so that their
+        /// differences come from the frequency and not from the draws.
+        Index path_steps = 0;
         Index paths = 0;
         std::uint64_t seed = 0;
         /// The result does not depend on it.
@@ -194,6 +209,27 @@ namespace quantBacktest
         /// Cost of each trade in a hedging option, as a fraction of its price:
         /// half of the relative bid-ask spread.
         Real option_cost_rate = 0.0;
+        /// The tail of `HedgingMargins`, as a probability of loss.
+        Real loss_probability = 0.05;
+    };
+
+    /// What to add to the fair price, for the seller, or to take off it, for
+    /// the buyer, so that the P&L left by the hedge is acceptable. An amount at
+    /// inception, in currency, placed at the risk-free rate until the maturity,
+    /// which shifts the P&L without changing the hedge. Three meanings of
+    /// "acceptable", all read on the simulated paths.
+    struct HedgingMargins
+    {
+        /// The mean P&L is zero: it pays the costs, and no risk.
+        Estimate break_even;
+        /// The P&L is negative with probability `loss_probability` (the
+        /// value-at-risk of the hedged position). The interval is that of the
+        /// order statistics, which assumes no law.
+        Estimate loss_probability;
+        /// The mean of the worst `loss_probability` of the outcomes is zero:
+        /// the expected shortfall (Artzner, Delbaen, Eber and Heath, "Coherent
+        /// Measures of Risk", Mathematical Finance 9(3), 1999).
+        Estimate expected_shortfall;
     };
 
     /// The decomposition of section 11.7, with the Black-Scholes greeks of the
@@ -255,13 +291,18 @@ namespace quantBacktest
     };
 
     /// Position: one option bought, hedged by selling delta shares, cash at
-    /// the risk-free rate, and the hedging options if any. The P&L is at
-    /// maturity, in currency: payoff - hedge + cash, zero for a perfect hedge
-    /// of a fairly priced option.
+    /// the risk-free rate, and the hedging options if any; for the seller, the
+    /// opposite of each. The P&L is at maturity, in currency: payoff - hedge +
+    /// cash, zero for a perfect hedge of a fairly priced option.
     struct HedgingResult
     {
         /// Price paid for the option.
         Real premium = 0.0;
+        /// Volatility the option is marked at at inception, and its
+        /// Black-Scholes vega then, per unit of volatility: a margin divided by
+        /// it is, to first order, a margin in volatility.
+        Real inception_volatility = 0.0;
+        Real inception_vega = 0.0;
         /// Mean and standard deviation of the P&L over the paths, with their
         /// Monte-Carlo standard errors. The standard deviation is the main
         /// criterion (section 11.3).
@@ -285,6 +326,11 @@ namespace quantBacktest
         /// next to it. It is the floor of a hedge by the underlying alone.
         Real discretisation_noise = 0.0;
 
+        /// Costs of all the trades, hedging options included, carried to the
+        /// maturity at the risk-free rate: what they take off the P&L.
+        Estimate costs;
+        HedgingMargins margins;
+
         /// For BlackScholesFixed: the mean over the paths of the integral of
         /// section 11.1, sum of e^{r(T-t)} (1/2) Gamma S^2 (sigma_t^2 -
         /// sigma_hedge^2) dt, which the mean P&L must match. With jumps, the
@@ -292,7 +338,8 @@ namespace quantBacktest
         /// added, C and delta being those of the hedging volatility.
         std::optional<Estimate> gamma_integral;
 
-        /// Of the hedged option alone; `option_hedge` has the hedging options'.
+        /// Of the change of value of the hedged option alone, whoever holds it;
+        /// `option_hedge` has the hedging options'.
         PnlExplanation explanation;
 
         /// With hedging options only.
@@ -327,7 +374,7 @@ namespace quantBacktest
     {
         /// The world, the hedge, the paths, the seed, the threads, the cost and
         /// the confidence. Its `option` and `rebalances` are not read, and it
-        /// takes no hedging options.
+        /// takes no hedging options and no `path_steps`.
         HedgingConfig base;
         /// The options followed. All see the same paths.
         std::vector<HedgedOption> options;
