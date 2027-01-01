@@ -1698,3 +1698,64 @@ did not answer: what to charge a client for the risk that the hedge leaves, and 
 - *Charging λ times the standard deviation*: the same difficulty with λ, and it treats gains as losses.
 - *Rebalancing bands* instead of dates (Whalley and Wilmott 1997): cheaper for a given risk, and a change
   of strategy, not of the way it is read.
+
+## ADR-033 — A hedging run reads its prices on tables, and several hedges share one call
+
+**Status.** Proposed (2027-01-01), for the hedging page of `quant-modeling`. Changes `docs/contract.md`:
+new function `hedging_backtests`. Revises ADR-030, which had set the table aside, and ADR-011 for the
+Black-Scholes formula.
+
+**Context.** The page asks for three to five hedges, then for five frequencies: one call each, so the same
+paths and the same Heston prices were computed eight times. Almost all the time was the cosine series of
+ADR-030, 7 to 16 µs per observation.
+
+**Decision.**
+- **The price is read on a table.** On a date, the undiscounted put over its strike is a smooth function of
+  two numbers, $\ln(F/K)$ and $v$. Each band of variance and each part of the range is a product of
+  Chebyshev polynomials, 18 by 16 nodes (Gass, Glau, Mahlstedt and Mair 2018), cut in two until its last
+  coefficients are below 5e-12 (1e-7 for the derivative in $v$). A piece that does not get there, and a
+  price outside the pieces, go to the series. A table is built only where the run reads enough prices: the
+  paths are followed once to count, then once to hedge.
+- **`hedging_backtests` runs several hedges on one set of paths**, each price computed once. It can also
+  estimate the minimum-variance delta on another seed with the same tables.
+- **One more jump is a wider world.** The mean over the jump that the true delta needs was integrated path
+  by path. Multiplying by the jump tilts its Gaussian, so the two moments are prices of the same world with
+  the variance of a jump added to the log return, and they have their tables too.
+- **The Black-Scholes value and Greeks are written here.** The registry of `quantModeling` builds an
+  instrument, a model and an engine for each call: 1,268 ns against 68 ns. The library stays the reference:
+  a test holds the two together to 1e-12.
+
+**Measured** with `scripts/hedging_page_speed.py` on a cloud machine with 4 virtual cores (timings vary by
+20 %), the engine at commit `97ba4a7` against this one. Largest change of the P&L of a path, for a spot of
+100, and of a mean or a standard deviation in its own Monte-Carlo standard errors:
+
+| Request (then five frequencies) | Before | After | P&L | Figures |
+|---|---|---|---|---|
+| Heston, 3 hedges, 5,000 paths (the page's default) | 9.3 s | 1.4 to 1.5 s | 7.5e-9 | 4.5e-10 |
+| Heston, 5 hedges, 5,000 paths | 13.4 s | 1.3 to 1.6 s | 7.5e-9 | 4.5e-10 |
+| Steep Heston, 3 hedges, 1,000 paths | 20.8 s | 3.8 to 4.5 s | 1.4e-7 | 9.5e-10 |
+| Bates, 5 hedges, 1,000 paths | 5.9 s | 1.1 to 1.5 s | 1.8e-6 | 1.3e-7 |
+| Merton, 5 hedges, 5,000 paths | 8.8 s | 0.6 s | 1.2e-10 | 2.3e-12 |
+
+**What is left**, for one observation on one thread: the path, 245 to 325 ns for a date of 8 substeps; the
+implied volatility, 391 ns; Black-Scholes, 68 ns; the table, 202 to 274 ns for one price and 433 to 591 ns
+for three and a slope. No operation dominates any more, and each is needed by what the page shows. The
+tables are a fixed cost (1.4 s of one thread by default, 9 s in the steep world) that does not grow with the
+paths.
+
+**Limits.**
+- The last coefficients estimate the error of a table and do not bound it. The tests hold a table to 1e-8
+  for a strike of 100 against the series, which is what the series is held to.
+- An option with almost no time value turns a price into an implied volatility with a large factor: that is
+  where the 1.8e-6 comes from. Whether that volatility can be read at all is a threshold: on other draws,
+  one date of one path crossed it and moved that path by 2e-5.
+- A run alone and the same run in a batch may read one price on a table and on the series: equal to the
+  accuracy above, not to the bit. The same call gives the same bits whatever the number of threads.
+- With few paths in a steep world, the tables are most of the time.
+
+**Set aside.**
+- *The GPU*: at about one second, with the fixed cost spread over four threads, a second code path to keep
+  equal to this one buys too little.
+- *Single precision*: the gamma and the implied volatility are read on differences of these prices.
+- *Fewer paths with antithetic or quasi-random draws*: it changes the figures, and the intervals the page
+  shows rest on independent paths.

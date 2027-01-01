@@ -523,4 +523,128 @@ namespace quantBacktest
         EXPECT_THROW(run_hedging_backtest(c), Error);
     }
 
+    namespace
+    {
+
+        void expectSame(const HedgingResult &a, const HedgingResult &b, Real tolerance, const std::string &what)
+        {
+            ASSERT_EQ(a.pnl.size(), b.pnl.size());
+            for (Index p = 0; p < a.pnl.size(); ++p)
+            {
+                ASSERT_NEAR(a.pnl[p], b.pnl[p], tolerance) << what << " path " << p;
+            }
+            EXPECT_NEAR(a.premium, b.premium, tolerance) << what;
+            EXPECT_NEAR(a.standard_deviation.value, b.standard_deviation.value, tolerance) << what;
+            EXPECT_NEAR(a.costs.value, b.costs.value, tolerance) << what;
+            EXPECT_NEAR(a.explanation.vega.value, b.explanation.vega.value, tolerance) << what;
+            EXPECT_EQ(a.convention, b.convention) << what;
+        }
+
+    } // namespace
+
+    // A batch gives each run what it gives alone: the hedges, the frequencies on
+    // one grid, the hedging options, in each world.
+    TEST(HedgingBatchRuns, EachRunIsTheOneItWouldBeAlone)
+    {
+        for (const bool jumps : {false, true})
+        {
+            HedgingConfig base = hestonWorld(HedgeKind::BlackScholesImplied, 20, 300);
+            base.path_steps = 40;
+            base.cost_rate = 1e-3;
+            base.side = HedgingSide::Seller;
+            if (jumps)
+            {
+                base.world.jumps = {.intensity = 0.8, .mean = -0.08, .deviation = 0.12};
+            }
+            HedgingBatch batch;
+            for (const HedgeKind hedge : {HedgeKind::BlackScholesFixed, HedgeKind::BlackScholesImplied, HedgeKind::SkewAdjusted, HedgeKind::TrueModel})
+            {
+                HedgingConfig run = base;
+                run.hedge = hedge;
+                run.hedge_volatility = hedge == HedgeKind::BlackScholesFixed ? 0.2 : 0.0;
+                batch.runs.push_back(run);
+            }
+            for (const Index rebalances : {Index{5}, Index{40}})
+            {
+                HedgingConfig run = base;
+                run.rebalances = rebalances;
+                batch.runs.push_back(run);
+            }
+            HedgingConfig vega = base;
+            vega.hedging_options = {{105.0, 0.5, true}};
+            vega.neutralize = NeutralGreeks::Vega;
+            vega.max_option_position = 10.0;
+            batch.runs.push_back(vega);
+
+            const HedgingBatchResult together = run_hedging_batch(batch);
+            ASSERT_EQ(together.results.size(), batch.runs.size());
+            EXPECT_FALSE(together.coefficients);
+            for (Index i = 0; i < batch.runs.size(); ++i)
+            {
+                // A P&L adds up the rounding of every date: 1e-6 of a premium of 4.
+                expectSame(together.results[i], run_hedging_backtest(batch.runs[i]), 1e-6, "run " + std::to_string(i) + (jumps ? " with jumps" : ""));
+            }
+        }
+    }
+
+    TEST(HedgingBatchRuns, EstimatesTheMinimumVarianceDeltaOnTheSamePrices)
+    {
+        HedgingConfig run = hestonWorld(HedgeKind::MinimumVariance, 20, 400);
+        const HedgingBatchResult together = run_hedging_batch({.runs = {run}, .fit = HedgingBatch::Fit{.seed = 99, .rebalances = 20}});
+        HedgingConfig fit = run;
+        fit.seed = 99;
+        const MinimumVarianceCoefficients alone = fit_minimum_variance_delta(fit);
+        ASSERT_TRUE(together.coefficients);
+        EXPECT_NEAR(together.coefficients->a, alone.a, 1e-7);
+        EXPECT_NEAR(together.coefficients->b, alone.b, 1e-7);
+        EXPECT_NEAR(together.coefficients->c, alone.c, 1e-7);
+        run.coefficients = alone;
+        expectSame(together.results.front(), run_hedging_backtest(run), 1e-6, "minimum variance");
+    }
+
+    TEST(HedgingBatchRuns, DoesNotDependOnTheNumberOfThreads)
+    {
+        HedgingBatch batch{.runs = {hestonWorld(HedgeKind::SkewAdjusted, 20, 300), hestonWorld(HedgeKind::TrueModel, 20, 300)}, .fit = std::nullopt};
+        for (HedgingConfig &run : batch.runs)
+        {
+            run.threads = 1;
+        }
+        const HedgingBatchResult one = run_hedging_batch(batch);
+        for (HedgingConfig &run : batch.runs)
+        {
+            run.threads = 7;
+        }
+        const HedgingBatchResult seven = run_hedging_batch(batch);
+        for (Index i = 0; i < 2; ++i)
+        {
+            EXPECT_EQ(one.results[i].pnl, seven.results[i].pnl);
+        }
+    }
+
+    TEST(HedgingBatchRuns, RefusesRunsThatShareNoMarket)
+    {
+        const HedgingConfig run = hestonWorld(HedgeKind::BlackScholesImplied, 20, 100);
+        EXPECT_THROW(run_hedging_batch({}), Error);
+        const auto refused = [&](auto change)
+        {
+            HedgingConfig other = run;
+            change(other);
+            EXPECT_THROW(run_hedging_batch({.runs = {run, other}, .fit = std::nullopt}), Error);
+        };
+        refused([](HedgingConfig &c)
+                { c.seed = 2; });
+        refused([](HedgingConfig &c)
+                { c.paths = 101; });
+        refused([](HedgingConfig &c)
+                { c.rebalances = 10; });
+        refused([](HedgingConfig &c)
+                { c.option.strike = 101.0; });
+        refused([](HedgingConfig &c)
+                { c.world.heston.xi = 0.4; });
+        // In sample, the estimated delta would flatter itself.
+        EXPECT_THROW(run_hedging_batch({.runs = {run}, .fit = HedgingBatch::Fit{.seed = run.seed, .rebalances = 20}}), Error);
+        std::atomic<bool> stop{true};
+        EXPECT_THROW(run_hedging_batch({.runs = {run}, .fit = std::nullopt}, {.progress = {}, .cancel = &stop}), Cancelled);
+    }
+
 } // namespace quantBacktest

@@ -10,10 +10,18 @@
 //  - also where |phi| comes back up, with frequent jumps of nearly one size: a
 //    series stopped in the dip was wrong by 1e-2;
 //  - the derivative in the variance is that of the prices;
-//  - a price is the same bits whether its maturity is kept or not.
+//  - a price is the same bits whether its maturity is kept or not;
+//  - read on a table, a price is that of the series to 1e-8 for a strike of 100
+//    (what the series itself is allowed) and its derivative in the variance to 1e-4, inside and outside what was
+//    expected, and the table does not depend on the number of threads;
+//  - the prices after one more jump are those of world_smile::jump_moments();
+//  - the closed form of Black and Scholes written here is that of quantModeling.
 
+#include "../src/hedging/black_scholes.hpp"
 #include "../src/hedging/shared_smile.hpp"
 #include "../src/hedging/world_smile.hpp"
+
+#include "quantBacktest/core/random.hpp"
 
 #include "quantModeling/engines/analytic/heston_cos.hpp"
 
@@ -157,6 +165,131 @@ namespace quantBacktest
                             EXPECT_EQ(slopeA, slopeB) << name << " ttm " << ttm << " variance " << variance;
                         }
                         std::reverse(order.begin(), order.end());
+                    }
+                }
+            }
+        }
+
+        // Spots and variances as the paths of a run visit them, and beyond.
+        std::vector<std::array<Real, 2>> visited(const SimulatedWorld &world, Index count)
+        {
+            std::vector<std::array<Real, 2>> out;
+            Random random(3);
+            for (Index i = 0; i < count; ++i)
+            {
+                const Real v = world.kind == WorldKind::Heston ? world.heston.theta * std::pow(random.uniform(), 3.0) * 6.0 : world.volatility * world.volatility;
+                out.push_back({100.0 * std::exp(0.15 * random.normal()), i % 50 == 0 && world.kind == WorldKind::Heston ? 0.0 : v});
+            }
+            return out;
+        }
+
+        TEST(SharedSmile, ATableIsTheSeries)
+        {
+            for (const auto &[name, world] : worlds())
+            {
+                const SharedSmile series(world, kMaturities);
+                SharedSmile one(world, kMaturities);
+                SharedSmile four(world, kMaturities);
+                const auto states = visited(world, 600);
+                for (const Real ttm : kMaturities)
+                {
+                    for (Index i = 0; i < states.size(); ++i)
+                    {
+                        // One in five is a surprise.
+                        if (i % 5 != 0)
+                        {
+                            one.expect(states[i][1], states[i][0], 100.0, ttm, true);
+                            four.expect(states[i][1], states[i][0], 100.0, ttm, true);
+                        }
+                    }
+                }
+                one.tabulate(1);
+                four.tabulate(4);
+                const std::array<Real, 3> strikes{100.0, 99.0, 101.0};
+                for (const Real ttm : kMaturities)
+                {
+                    Real worst = 0.0;
+                    Real worstSlope = 0.0;
+                    for (const auto &[spot, variance] : states)
+                    {
+                        std::array<Real, 3> a{};
+                        std::array<Real, 3> b{};
+                        std::array<Real, 3> c{};
+                        Real slopeA = 0.0;
+                        Real slopeB = 0.0;
+                        Real slopeC = 0.0;
+                        series.prices(variance, spot, strikes, ttm, true, a, &slopeA);
+                        one.prices(variance, spot, strikes, ttm, true, b, &slopeB);
+                        four.prices(variance, spot, strikes, ttm, true, c, &slopeC);
+                        ASSERT_EQ(b, c) << name;
+                        ASSERT_EQ(slopeB, slopeC) << name;
+                        for (Index j = 0; j < 3; ++j)
+                        {
+                            worst = std::max(worst, std::abs(a[j] - b[j]));
+                        }
+                        worstSlope = std::max(worstSlope, std::abs(slopeA - slopeB));
+                    }
+                    EXPECT_LT(worst, 1e-8) << name << " ttm " << ttm;
+                    EXPECT_LT(worstSlope, 1e-4) << name << " ttm " << ttm;
+                }
+            }
+        }
+
+        TEST(SharedSmile, AJumpWidensTheWorld)
+        {
+            for (const auto &[name, world] : worlds())
+            {
+                const JumpParameters &j = world.jumps;
+                if (!(j.intensity > 0.0))
+                {
+                    continue;
+                }
+                const SharedSmile jumped(world, {0.25}, j.deviation * j.deviation);
+                const Real first = 1.0 + world_smile::mean_jump(j);
+                const Real second = first * std::exp(j.deviation * j.deviation);
+                for (const Real spot : {85.0, 100.0, 120.0})
+                {
+                    const Real variance = world.kind == WorldKind::Heston ? 0.03 : world.volatility * world.volatility;
+                    const world_smile::JumpMoments expected = world_smile::jump_moments(world, variance, spot, 100.0, 0.25, true);
+                    const std::array<Real, 2> strikes{100.0 / first, 100.0 / second};
+                    std::array<Real, 2> out{};
+                    jumped.prices(variance, spot, strikes, 0.25, true, out);
+                    EXPECT_NEAR(first * out[0], expected.price, 1e-8) << name;
+                    EXPECT_NEAR(first * second * out[1], expected.price_times_jump, 1e-8) << name;
+                }
+            }
+        }
+
+        TEST(BlackScholesClosedForm, IsTheLibrarys)
+        {
+            SimulatedWorld world;
+            for (const Real rate : {-0.01, 0.0, 0.05})
+            {
+                for (const Real yield : {0.0, 0.03})
+                {
+                    world.rate = rate;
+                    world.dividend_yield = yield;
+                    for (const bool call : {true, false})
+                    {
+                        for (const Real spot : {40.0, 90.0, 100.0, 101.0, 250.0})
+                        {
+                            for (const Real ttm : {1.0 / 504.0, 0.1, 2.0})
+                            {
+                                for (const Real volatility : {0.02, 0.2, 1.5})
+                                {
+                                    const HedgedOption option{100.0, 2.0, call};
+                                    const BlackScholesValue a = black_scholes(world, option, spot, ttm, volatility);
+                                    const BlackScholesValue b = library_black_scholes(world, option, spot, ttm, volatility);
+                                    const auto same = [&](Real x, Real y, Real size, const char *what)
+                                    { EXPECT_NEAR(x, y, 1e-12 * std::max(size, std::abs(y))) << what << " spot " << spot << " ttm " << ttm << " volatility " << volatility; };
+                                    same(a.price, b.price, 100.0, "price");
+                                    same(a.delta, b.delta, 1.0, "delta");
+                                    same(a.gamma, b.gamma, 1.0, "gamma");
+                                    same(a.vega, b.vega, 100.0, "vega");
+                                    same(a.theta, b.theta, 100.0, "theta");
+                                }
+                            }
+                        }
                     }
                 }
             }

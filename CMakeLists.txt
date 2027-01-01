@@ -119,6 +119,7 @@ qb_set_warnings(quantBacktest)
 # it: the pricing library stays a private dependency.
 if(QB_BUILD_HEDGING)
   add_library(quantBacktest_hedging
+    src/hedging/black_scholes.cpp
     src/hedging/hedging_backtest.cpp
     src/hedging/shared_smile.cpp
     src/hedging/world_smile.cpp

@@ -368,6 +368,38 @@ namespace quantBacktest
     /// to stop.
     HedgingResult run_hedging_backtest(const HedgingConfig &config, const RunControl &control = {});
 
+    /// Several hedges of one option on the same paths, in one call: the paths are
+    /// drawn once, and each price of the world is computed once whatever the
+    /// number of runs that read it.
+    struct HedgingBatch
+    {
+        /// They share the world, the hedged option, the seed, the paths, the
+        /// threads and the dates the paths are drawn on (`path_steps`, or
+        /// `rebalances` without it). All the rest is free.
+        std::vector<HedgingConfig> runs;
+        /// Estimates the minimum-variance delta first, on paths of another seed
+        /// and on the same prices, for the runs that hedge with it: their
+        /// `coefficients` are not read. The estimates are those of
+        /// fit_minimum_variance_delta() for the same `path_steps`.
+        struct Fit
+        {
+            std::uint64_t seed = 0;
+            Index rebalances = 0;
+        };
+        std::optional<Fit> fit;
+    };
+
+    struct HedgingBatchResult
+    {
+        /// In the order of the runs, each that of run_hedging_backtest() to the
+        /// accuracy of the prices (kTableTolerance of hedging/shared_smile.hpp):
+        /// a table is built where the runs together read enough prices.
+        std::vector<HedgingResult> results;
+        /// With `fit` only.
+        std::optional<MinimumVarianceCoefficients> coefficients;
+    };
+    HedgingBatchResult run_hedging_batch(const HedgingBatch &batch, const RunControl &control = {});
+
     /// The table of section 11.3: several options hedged in one world, and the
     /// hedging error of one interval by moneyness and by time left.
     struct HedgingBucketsConfig
@@ -442,8 +474,8 @@ namespace quantBacktest
     /// paths of the world, by least squares of the change of the option's
     /// price left by a Black-Scholes delta hedge on vega / (S sqrt(T)) dS
     /// times 1, delta and delta squared (Hull and White 2017, equation 5).
-    /// Uses `world`, `option`, `rebalances`, `paths`, `seed` and `threads` of
-    /// the configuration, not its hedging options. The result holds the type
+    /// Uses `world`, `option`, `rebalances`, `path_steps`, `paths`, `seed` and
+    /// `threads` of the configuration, not its hedging options. The result holds the type
     /// of `option`. Estimate on one seed and hedge on another.
     MinimumVarianceCoefficients fit_minimum_variance_delta(const HedgingConfig &config, const RunControl &control = {});
 
