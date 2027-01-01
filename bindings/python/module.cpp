@@ -2855,11 +2855,22 @@ namespace
     py::dict hedgingBacktest(const py::dict &world, double strike, double maturity, const std::string &hedge, std::size_t rebalances,
                              std::size_t paths, std::uint64_t seed, const py::object &isCall, const py::object &hedgeVolatility, const py::object &coefficients,
                              double costRate, double confidence, const py::object &hedgingOptions, const py::object &neutralize,
-                             const py::object &maxOptionPosition, const py::object &optionCostRate, const py::object &shortestQuotedMaturity, std::size_t threads,
+                             const py::object &maxOptionPosition, const py::object &optionCostRate, const py::object &shortestQuotedMaturity, const std::string &side,
+                             const py::object &pathSteps, double lossProbability, std::size_t threads,
                              const Callback &progress,
                              const Callback &cancel)
     {
         qb::HedgingConfig config = hedgingConfig(world, strike, maturity, isCall, rebalances, paths, seed, threads);
+        config.side = choose<qb::HedgingSide>(side, "side", {{"buyer", qb::HedgingSide::Buyer}, {"seller", qb::HedgingSide::Seller}});
+        if (!pathSteps.is_none())
+        {
+            config.path_steps = pathSteps.cast<std::size_t>();
+            if (config.path_steps == 0)
+            {
+                throw qb::Error("'path_steps' must be a positive multiple of 'rebalances'");
+            }
+        }
+        config.loss_probability = lossProbability;
         setHedge(config, hedge, hedgeVolatility, coefficients, shortestQuotedMaturity);
         config.cost_rate = costRate;
         config.confidence = confidence;
@@ -2893,6 +2904,8 @@ namespace
 
         py::dict out;
         out["premium"] = r.premium;
+        out["inception_volatility"] = r.inception_volatility;
+        out["inception_vega"] = r.inception_vega;
         out["mean"] = toDict(r.mean);
         out["standard_deviation"] = toDict(r.standard_deviation);
         out["skewness"] = r.skewness;
@@ -2905,6 +2918,12 @@ namespace
         out["quantiles"] = quantiles;
         out["step_error_autocorrelation"] = r.step_error_autocorrelation;
         out["discretisation_noise"] = r.discretisation_noise;
+        out["costs"] = toDict(r.costs);
+        py::dict margins;
+        margins["break_even"] = toDict(r.margins.break_even);
+        margins["loss_probability"] = toDict(r.margins.loss_probability);
+        margins["expected_shortfall"] = toDict(r.margins.expected_shortfall);
+        out["margins"] = margins;
         out["gamma_integral"] = r.gamma_integral ? py::object(toDict(*r.gamma_integral)) : py::object(py::none());
         out["explanation"] = toDict(r.explanation);
         out["option_hedge"] = optionHedge;
@@ -4809,6 +4828,7 @@ PYBIND11_MODULE(quantbacktest, m)
           py::arg("hedging_options") = py::none(), py::arg("neutralize") = py::none(),
           py::arg("max_option_position") = py::none(), py::arg("option_cost_rate") = py::none(),
           py::arg("shortest_quoted_maturity") = py::none(),
+          py::arg("side") = "buyer", py::arg("path_steps") = py::none(), py::arg("loss_probability") = 0.05,
           py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
           "Hedging backtest in a simulated world: one option bought and delta-hedged,\n"
           "with options too if hedging_options are given.\n\n"
@@ -4832,10 +4852,17 @@ PYBIND11_MODULE(quantbacktest, m)
           "    before the hedged option; they trade at the world's price. With them, all of:\n"
           "    neutralize, a list among 'gamma' and 'vega', one per hedging option;\n"
           "    max_option_position, the largest quantity of one held per option hedged;\n"
-          "    option_cost_rate, the cost of a trade as a fraction of the option's price.\n\n"
-          "Returns a dict: premium; mean and standard_deviation of the P&L at maturity (each\n"
+          "    option_cost_rate, the cost of a trade as a fraction of the option's price.\n"
+          "side: 'buyer' or 'seller' of the option; both pay the costs of their hedge.\n"
+          "path_steps: dates the paths are drawn on, a multiple of rebalances: runs with the\n"
+          "    same one see the same paths whatever their rebalances.\n"
+          "loss_probability: the tail of the margins.\n\n"
+          "Returns a dict: premium; inception_volatility and inception_vega; mean and standard_deviation of the P&L at maturity (each\n"
           "value, standard_error, lower, upper, confidence, method, convention); skewness,\n"
           "kurtosis, quantiles; step_error_autocorrelation; discretisation_noise;\n"
+          "costs, of all trades, carried to maturity; margins, to add to the price of an option\n"
+          "sold or to take off that of an option bought, in currency at inception: break_even,\n"
+          "loss_probability and expected_shortfall;\n"
           "gamma_integral (black_scholes_fixed only, else None); explanation (delta, gamma,\n"
           "theta, vega, unexplained); option_hedge (None without hedging options, else\n"
           "initial_quantities (negative = sold), initial_prices, largest_quantity,\n"

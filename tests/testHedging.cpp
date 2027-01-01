@@ -3,8 +3,10 @@
 #include <gtest/gtest.h>
 
 #include "quantBacktest/core/error.hpp"
+#include "quantBacktest/core/estimate.hpp"
 #include "quantBacktest/hedging/hedging_backtest.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <numbers>
@@ -365,6 +367,160 @@ namespace quantBacktest
         control.progress = [&](double fraction)
         { cancel = fraction > 0.05; };
         EXPECT_THROW(run_hedging_backtest(c, control), Cancelled);
+    }
+
+    // Without costs the seller's P&L is the opposite of the buyer's, path by
+    // path; with costs both pay them.
+    TEST(Hedging, TheSellerHoldsTheOppositeAndPaysTheSameCosts)
+    {
+        for (const Real rate : {0.0, 0.002})
+        {
+            HedgingConfig c = hestonWorld(HedgeKind::BlackScholesImplied, 12, 200);
+            c.cost_rate = rate;
+            c.hedging_options = {{100.0, 0.5, true}};
+            c.neutralize = NeutralGreeks::Vega;
+            c.max_option_position = 10.0;
+            c.option_cost_rate = 5.0 * rate;
+            const HedgingResult buyer = run_hedging_backtest(c);
+            c.side = HedgingSide::Seller;
+            const HedgingResult seller = run_hedging_backtest(c);
+            EXPECT_EQ(seller.premium, buyer.premium);
+            EXPECT_EQ(seller.costs.value, buyer.costs.value);
+            EXPECT_EQ(seller.costs.value > 0.0, rate > 0.0);
+            EXPECT_EQ(seller.option_hedge->initial_quantities[0], -buyer.option_hedge->initial_quantities[0]);
+            EXPECT_EQ(seller.option_hedge->explanation.vega.value, -buyer.option_hedge->explanation.vega.value);
+            EXPECT_EQ(seller.explanation.vega.value, buyer.explanation.vega.value);
+            EXPECT_NEAR(seller.mean.value + buyer.mean.value, -2.0 * buyer.costs.value, 1e-10);
+            if (rate == 0.0)
+            {
+                for (Index p = 0; p < c.paths; ++p)
+                {
+                    EXPECT_EQ(seller.pnl[p], -buyer.pnl[p]);
+                }
+                EXPECT_NEAR(seller.step_error_autocorrelation, buyer.step_error_autocorrelation, 1e-12);
+            }
+        }
+    }
+
+    // The costs reported are what the P&L loses to them: the hedge does not
+    // depend on the cost rate.
+    TEST(Hedging, CostsAreWhatTheyTakeOffThePnl)
+    {
+        HedgingConfig c = hestonWorld(HedgeKind::SkewAdjusted, 20, 300);
+        c.world.rate = 0.05;
+        const HedgingResult free = run_hedging_backtest(c);
+        c.cost_rate = 0.001;
+        const HedgingResult costly = run_hedging_backtest(c);
+        EXPECT_EQ(free.costs.value, 0.0);
+        EXPECT_NEAR(costly.costs.value, free.mean.value - costly.mean.value, 1e-10);
+    }
+
+    // A margin placed at the risk-free rate makes the P&L acceptable in the
+    // sense it claims.
+    TEST(Hedging, MarginsMakeThePnlAcceptable)
+    {
+        HedgingConfig c = hestonWorld(HedgeKind::BlackScholesImplied, 20, 2000);
+        c.world.rate = 0.05;
+        c.side = HedgingSide::Seller;
+        c.cost_rate = 0.001;
+        c.loss_probability = 0.1;
+        const HedgingResult r = run_hedging_backtest(c);
+        const Real growth = std::exp(c.world.rate * c.option.maturity);
+        const HedgingMargins &m = r.margins;
+        EXPECT_NEAR(r.mean.value + growth * m.break_even.value, 0.0, 1e-12);
+        Index losses = 0;
+        for (const Real pnl : r.pnl)
+        {
+            losses += pnl + growth * m.loss_probability.value < 0.0 ? 1 : 0;
+        }
+        EXPECT_NEAR(static_cast<Real>(losses), 200.0, 1.0);
+        std::vector<Real> sorted = r.pnl;
+        std::sort(sorted.begin(), sorted.end());
+        Real worst = 0.0;
+        for (Index i = 0; i < 200; ++i)
+        {
+            worst += sorted[i] / 200.0;
+        }
+        EXPECT_NEAR(worst + growth * m.expected_shortfall.value, 0.0, 1e-10);
+        EXPECT_LT(m.break_even.value, m.loss_probability.value);
+        EXPECT_LT(m.loss_probability.value, m.expected_shortfall.value);
+        for (const Estimate &e : {m.break_even, m.loss_probability, m.expected_shortfall})
+        {
+            EXPECT_LT(e.lower, e.value);
+            EXPECT_GT(e.upper, e.value);
+        }
+    }
+
+    // The intervals of the margins cover the value of a long run as often as
+    // they say: 95 %, and at least 85 of 100 (a probability of 1e-4 below it).
+    TEST(Hedging, IntervalsOfTheMarginsCover)
+    {
+        HedgingConfig c = blackScholesWorld(0.2, 0.2, 8, 100000);
+        c.side = HedgingSide::Seller;
+        const HedgingMargins truth = run_hedging_backtest(c).margins;
+        c.paths = 1000;
+        int quantiles = 0;
+        int shortfalls = 0;
+        for (std::uint64_t seed = 1000; seed < 1100; ++seed)
+        {
+            c.seed = seed;
+            const HedgingMargins m = run_hedging_backtest(c).margins;
+            quantiles += m.loss_probability.lower <= truth.loss_probability.value && truth.loss_probability.value <= m.loss_probability.upper ? 1 : 0;
+            shortfalls += m.expected_shortfall.lower <= truth.expected_shortfall.value && truth.expected_shortfall.value <= m.expected_shortfall.upper ? 1 : 0;
+        }
+        EXPECT_GE(quantiles, 85);
+        EXPECT_GE(shortfalls, 85);
+    }
+
+    // Leland, "Option Pricing and Replication with Transactions Costs", Journal
+    // of Finance 40(5), 1985: hedged every dt at a cost c per unit traded (his k
+    // is the round trip, 2c), an option costs its price at the variance
+    // sigma^2 (1 + sqrt(2 / pi) 2c / (sigma sqrt(dt))). He leaves out the first
+    // and the last trade: without dividends, each costs c S delta on average,
+    // seen from inception.
+    TEST(Hedging, BreakEvenMarginIsTheOneOfLeland)
+    {
+        for (const Index n : {25, 100})
+        {
+            HedgingConfig c = blackScholesWorld(0.2, 0.2, n, 20000);
+            c.side = HedgingSide::Seller;
+            c.cost_rate = 0.0005;
+            const HedgingResult r = run_hedging_backtest(c);
+            const auto price = [&](Real volatility)
+            {
+                HedgingConfig one = blackScholesWorld(volatility, volatility, 1, 4);
+                return run_hedging_backtest(one).premium;
+            };
+            const Real dt = c.option.maturity / static_cast<Real>(n);
+            const Real variance = 0.04 * (1.0 + std::sqrt(2.0 / std::numbers::pi) * 2.0 * c.cost_rate / (0.2 * std::sqrt(dt)));
+            const Real delta = normal_cdf((0.02 + 0.5 * 0.04) * c.option.maturity / (0.2 * std::sqrt(c.option.maturity)));
+            const Real expected = price(std::sqrt(variance)) - price(0.2) + 2.0 * c.cost_rate * c.world.spot * delta;
+            EXPECT_NEAR(r.margins.break_even.value, expected, 4.0 * r.margins.break_even.standard_error + 0.03 * expected) << n;
+        }
+    }
+
+    // On one grid, runs at several frequencies see the same paths: the option
+    // pays the same, and so changes value by the same amount.
+    TEST(Hedging, FrequenciesShareTheirPathsOnOneGrid)
+    {
+        HedgingConfig c = hestonWorld(HedgeKind::BlackScholesImplied, 24, 50);
+        c.world.jumps = {1.0, -0.1, 0.1};
+        const auto change = [](const HedgingResult &r)
+        {
+            const PnlExplanation &e = r.explanation;
+            return e.delta.value + e.gamma.value + e.theta.value + e.vega.value + e.unexplained.value;
+        };
+        const HedgingResult alone = run_hedging_backtest(c);
+        c.path_steps = 24;
+        const HedgingResult fine = run_hedging_backtest(c);
+        EXPECT_EQ(fine.pnl, alone.pnl);
+        for (const Index n : {3, 12})
+        {
+            c.rebalances = n;
+            EXPECT_NEAR(change(run_hedging_backtest(c)), change(fine), 1e-10) << n;
+        }
+        c.rebalances = 7;
+        EXPECT_THROW(run_hedging_backtest(c), Error);
     }
 
 } // namespace quantBacktest
