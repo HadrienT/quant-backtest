@@ -36,14 +36,14 @@ namespace
         std::vector<Real> qstrike, qbid, qask;
 
         std::vector<Date> tdate, texpiry;
-        std::vector<Real> tforward, tdiscount;
+        std::vector<Real> tforward, tdiscount, tparity;
 
         std::vector<Date> sexpiry;
         std::vector<Real> svalue;
 
         OptionUnderlying underlying() const { return {dates, close, cash_rate, dividend}; }
         OptionChain chain() const { return {qdate, qexpiry, qcall, qstrike, qbid, qask}; }
-        ExpiryTerms terms() const { return {tdate, texpiry, tforward, tdiscount}; }
+        ExpiryTerms terms() const { return {tdate, texpiry, tforward, tdiscount, tparity}; }
         FinalSettlements settlements() const { return {sexpiry, svalue}; }
 
         // Removes the quotes of one contract on the given dates.
@@ -1030,6 +1030,47 @@ TEST(OptionStrategy, AmericanQuotesAreHeldAgainstTheTwoBoundsOfParity)
     const OptionStrategyResult beyond = runOn(raisePut(m, 1.2 * width), spec);
     ASSERT_EQ(beyond.unusable_days.size(), 1u);
     EXPECT_EQ(beyond.unusable_days[0].reason, UnusableReason::ParityGap);
+}
+
+// The quotes of an ETF are of another moment than its close, and a few cents
+// wide: every pair is out of the bounds at the close and inside them at the
+// spot of the quotes. One quote off the others is still caught.
+TEST(OptionStrategy, AmericanParityIsCheckedAtTheSpotOfTheQuotes)
+{
+    OptionStrategySpec spec = buyWrite();
+    spec.settlement = OptionSettlement::Physical;
+    for (const Real move : {0.01, -0.01})
+    {
+        SCOPED_TRACE(move);
+        SyntheticChain m = makeChain(50);
+        m.dividend.assign(m.dates.size(), 0.0);
+        // The close, and the forwards that rest on it, are `move` off the quotes.
+        m.tparity = m.tforward;
+        for (Real &close : m.close)
+            close *= 1.0 + move;
+        for (Real &forward : m.tforward)
+            forward *= 1.0 + move;
+        SyntheticChain atClose = m;
+        atClose.tparity.clear();
+        EXPECT_THROW(runOn(atClose, spec), Error); // no opening within the limit
+        atClose.tparity.assign(m.tforward.size(), std::nan(""));
+        EXPECT_THROW(runOn(atClose, spec), Error); // no opening within the limit
+
+        const OptionStrategyResult r = runOn(m, spec);
+        EXPECT_GT(r.parity_checks, 0);
+        EXPECT_TRUE(r.unusable_days.empty());
+
+        const auto first = entries(r, OptionEvent::Opened).front();
+        for (std::size_t q = 0; q < m.qdate.size(); ++q)
+            if (m.qexpiry[q] == first.expiry && m.qcall[q] != 0 && m.qstrike[q] == first.strike && m.qdate[q] == m.dates[3])
+            {
+                m.qbid[q] += 1.0;
+                m.qask[q] += 1.0;
+            }
+        const OptionStrategyResult off = runOn(m, spec);
+        ASSERT_EQ(off.unusable_days.size(), 1u);
+        EXPECT_EQ(off.unusable_days[0].reason, UnusableReason::ParityGap);
+    }
 }
 
 TEST(OptionStrategy, DeliveryRunsForCoveredCallsOnly)

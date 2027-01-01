@@ -351,3 +351,26 @@ def test_settlements_of_a_wrong_type_are_refused_by_name():
     underlying, chain, terms, _ = _market(10)
     with pytest.raises(qb.Error, match="'settlements' must be a dict"):
         qb.option_strategy(underlying, chain, terms, 3, spec=PUT_WRITE)
+
+
+def test_american_parity_is_checked_at_the_spot_of_the_quotes():
+    underlying, chain, terms, _ = _market()
+    underlying["dividend"] = np.zeros(len(underlying["dates"]))
+    terms["parity_forward"] = terms["forward"]
+    terms["forward"] = terms["forward"] * 1.01
+    underlying["close"] = underlying["close"] * 1.01
+
+    def run(**change):
+        return qb.option_strategy(
+            underlying,
+            chain,
+            {**terms, **change},
+            script=BUY_WRITE_SCRIPT,
+            facts={"settlement": "physical"},
+        )
+
+    assert run()["unusable_days"]["date"].size == 0
+    with pytest.raises(qb.Error, match="out of its American bounds"):
+        run(parity_forward=None)
+    with pytest.raises((qb.Error, ValueError), match="parity_forward"):
+        run(parity_forward=terms["parity_forward"][1:])

@@ -2603,6 +2603,9 @@ namespace
         const std::vector<qb::Date> texpiry = toDates(item(terms, "expiry", "terms"), "terms expiry");
         const std::vector<double> forward = reals(item(terms, "forward", "terms"), "forward", tdate.size());
         const std::vector<double> discount = reals(item(terms, "discount", "terms"), "discount", tdate.size());
+        const std::vector<double> parityForward = terms.contains("parity_forward") && !terms["parity_forward"].is_none()
+                                                      ? reals(terms["parity_forward"], "parity_forward", tdate.size())
+                                                      : std::vector<double>{};
 
         std::vector<qb::Date> sexpiry;
         std::vector<double> svalue;
@@ -2628,7 +2631,7 @@ namespace
         {
             const py::gil_scoped_release release;
             r = qb::run_option_strategy({days, close, rate, dividend}, {qdate, qexpiry, qcall, qstrike, qbid, qask},
-                                        {tdate, texpiry, forward, discount}, {sexpiry, svalue}, config, control.get());
+                                        {tdate, texpiry, forward, discount, parityForward}, {sexpiry, svalue}, config, control.get());
         }
 
         py::dict journal;
@@ -4895,7 +4898,8 @@ PYBIND11_MODULE(quantbacktest, m)
           "    'dividend' (index points going ex since the previous date; required by the size 'covered')}.\n"
           "chain: {'date', 'expiry' (datetime64), 'is_call' (0/1), 'strike', 'bid', 'ask'}, one row per\n"
           "    (date, contract), sorted by date; a missing quote is NaN.\n"
-          "terms: {'date', 'expiry', 'forward', 'discount'}, one row per (date, expiry).\n"
+          "terms: {'date', 'expiry', 'forward', 'discount'}, one row per (date, expiry); for American options,\n"
+          "    'parity_forward' (optional): the forward their quotes imply, at whose spot parity is checked.\n"
           "settlements: {'expiry', 'value'}: final settlement values, for settlement 'cash_am'.\n"
           "spec: {'side': 'long' | 'short', 'type': 'call' | 'put',\n"
           "    'expiry': {'rule': 'nearest' | 'first_after', 'days'},\n"
