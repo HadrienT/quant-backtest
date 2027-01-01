@@ -47,6 +47,7 @@
 #include <cmath>
 #include <initializer_list>
 #include <limits>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -2413,6 +2414,16 @@ namespace
         return config;
     }
 
+    py::dict toDict(const qb::MinimumVarianceCoefficients &k)
+    {
+        py::dict out;
+        out["a"] = k.a;
+        out["b"] = k.b;
+        out["c"] = k.c;
+        out["is_call"] = k.is_call.value();
+        return out;
+    }
+
     py::dict fitMinimumVarianceDelta(const py::dict &world, double strike, double maturity, std::size_t rebalances, std::size_t paths,
                                      std::uint64_t seed, const py::object &isCall, std::size_t threads, const Callback &progress, const Callback &cancel)
     {
@@ -2423,12 +2434,7 @@ namespace
             const py::gil_scoped_release release;
             k = qb::fit_minimum_variance_delta(config, control.get());
         }
-        py::dict out;
-        out["a"] = k.a;
-        out["b"] = k.b;
-        out["c"] = k.c;
-        out["is_call"] = k.is_call.value();
-        return out;
+        return toDict(k);
     }
 
     // ---- Option strategies on historical chains (B18, lot 1) ----
@@ -2852,36 +2858,8 @@ namespace
         }
     }
 
-    py::dict hedgingBacktest(const py::dict &world, double strike, double maturity, const std::string &hedge, std::size_t rebalances,
-                             std::size_t paths, std::uint64_t seed, const py::object &isCall, const py::object &hedgeVolatility, const py::object &coefficients,
-                             double costRate, double confidence, const py::object &hedgingOptions, const py::object &neutralize,
-                             const py::object &maxOptionPosition, const py::object &optionCostRate, const py::object &shortestQuotedMaturity, const std::string &side,
-                             const py::object &pathSteps, double lossProbability, std::size_t threads,
-                             const Callback &progress,
-                             const Callback &cancel)
+    py::dict toDict(const qb::HedgingResult &r)
     {
-        qb::HedgingConfig config = hedgingConfig(world, strike, maturity, isCall, rebalances, paths, seed, threads);
-        config.side = choose<qb::HedgingSide>(side, "side", {{"buyer", qb::HedgingSide::Buyer}, {"seller", qb::HedgingSide::Seller}});
-        if (!pathSteps.is_none())
-        {
-            config.path_steps = pathSteps.cast<std::size_t>();
-            if (config.path_steps == 0)
-            {
-                throw qb::Error("'path_steps' must be a positive multiple of 'rebalances'");
-            }
-        }
-        config.loss_probability = lossProbability;
-        setHedge(config, hedge, hedgeVolatility, coefficients, shortestQuotedMaturity);
-        config.cost_rate = costRate;
-        config.confidence = confidence;
-        setHedgingOptions(config, hedgingOptions, neutralize, maxOptionPosition, optionCostRate);
-
-        const Control control(progress, cancel);
-        qb::HedgingResult r;
-        {
-            const py::gil_scoped_release release;
-            r = qb::run_hedging_backtest(config, control.get());
-        }
         py::object optionHedge = py::none();
         if (r.option_hedge)
         {
@@ -2935,6 +2913,44 @@ namespace
         return out;
     }
 
+    void setPosition(qb::HedgingConfig &config, const std::string &side, const py::object &pathSteps)
+    {
+        config.side = choose<qb::HedgingSide>(side, "side", {{"buyer", qb::HedgingSide::Buyer}, {"seller", qb::HedgingSide::Seller}});
+        if (!pathSteps.is_none())
+        {
+            config.path_steps = pathSteps.cast<std::size_t>();
+            if (config.path_steps == 0)
+            {
+                throw qb::Error("'path_steps' must be a positive multiple of 'rebalances'");
+            }
+        }
+    }
+
+    py::dict hedgingBacktest(const py::dict &world, double strike, double maturity, const std::string &hedge, std::size_t rebalances,
+                             std::size_t paths, std::uint64_t seed, const py::object &isCall, const py::object &hedgeVolatility, const py::object &coefficients,
+                             double costRate, double confidence, const py::object &hedgingOptions, const py::object &neutralize,
+                             const py::object &maxOptionPosition, const py::object &optionCostRate, const py::object &shortestQuotedMaturity, const std::string &side,
+                             const py::object &pathSteps, double lossProbability, std::size_t threads,
+                             const Callback &progress,
+                             const Callback &cancel)
+    {
+        qb::HedgingConfig config = hedgingConfig(world, strike, maturity, isCall, rebalances, paths, seed, threads);
+        setPosition(config, side, pathSteps);
+        config.loss_probability = lossProbability;
+        setHedge(config, hedge, hedgeVolatility, coefficients, shortestQuotedMaturity);
+        config.cost_rate = costRate;
+        config.confidence = confidence;
+        setHedgingOptions(config, hedgingOptions, neutralize, maxOptionPosition, optionCostRate);
+
+        const Control control(progress, cancel);
+        qb::HedgingResult r;
+        {
+            const py::gil_scoped_release release;
+            r = qb::run_hedging_backtest(config, control.get());
+        }
+        return toDict(r);
+    }
+
     std::vector<double> edges(const py::object &values, const char *name)
     {
         const Array array = Array::ensure(values);
@@ -2944,6 +2960,87 @@ namespace
             throw qb::Error(std::string("'") + name + "' must be a one-dimensional array of numbers");
         }
         return {array.data(), array.data() + array.size()};
+    }
+
+    py::dict hedgingBatch(const py::dict &world, double strike, double maturity, const py::object &runs, std::size_t paths, std::uint64_t seed,
+                          const py::object &isCall, const py::object &fit, double costRate, double confidence, const std::string &side,
+                          const py::object &pathSteps, double lossProbability, std::size_t threads, const Callback &progress, const Callback &cancel)
+    {
+        if (!py::isinstance<py::list>(runs) && !py::isinstance<py::tuple>(runs))
+        {
+            throw qb::Error("'runs' must be a list of dicts, one per hedge");
+        }
+        qb::HedgingBatch batch;
+        if (!fit.is_none())
+        {
+            const py::dict given = asDict(fit, "'fit'");
+            for (const auto &[key, value] : given)
+            {
+                const std::string name = py::cast<std::string>(key);
+                if (name != "seed" && name != "rebalances")
+                {
+                    throw qb::Error("unknown key '" + name + "' in 'fit'");
+                }
+            }
+            batch.fit = {.seed = asCount(item(given, "seed", "fit"), entryName("seed", "fit")),
+                         .rebalances = asCount(item(given, "rebalances", "fit"), entryName("rebalances", "fit"))};
+        }
+        for (const py::handle &entry : runs)
+        {
+            const py::dict run = asDict(py::reinterpret_borrow<py::object>(entry), "an entry of 'runs'");
+            static const std::set<std::string> keys{"hedge", "rebalances", "hedge_volatility", "coefficients", "hedging_options",
+                                                    "neutralize", "max_option_position", "option_cost_rate", "shortest_quoted_maturity"};
+            for (const auto &[key, value] : run)
+            {
+                const std::string name = py::cast<std::string>(key);
+                if (!keys.contains(name))
+                {
+                    throw qb::Error("unknown key '" + name + "' in an entry of 'runs'");
+                }
+            }
+            const auto optional = [&](const char *key) -> py::object
+            { return run.contains(key) ? py::reinterpret_borrow<py::object>(run[key]) : py::none(); };
+            qb::HedgingConfig config = hedgingConfig(world, strike, maturity, isCall, asCount(item(run, "rebalances", "runs"), entryName("rebalances", "runs")), paths, seed, threads);
+            setPosition(config, side, pathSteps);
+            config.loss_probability = lossProbability;
+            const py::object hedge = item(run, "hedge", "runs");
+            if (!py::isinstance<py::str>(hedge))
+            {
+                throw qb::Error(entryName("hedge", "runs") + " must be a string");
+            }
+            const std::string name = py::cast<std::string>(hedge);
+            py::object coefficients = optional("coefficients");
+            if (batch.fit && name == "minimum_variance")
+            {
+                if (!coefficients.is_none())
+                {
+                    throw qb::Error("'coefficients' are given and 'fit' asks to estimate them");
+                }
+                // Replaced by the estimates.
+                coefficients = py::dict(py::arg("a") = 0.0, py::arg("b") = 0.0, py::arg("c") = 0.0, py::arg("is_call") = config.option.is_call);
+            }
+            setHedge(config, name, optional("hedge_volatility"), coefficients, optional("shortest_quoted_maturity"));
+            config.cost_rate = costRate;
+            config.confidence = confidence;
+            setHedgingOptions(config, optional("hedging_options"), optional("neutralize"), optional("max_option_position"), optional("option_cost_rate"));
+            batch.runs.push_back(std::move(config));
+        }
+
+        const Control control(progress, cancel);
+        qb::HedgingBatchResult r;
+        {
+            const py::gil_scoped_release release;
+            r = qb::run_hedging_batch(batch, control.get());
+        }
+        py::list results;
+        for (const qb::HedgingResult &result : r.results)
+        {
+            results.append(toDict(result));
+        }
+        py::dict out;
+        out["results"] = results;
+        out["coefficients"] = r.coefficients ? py::object(toDict(*r.coefficients)) : py::object(py::none());
+        return out;
     }
 
     py::dict hedgingBuckets(const py::dict &world, const py::object &options, const std::string &hedge, double datesPerYear, std::size_t paths,
@@ -4871,6 +4968,26 @@ PYBIND11_MODULE(quantbacktest, m)
           "path);\n"
           "uncalibrated_steps; convention; repricing_error and largest_repricing_error\n"
           "(local_volatility only, else None): the model's price minus the world's, in currency.");
+
+    m.def("hedging_backtests", &hedgingBatch,
+          py::arg("world"),
+          py::kw_only(),
+          py::arg("strike"), py::arg("maturity"), py::arg("runs"), py::arg("paths"), py::arg("seed"),
+          py::arg("is_call") = true, py::arg("fit") = py::none(), py::arg("cost_rate") = 0.0, py::arg("confidence") = 0.95,
+          py::arg("side") = "buyer", py::arg("path_steps") = py::none(), py::arg("loss_probability") = 0.05,
+          py::arg("threads") = 1, py::arg("progress") = py::none(), py::arg("cancel") = py::none(),
+          "Several hedges of one option on the same simulated paths: the results of as many\n"
+          "calls of hedging_backtest(), for little more than the cost of one.\n\n"
+          "runs: a list of dicts {'hedge', 'rebalances'}, with for some hedges the keys\n"
+          "    hedge_volatility, coefficients, shortest_quoted_maturity, hedging_options,\n"
+          "    neutralize, max_option_position and option_cost_rate of hedging_backtest(). All\n"
+          "    the runs draw their paths on the same dates: one 'rebalances', or 'path_steps'.\n"
+          "fit: {'seed', 'rebalances'}: estimates the minimum-variance delta first, as\n"
+          "    fit_minimum_variance_delta() on another seed, for the runs 'minimum_variance',\n"
+          "    which then take no 'coefficients'.\n"
+          "The other arguments are those of hedging_backtest(), common to the runs.\n\n"
+          "Returns a dict: results, one per run, each the dict of hedging_backtest();\n"
+          "coefficients, the estimates, or None without fit.");
 
     m.def("hedging_buckets", &hedgingBuckets,
           py::arg("world"),
